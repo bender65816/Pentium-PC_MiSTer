@@ -1,0 +1,33 @@
+set_global_assignment -name SDC_FILE PentiumPC.sdc
+
+# Frozen SystemVerilog interface contract packages (PLLs included via sys/pll_q17.qip -> rtl/pll.qip)
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/ddr3_map_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/p55c_fpu_mmx_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/host_bus_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/pci_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/isa_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/aud_sdram_pkg.sv
+
+# Track P1A: P55C integer core & L2 cache
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cache/l2_cache.sv
+
+# Track P1B: True 80-bit x87 FPU & 64-bit MMX SIMD
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/p55c_fpu_mmx.sv
+
+# Track P1C: Intel 430TX Northbridge & PIIX4 Southbridge
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/chipset_430tx_piix4.sv
+
+# Track P1D: Winbond W83977TF Super I/O & legacy ISA peripherals
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/superio_w83977tf.sv
+
+# Track P1E: Matrox Millennium MGA-2064W & TI TVP3026 RAMDAC
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_top.sv
+
+# Track P1F: AWE32 + GUS GF1 audio subsystem & GPIO SDRAM controller
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/audio_subsys.sv
+
+# Track P2B: Realtek RTL8029AS PCI NIC & top-level SoC
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/rtl8029_pci.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pentium_pc_top.sv
+set_global_assignment -name SYSTEMVERILOG_FILE PentiumPC.sv

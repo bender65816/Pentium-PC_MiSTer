@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 bender
+//
+// Synchronous pci_ce ISA + dual 8237A DMA bus contract.
+// Reference: Intel PIIX4 Datasheet (290562-001) and Winbond W83977TF Datasheet.
+
+package isa_pkg;
+
+    typedef struct packed {
+        logic        ior;           // Active-high ISA I/O read
+        logic        iow;           // Active-high ISA I/O write
+        logic        memr;          // Active-high ISA memory read
+        logic        memw;          // Active-high ISA memory write
+        logic        aen;           // Active-high DMA Address Enable (masks I/O decode)
+        logic [23:0] addr;          // 24-bit ISA address (low 16b for I/O)
+        logic [31:0] wdata;         // Write payload (byte-lane aligned)
+        logic [3:0]  be;            // Active-high byte enables
+        logic [7:0]  dack;          // Active-high 8237A DMA acknowledge [7:0]
+        logic        tc;            // Active-high 8237A Terminal Count pulse
+    } isa_req_t;
+
+    typedef struct packed {
+        logic        claim;         // 1 = slave decodes/claims current cycle
+        logic        iochrdy;       // 1 = cycle ready, 0 = extend wait states
+        logic        iochk_n;       // Active-low ISA channel check (NMI source)
+        logic [31:0] rdata;         // Read payload (valid when claim = 1)
+        logic [15:0] irq;           // Active-high ISA IRQ lines 0..15
+        logic [7:0]  drq;           // Active-high 8237A DMA request lines 0..7
+    } isa_rsp_t;
+
+    localparam isa_req_t ISA_REQ_IDLE = '0;
+
+    function automatic isa_rsp_t isa_rsp_idle();
+        isa_rsp_t r;
+        r         = '0;
+        r.iochrdy = 1'b1;
+        r.iochk_n = 1'b1;
+        return r;
+    endfunction
+
+    // Tri-state-free combiner for multiple ISA slaves (P1D Super I/O, P1F Audio, VGA)
+    function automatic isa_rsp_t isa_rsp_merge(input isa_rsp_t a, input isa_rsp_t b);
+        isa_rsp_t r;
+        r.claim   = a.claim | b.claim;
+        r.iochrdy = a.iochrdy & b.iochrdy;
+        r.iochk_n = a.iochk_n & b.iochk_n;
+        r.rdata   = (a.claim ? a.rdata : 32'h0) | (b.claim ? b.rdata : 32'h0);
+        r.irq     = a.irq | b.irq;
+        r.drq     = a.drq | b.drq;
+        return r;
+    endfunction
+
+endpackage

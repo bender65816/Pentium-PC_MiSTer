@@ -1,0 +1,40 @@
+# Quartus build artifacts
+db/
+incremental_db/
+output_files/
+hc_output/
+qmegawiz_errors_log.txt
+*.qws
+*.bak
+*.orig
+*.rbf
+*.sof
+*.pof
+*.rpt
+*.summary
+*.smsg
+*.pin
+*.jdi
+*.sld
+
+# Simulation artifacts
+sim/build/
+sim/**/build/
+sim/**/*.vcd
+sim/**/*.fst
+sim/**/*.ppm
+sim/**/*.png
+sim/**/*.wav
+
+# Unit Quartus project artifacts
+quartus_unit/*/db/
+quartus_unit/*/incremental_db/
+quartus_unit/*/output_files/
+
+# Firmware build & ROM artifacts
+fw/build/
+fw/roms/*.rom
+fw/seabios-src/
+
+# Local git worktrees
+.worktrees/

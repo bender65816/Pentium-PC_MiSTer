@@ -19,5 +19,11 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/ddr3_map_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/host_bus_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/pci_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/isa_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/chipset_bios_flash.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_pic_pit.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_dma_8237.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_rtc_spd.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_acpi_smb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_ide_bm.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/chipset_430tx_piix4.sv
 set_global_assignment -name SYSTEMVERILOG_FILE p1c_syn_top.sv

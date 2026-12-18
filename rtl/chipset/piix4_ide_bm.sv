@@ -1275,23 +1275,38 @@ module piix4_ide_bm
         end
     end
 
-    logic dma_owner_q;
-    logic dma_rd_inflight_q;
+    logic       dma_owner_q;
+    logic [1:0] dma_arb_st_q; // 0=IDLE, 1=WAIT_RDY, 2=WAIT_RVAL
+
+    wire dma_sel_owner = (dma_arb_st_q == 2'd0) ? (!ch0_dma_valid && ch1_dma_valid) : dma_owner_q;
+    wire dma_sel_valid = dma_sel_owner ? ch1_dma_valid : ch0_dma_valid;
+    wire dma_sel_we    = dma_sel_owner ? ch1_dma_we    : ch0_dma_we;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            dma_owner_q       <= 1'b0;
-            dma_rd_inflight_q <= 1'b0;
+            dma_owner_q  <= 1'b0;
+            dma_arb_st_q <= 2'd0;
         end else begin
-            if (dma_rd_inflight_q) begin
-                if (dma_rvalid) dma_rd_inflight_q <= 1'b0;
-            end else if (ch0_dma_valid && dma_ready) begin
-                dma_owner_q       <= 1'b0;
-                dma_rd_inflight_q <= !ch0_dma_we;
-            end else if (!ch0_dma_valid && ch1_dma_valid && dma_ready) begin
-                dma_owner_q       <= 1'b1;
-                dma_rd_inflight_q <= !ch1_dma_we;
-            end
+            case (dma_arb_st_q)
+                2'd0: begin
+                    if (ch0_dma_valid || ch1_dma_valid) begin
+                        dma_owner_q <= !ch0_dma_valid;
+                        if (dma_ready)
+                            dma_arb_st_q <= dma_sel_we ? 2'd0 : 2'd2;
+                        else
+                            dma_arb_st_q <= 2'd1;
+                    end
+                end
+                2'd1: begin
+                    if (dma_ready)
+                        dma_arb_st_q <= dma_sel_we ? 2'd0 : 2'd2;
+                end
+                2'd2: begin
+                    if (dma_rvalid)
+                        dma_arb_st_q <= 2'd0;
+                end
+                default: dma_arb_st_q <= 2'd0;
+            endcase
         end
     end
 
@@ -1303,25 +1318,17 @@ module piix4_ide_bm
         dma_be         = 4'b0000;
         ch0_dma_ready  = 1'b0;
         ch1_dma_ready  = 1'b0;
-        ch0_dma_rvalid = dma_rd_inflight_q && !dma_owner_q && dma_rvalid;
-        ch1_dma_rvalid = dma_rd_inflight_q &&  dma_owner_q && dma_rvalid;
+        ch0_dma_rvalid = (dma_arb_st_q == 2'd2) && !dma_owner_q && dma_rvalid;
+        ch1_dma_rvalid = (dma_arb_st_q == 2'd2) &&  dma_owner_q && dma_rvalid;
 
-        if (!dma_rd_inflight_q) begin
-            if (ch0_dma_valid) begin
-                dma_valid     = 1'b1;
-                dma_we        = ch0_dma_we;
-                dma_addr      = ch0_dma_addr;
-                dma_wdata     = ch0_dma_wdata;
-                dma_be        = ch0_dma_be;
-                ch0_dma_ready = dma_ready;
-            end else if (ch1_dma_valid) begin
-                dma_valid     = 1'b1;
-                dma_we        = ch1_dma_we;
-                dma_addr      = ch1_dma_addr;
-                dma_wdata     = ch1_dma_wdata;
-                dma_be        = ch1_dma_be;
-                ch1_dma_ready = dma_ready;
-            end
+        if ((dma_arb_st_q != 2'd2) && dma_sel_valid) begin
+            dma_valid     = 1'b1;
+            dma_we        = dma_sel_owner ? ch1_dma_we    : ch0_dma_we;
+            dma_addr      = dma_sel_owner ? ch1_dma_addr  : ch0_dma_addr;
+            dma_wdata     = dma_sel_owner ? ch1_dma_wdata : ch0_dma_wdata;
+            dma_be        = dma_sel_owner ? ch1_dma_be    : ch0_dma_be;
+            ch0_dma_ready = !dma_sel_owner && dma_ready;
+            ch1_dma_ready =  dma_sel_owner && dma_ready;
         end
     end
 

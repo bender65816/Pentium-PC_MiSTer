@@ -17,5 +17,13 @@ set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SDC_FILE p1f_syn.sdc
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/isa_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/aud_sdram_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/aud_sdram_ctrl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/sb16_awe_pnp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/sb16_dsp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/ymf262_opl3.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/emu8000_lut.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/emu8000.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/gus_gf1_lut.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/gus_gf1.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/audio/audio_subsys.sv
 set_global_assignment -name SYSTEMVERILOG_FILE p1f_syn_top.sv

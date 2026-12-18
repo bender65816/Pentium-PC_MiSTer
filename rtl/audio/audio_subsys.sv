@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Phase 0 placeholder for Track P1F: AWE32 + GUS GF1 + 128 MB GPIO SDRAM.
+// Track P1F Top-Level Dual-Audio Subsystem:
+//   - Shared 90.3168 MHz 64-slot 16-bit GPIO SDRAM controller
+//   - Creative Sound Blaster AWE32 PnP (CTL0044): ISA PnP + SB16 DSP v4.05 +
+//     CT1745 Mixer + YMF262 OPL3 + 32-voice EMU8000 w/ 24-bit FX Engine
+//   - Gravis UltraSound Classic (ICS GF1): 32 voices, 1 MB DRAM, DMA7
+//   - OSD aud_mode gating & glitch-free clk_cpu <-> clk_aud CDC.
 
 module audio_subsys
     import isa_pkg::*, aud_sdram_pkg::*;
@@ -32,45 +37,807 @@ module audio_subsys
     output logic           sdram_nwe
 );
 
-    logic [9:0] frame_cnt_q;
-    logic       rst_aud_meta1, rst_aud_meta2;
-    logic       rst_sdr_meta1, rst_sdr_meta2;
-    logic       sdr_cke_q;
+    // ------------------------------------------------------------------------
+    // Reset & OSD Mode Synchronizers (all CDC flops named *_meta*)
+    // ------------------------------------------------------------------------
+    logic rst_aud_meta1, rst_aud_meta2;
+    logic rst_sdr_meta1, rst_sdr_meta2;
+    logic en_awe_cpu, en_gus_cpu;
+    logic en_awe_meta1, en_awe_meta2;
+    logic en_gus_meta1, en_gus_meta2;
+
+    assign en_awe_cpu = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
+    assign en_gus_cpu = (aud_mode == AUD_GUS)   || (aud_mode == AUD_BOTH);
 
     always_ff @(posedge clk_aud) begin
         rst_aud_meta1 <= rst;
         rst_aud_meta2 <= rst_aud_meta1;
-        if (rst_aud_meta2) begin
-            frame_cnt_q <= 10'd0;
-        end else begin
-            frame_cnt_q <= frame_cnt_q + 10'd1;
-        end
+        en_awe_meta1  <= en_awe_cpu;
+        en_awe_meta2  <= en_awe_meta1;
+        en_gus_meta1  <= en_gus_cpu;
+        en_gus_meta2  <= en_gus_meta1;
     end
 
     always_ff @(posedge clk_sdram) begin
         rst_sdr_meta1 <= rst;
         rst_sdr_meta2 <= rst_sdr_meta1;
-        sdr_cke_q     <= ~rst_sdr_meta2;
+    end
+
+    wire rst_aud   = rst_aud_meta2;
+    wire rst_sdram = rst_sdr_meta2;
+    wire en_awe_aud = en_awe_meta2;
+    wire en_gus_aud = en_gus_meta2;
+
+    // ------------------------------------------------------------------------
+    // 44.1 kHz 64-Slot TDM Frame Timing (1024 clk_aud cycles / frame)
+    // ------------------------------------------------------------------------
+    logic [9:0] frame_cnt_q;
+    wire  [5:0] slot_idx  = frame_cnt_q[9:4];
+    wire  [3:0] slot_sub  = frame_cnt_q[3:0];
+    wire        frame_end = (frame_cnt_q == 10'd1023);
+
+    always_ff @(posedge clk_aud) begin
+        if (rst_aud) frame_cnt_q <= 10'd0;
+        else         frame_cnt_q <= frame_cnt_q + 10'd1;
+    end
+
+    // ------------------------------------------------------------------------
+    // Byte/Word ISA Payload Lane Extractor (handles aligned & low-lane buses)
+    // ------------------------------------------------------------------------
+    logic [15:0] isa_w16;
+    logic        isa_is16;
+    always_comb begin
+        isa_is16 = 1'b0;
+        if (isa_req.be == 4'b0010) begin
+            isa_w16 = {8'h00, isa_req.wdata[15:8]};
+        end else if (isa_req.be == 4'b0100) begin
+            isa_w16 = {8'h00, isa_req.wdata[23:16]};
+        end else if (isa_req.be == 4'b1000) begin
+            isa_w16 = {8'h00, isa_req.wdata[31:24]};
+        end else if (isa_req.be == 4'b1100) begin
+            isa_w16  = isa_req.wdata[31:16];
+            isa_is16 = 1'b1;
+        end else if (isa_req.be == 4'b0011) begin
+            isa_w16  = isa_req.wdata[15:0];
+            isa_is16 = 1'b1;
+        end else begin
+            isa_w16 = {8'h00, isa_req.wdata[7:0]};
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // ISA PnP Controller (CTL0044) - Local clk_cpu Domain (0 Wait States)
+    // ------------------------------------------------------------------------
+    logic        pnp_claim;
+    logic [7:0]  pnp_rdata;
+    logic        ldn0_active, ldn2_active;
+    logic [15:0] sb_base, opl_base, emu_base0, emu_base1, emu_base2;
+    logic [3:0]  pnp_irq;
+    logic [2:0]  pnp_dma8, pnp_dma16;
+
+    sb16_awe_pnp u_pnp (
+        .clk_cpu     (clk_cpu),
+        .pci_ce      (pci_ce),
+        .rst         (rst),
+        .en_awe      (en_awe_cpu),
+        .ior         (isa_req.ior),
+        .iow         (isa_req.iow),
+        .aen         (isa_req.aen),
+        .addr        (isa_req.addr[15:0]),
+        .wdata       (isa_w16[7:0]),
+        .claim       (pnp_claim),
+        .rdata       (pnp_rdata),
+        .ldn0_active (ldn0_active),
+        .sb_base     (sb_base),
+        .opl_base    (opl_base),
+        .pnp_irq     (pnp_irq),
+        .pnp_dma8    (pnp_dma8),
+        .pnp_dma16   (pnp_dma16),
+        .ldn2_active (ldn2_active),
+        .emu_base0   (emu_base0),
+        .emu_base1   (emu_base1),
+        .emu_base2   (emu_base2)
+    );
+
+    // ------------------------------------------------------------------------
+    // ISA Address Decode (clk_cpu domain) -> Target Selection
+    // ------------------------------------------------------------------------
+    typedef enum logic [2:0] {
+        TGT_NONE = 3'd0,
+        TGT_SB16 = 3'd1,
+        TGT_OPL3 = 3'd2,
+        TGT_EMU  = 3'd3,
+        TGT_GF1  = 3'd4
+    } io_tgt_e;
+
+    io_tgt_e    dec_tgt;
+    logic [4:0] dec_sub;
+    logic       dec_16port;
+
+    always_comb begin
+        logic [15:0] a;
+        a          = isa_req.addr[15:0];
+        dec_tgt    = TGT_NONE;
+        dec_sub    = 5'd0;
+        dec_16port = 1'b0;
+
+        if (!isa_req.aen && (isa_req.ior || isa_req.iow) && !pnp_claim) begin
+
+            // OPL3 primary (0x388..0x38B) & SB Pro aliases (sb+0..3, sb+8..9)
+            if (ldn0_active && (a[15:2] == opl_base[15:2])) begin
+                dec_tgt = TGT_OPL3;
+                dec_sub = {3'd0, a[1:0]};
+            end else if (ldn0_active && (a[15:4] == sb_base[15:4])) begin
+                case (a[3:0])
+                    4'h0, 4'h1, 4'h2, 4'h3: begin
+                        dec_tgt = TGT_OPL3;
+                        dec_sub = {3'd0, a[1:0]};
+                    end
+                    4'h8, 4'h9: begin
+                        dec_tgt = TGT_OPL3;
+                        dec_sub = {4'd0, a[0]};
+                    end
+                    4'h4, 4'h5, 4'h6, 4'hA, 4'hC, 4'hE, 4'hF: begin
+                        dec_tgt = TGT_SB16;
+                        dec_sub = {1'b0, a[3:0]};
+                    end
+                    default: ;
+                endcase
+            end else if (ldn2_active && (a == emu_base0)) begin
+                dec_tgt = TGT_EMU; dec_sub = 5'd0; dec_16port = 1'b1;
+            end else if (ldn2_active && (a == (emu_base0 + 16'd2))) begin
+                dec_tgt = TGT_EMU; dec_sub = 5'd1; dec_16port = 1'b1;
+            end else if (ldn2_active && (a == emu_base1)) begin
+                dec_tgt = TGT_EMU; dec_sub = 5'd2; dec_16port = 1'b1;
+            end else if (ldn2_active && (a == (emu_base1 + 16'd2))) begin
+                dec_tgt = TGT_EMU; dec_sub = 5'd3; dec_16port = 1'b1;
+            end else if (ldn2_active && (a == emu_base2)) begin
+                dec_tgt = TGT_EMU; dec_sub = 5'd4; dec_16port = 1'b1;
+            end else if (ldn2_active && (a == (emu_base2 + 16'd2))) begin
+                dec_tgt = TGT_EMU; dec_sub = 5'd5; dec_16port = 1'b1;
+            end else if (en_gus_cpu && (a[15:4] == 12'h024)) begin
+                dec_tgt = TGT_GF1; dec_sub = {1'b0, a[3:0]};
+            end else if (en_gus_cpu && (a[15:4] == 12'h034)) begin
+                dec_tgt    = TGT_GF1;
+                dec_sub    = {1'b1, a[3:0]};
+                dec_16port = (a[3:0] == 4'h4) && isa_is16;
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // clk_cpu <-> clk_aud ISA I/O Toggle-Handshake Bridge (iochrdy wait-stated)
+    // ------------------------------------------------------------------------
+    logic        io_busy_cpu_q;
+    logic        io_req_tog_cpu_q;
+    logic        io_ack_meta1, io_ack_meta2;
+    io_tgt_e     io_tgt_cpu_q;
+    logic        io_wr_cpu_q;
+    logic [4:0]  io_sub_cpu_q;
+    logic        io_is16_cpu_q;
+    logic        io_16port_cpu_q;
+    logic [15:0] io_wdata_cpu_q;
+
+    logic        io_req_meta1, io_req_meta2;
+    logic        io_ack_aud_q;
+    logic        io_servicing_aud_q;
+    logic [15:0] io_rdata_aud_q;
+
+    wire io_done_cpu = io_busy_cpu_q && (io_ack_meta2 == io_req_tog_cpu_q);
+
+    always_ff @(posedge clk_cpu) begin
+        io_ack_meta1 <= io_ack_aud_q;
+        io_ack_meta2 <= io_ack_meta1;
+        if (rst) begin
+            io_busy_cpu_q    <= 1'b0;
+            io_req_tog_cpu_q <= 1'b0;
+            io_tgt_cpu_q     <= TGT_NONE;
+            io_wr_cpu_q      <= 1'b0;
+            io_sub_cpu_q     <= 5'd0;
+            io_is16_cpu_q    <= 1'b0;
+            io_16port_cpu_q  <= 1'b0;
+            io_wdata_cpu_q   <= 16'd0;
+        end else if (pci_ce) begin
+            if (!io_busy_cpu_q) begin
+                if (dec_tgt != TGT_NONE) begin
+                    io_busy_cpu_q    <= 1'b1;
+                    io_req_tog_cpu_q <= ~io_req_tog_cpu_q;
+                    io_tgt_cpu_q     <= dec_tgt;
+                    io_wr_cpu_q      <= isa_req.iow;
+                    io_sub_cpu_q     <= dec_sub;
+                    io_is16_cpu_q    <= isa_is16;
+                    io_16port_cpu_q  <= dec_16port;
+                    io_wdata_cpu_q   <= isa_w16;
+                end
+            end else if (io_done_cpu) begin
+                io_busy_cpu_q <= 1'b0;
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // clk_cpu <-> clk_aud ioctl_rom (boot2.rom) Loader Bridge
+    // ------------------------------------------------------------------------
+    logic        rom_req_tog_cpu_q;
+    logic        rom_ack_meta1, rom_ack_meta2;
+    logic [19:0] rom_addr_cpu_q;
+    logic [15:0] rom_wdata_cpu_q;
+    logic        rom_wide_cpu_q;
+
+    logic        rom_req_meta1, rom_req_meta2;
+    logic        rom_ack_aud_q;
+    wire         rom_busy_cpu = (rom_req_tog_cpu_q != rom_ack_meta2);
+    wire         rom_pend_aud = (rom_req_meta2 != rom_ack_aud_q);
+
+    always_ff @(posedge clk_cpu) begin
+        rom_ack_meta1 <= rom_ack_aud_q;
+        rom_ack_meta2 <= rom_ack_meta1;
+        if (rst) begin
+            rom_req_tog_cpu_q <= 1'b0;
+            rom_addr_cpu_q    <= 20'd0;
+            rom_wdata_cpu_q   <= 16'd0;
+            rom_wide_cpu_q    <= 1'b1;
+        end else if (ioctl_rom.download && ioctl_rom.wr && !rom_busy_cpu) begin
+            rom_req_tog_cpu_q <= ~rom_req_tog_cpu_q;
+            rom_addr_cpu_q    <= ioctl_rom.byte_addr;
+            rom_wdata_cpu_q   <= ioctl_rom.wdata;
+            rom_wide_cpu_q    <= ioctl_rom.wide_16;
+        end
+    end
+
+    assign ioctl_wait = rom_busy_cpu;
+
+    // ------------------------------------------------------------------------
+    // clk_cpu <-> clk_aud 3-Channel DMA Bridge (0=SB8, 1=SB16, 2=GF1)
+    // ------------------------------------------------------------------------
+    logic [2:0]  aud_dma_req;
+    logic [2:0]  aud_dma_req_meta1, aud_dma_req_meta2;
+    logic [2:0]  dma_req_tog_cpu_q;
+    logic [2:0]  dma_ack_meta1, dma_ack_meta2;
+    logic [15:0] dma_wdata_cpu_q [0:2];
+    logic [2:0]  dma_tc_cpu_q;
+
+    logic [2:0]  dma_req_meta1, dma_req_meta2;
+    logic [2:0]  dma_ack_aud_q, dma_ack_d1_q, dma_ack_d2_q;
+    logic [2:0]  dma_ack_pulse;
+
+    // Active DMA & IRQ channel numbers synchronized from clk_aud -> clk_cpu
+    logic [2:0]  sb_dma8_ch_aud, sb_dma16_ch_aud, gf1_dma_ch_aud;
+    logic [3:0]  sb_irq_num_aud, gf1_irq_num_aud;
+    logic        sb_irq_pend_aud, gf1_irq_pend_aud;
+    logic        sb_dma8_is_rd_aud, gf1_dma_is_rd_aud, gf1_dma_is16_aud;
+    logic [7:0]  sb_dma8_rdata_aud;
+    logic [15:0] gf1_dma_rdata_aud;
+    logic        awe_mfben_aud;
+
+    logic [2:0]  sb_dma8_ch_meta1, sb_dma8_ch_meta2;
+    logic [2:0]  sb_dma16_ch_meta1, sb_dma16_ch_meta2;
+    logic [2:0]  gf1_dma_ch_meta1, gf1_dma_ch_meta2;
+    logic [3:0]  sb_irq_num_meta1, sb_irq_num_meta2;
+    logic [3:0]  gf1_irq_num_meta1, gf1_irq_num_meta2;
+    logic        sb_irq_meta1, sb_irq_meta2;
+    logic        gf1_irq_meta1, gf1_irq_meta2;
+    logic        mfben_meta1, mfben_meta2;
+
+    always_ff @(posedge clk_cpu) begin
+        aud_dma_req_meta1 <= aud_dma_req;
+        aud_dma_req_meta2 <= aud_dma_req_meta1;
+        dma_ack_meta1     <= dma_ack_d2_q;
+        dma_ack_meta2     <= dma_ack_meta1;
+        sb_dma8_ch_meta1  <= sb_dma8_ch_aud;  sb_dma8_ch_meta2  <= sb_dma8_ch_meta1;
+        sb_dma16_ch_meta1 <= sb_dma16_ch_aud; sb_dma16_ch_meta2 <= sb_dma16_ch_meta1;
+        gf1_dma_ch_meta1  <= gf1_dma_ch_aud;  gf1_dma_ch_meta2  <= gf1_dma_ch_meta1;
+        sb_irq_num_meta1  <= sb_irq_num_aud;  sb_irq_num_meta2  <= sb_irq_num_meta1;
+        gf1_irq_num_meta1 <= gf1_irq_num_aud; gf1_irq_num_meta2 <= gf1_irq_num_meta1;
+        sb_irq_meta1      <= sb_irq_pend_aud; sb_irq_meta2      <= sb_irq_meta1;
+        gf1_irq_meta1     <= gf1_irq_pend_aud; gf1_irq_meta2    <= gf1_irq_meta1;
+        mfben_meta1       <= awe_mfben_aud;   mfben_meta2       <= mfben_meta1;
+
+        if (rst) begin
+            dma_req_tog_cpu_q <= 3'd0;
+            dma_tc_cpu_q      <= 3'd0;
+            for (int k = 0; k < 3; k++) dma_wdata_cpu_q[k] <= 16'd0;
+        end else if (pci_ce) begin
+            // Capture 8237A DMA acknowledges with zero wait states
+            if (ldn0_active && isa_req.dack[sb_dma8_ch_meta2] && (isa_req.iow || isa_req.ior) &&
+                (dma_req_tog_cpu_q[0] == dma_ack_meta2[0])) begin
+                dma_req_tog_cpu_q[0] <= ~dma_req_tog_cpu_q[0];
+                dma_wdata_cpu_q[0]   <= {8'h00, isa_w16[7:0]};
+                dma_tc_cpu_q[0]      <= isa_req.tc;
+            end
+            if (ldn0_active && isa_req.dack[sb_dma16_ch_meta2] && (isa_req.iow || isa_req.ior) &&
+                (sb_dma16_ch_meta2 != sb_dma8_ch_meta2) &&
+                (dma_req_tog_cpu_q[1] == dma_ack_meta2[1])) begin
+                dma_req_tog_cpu_q[1] <= ~dma_req_tog_cpu_q[1];
+                dma_wdata_cpu_q[1]   <= isa_req.wdata[15:0];
+                dma_tc_cpu_q[1]      <= isa_req.tc;
+            end
+            if (en_gus_cpu && isa_req.dack[gf1_dma_ch_meta2] && (isa_req.iow || isa_req.ior) &&
+                (dma_req_tog_cpu_q[2] == dma_ack_meta2[2])) begin
+                dma_req_tog_cpu_q[2] <= ~dma_req_tog_cpu_q[2];
+                dma_wdata_cpu_q[2]   <= isa_req.wdata[15:0];
+                dma_tc_cpu_q[2]      <= isa_req.tc;
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // ISA Response Combiner (clk_cpu domain)
+    // ------------------------------------------------------------------------
+    always_comb begin
+        isa_rsp = isa_rsp_idle();
+
+        // Interrupts (gated by aud_mode)
+        if (en_awe_cpu && ldn0_active && sb_irq_meta2) begin
+            isa_rsp.irq[sb_irq_num_meta2] = 1'b1;
+        end
+        if (en_gus_cpu && gf1_irq_meta2) begin
+            isa_rsp.irq[gf1_irq_num_meta2] = 1'b1;
+        end
+
+        // DMA Requests (asserted only when channel toggle bridge is idle)
+        if (en_awe_cpu && ldn0_active && aud_dma_req_meta2[0] && (dma_req_tog_cpu_q[0] == dma_ack_meta2[0])) begin
+            isa_rsp.drq[sb_dma8_ch_meta2] = 1'b1;
+        end
+        if (en_awe_cpu && ldn0_active && aud_dma_req_meta2[1] && (dma_req_tog_cpu_q[1] == dma_ack_meta2[1])) begin
+            isa_rsp.drq[sb_dma16_ch_meta2] = 1'b1;
+        end
+        if (en_gus_cpu && aud_dma_req_meta2[2] && (dma_req_tog_cpu_q[2] == dma_ack_meta2[2])) begin
+            isa_rsp.drq[gf1_dma_ch_meta2] = 1'b1;
+        end
+
+        // I/O & DMA Read Responses
+        if (pnp_claim) begin
+            isa_rsp.claim   = 1'b1;
+            isa_rsp.iochrdy = 1'b1;
+            isa_rsp.rdata   = {4{pnp_rdata}};
+        end else if (io_busy_cpu_q) begin
+            isa_rsp.claim   = 1'b1;
+            isa_rsp.iochrdy = io_done_cpu;
+            isa_rsp.rdata   = io_16port_cpu_q ? {io_rdata_aud_q, io_rdata_aud_q} : {4{io_rdata_aud_q[7:0]}};
+        end else if (dec_tgt != TGT_NONE) begin
+            isa_rsp.claim   = 1'b1;
+            isa_rsp.iochrdy = 1'b0;
+        end else if (ldn0_active && isa_req.dack[sb_dma8_ch_meta2] && isa_req.ior) begin
+            isa_rsp.claim   = 1'b1;
+            isa_rsp.iochrdy = 1'b1;
+            isa_rsp.rdata   = {4{sb_dma8_rdata_aud}};
+        end else if (en_gus_cpu && isa_req.dack[gf1_dma_ch_meta2] && isa_req.ior) begin
+            isa_rsp.claim   = 1'b1;
+            isa_rsp.iochrdy = 1'b1;
+            isa_rsp.rdata   = {gf1_dma_rdata_aud, gf1_dma_rdata_aud};
+        end
+    end
+
+    assign awe_mfben = en_awe_cpu && mfben_meta2;
+
+    // ------------------------------------------------------------------------
+    // clk_aud Domain: Submodule Wiring & CDC Dispatch
+    // ------------------------------------------------------------------------
+    logic        sb_reg_rd, sb_reg_wr;
+    logic [7:0]  sb_reg_rdata;
+    logic        opl_reg_rd, opl_reg_wr;
+    logic [7:0]  opl_reg_rdata;
+    logic        emu_reg_req, emu_reg_ready;
+    logic [15:0] emu_reg_rdata;
+    logic        gf1_reg_req, gf1_reg_ready;
+    logic [15:0] gf1_reg_rdata;
+
+    // Sync incoming toggles from clk_cpu into clk_aud
+    always_ff @(posedge clk_aud) begin
+        io_req_meta1  <= io_req_tog_cpu_q;
+        io_req_meta2  <= io_req_meta1;
+        rom_req_meta1 <= rom_req_tog_cpu_q;
+        rom_req_meta2 <= rom_req_meta1;
+        dma_req_meta1 <= dma_req_tog_cpu_q;
+        dma_req_meta2 <= dma_req_meta1;
+
+        if (rst_aud) begin
+            io_ack_aud_q       <= 1'b0;
+            io_servicing_aud_q <= 1'b0;
+            io_rdata_aud_q     <= 16'd0;
+            dma_ack_aud_q      <= 3'd0;
+            dma_ack_d1_q       <= 3'd0;
+            dma_ack_d2_q       <= 3'd0;
+            dma_ack_pulse      <= 3'd0;
+            sb_reg_rd          <= 1'b0;
+            sb_reg_wr          <= 1'b0;
+            opl_reg_rd         <= 1'b0;
+            opl_reg_wr         <= 1'b0;
+            emu_reg_req        <= 1'b0;
+            gf1_reg_req        <= 1'b0;
+        end else begin
+            sb_reg_rd     <= 1'b0;
+            sb_reg_wr     <= 1'b0;
+            opl_reg_rd    <= 1'b0;
+            opl_reg_wr    <= 1'b0;
+            emu_reg_req   <= 1'b0;
+            gf1_reg_req   <= 1'b0;
+            dma_ack_pulse <= 3'd0;
+
+            // DMA acknowledge pulses in clk_aud (delay ack toggle 2 cycles so aud_dma_req settles first)
+            dma_ack_d1_q <= dma_ack_aud_q;
+            dma_ack_d2_q <= dma_ack_d1_q;
+            for (int k = 0; k < 3; k++) begin
+                if (dma_req_meta2[k] != dma_ack_aud_q[k]) begin
+                    dma_ack_aud_q[k] <= dma_req_meta2[k];
+                    dma_ack_pulse[k] <= 1'b1;
+                end
+            end
+
+            // ISA I/O dispatch in clk_aud
+            if (!io_servicing_aud_q) begin
+                if (io_req_meta2 != io_ack_aud_q) begin
+                    case (io_tgt_cpu_q)
+                        TGT_SB16: begin
+                            sb_reg_rd      <= !io_wr_cpu_q;
+                            sb_reg_wr      <= io_wr_cpu_q;
+                            io_rdata_aud_q <= {8'h00, sb_reg_rdata};
+                            io_ack_aud_q   <= io_req_meta2;
+                        end
+                        TGT_OPL3: begin
+                            opl_reg_rd     <= !io_wr_cpu_q;
+                            opl_reg_wr     <= io_wr_cpu_q;
+                            io_rdata_aud_q <= {8'h00, opl_reg_rdata};
+                            io_ack_aud_q   <= io_req_meta2;
+                        end
+                        TGT_EMU: begin
+                            emu_reg_req        <= 1'b1;
+                            io_servicing_aud_q <= 1'b1;
+                        end
+                        TGT_GF1: begin
+                            gf1_reg_req        <= 1'b1;
+                            io_servicing_aud_q <= 1'b1;
+                        end
+                        default: begin
+                            io_rdata_aud_q <= 16'hFFFF;
+                            io_ack_aud_q   <= io_req_meta2;
+                        end
+                    endcase
+                end
+            end else begin
+                if ((io_tgt_cpu_q == TGT_EMU) && emu_reg_ready) begin
+                    io_rdata_aud_q     <= emu_reg_rdata;
+                    io_ack_aud_q       <= io_req_meta2;
+                    io_servicing_aud_q <= 1'b0;
+                end else if ((io_tgt_cpu_q == TGT_GF1) && gf1_reg_ready) begin
+                    io_rdata_aud_q     <= gf1_reg_rdata;
+                    io_ack_aud_q       <= io_req_meta2;
+                    io_servicing_aud_q <= 1'b0;
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Submodule 1: Shared 90.3168 MHz 64-Slot 16-Bit GPIO SDRAM Controller
+    // ------------------------------------------------------------------------
+    logic        sdram_init_done;
+    logic        emu_v_valid, emu_v_rvalid;
+    logic [25:0] emu_v_a0, emu_v_a1, emu_v_a2, emu_v_a3;
+    logic [15:0] emu_v_d0, emu_v_d1, emu_v_d2, emu_v_d3;
+
+    logic        fx_op0_valid, fx_op0_we, fx_op1_valid, fx_op1_we, fx_done;
+    logic [25:0] fx_op0_addr, fx_op1_addr;
+    logic [15:0] fx_op0_wdata, fx_op1_wdata, fx_rdata0, fx_rdata1;
+
+    logic        gf1_v_valid, gf1_v_rvalid;
+    logic [25:0] gf1_v_a0, gf1_v_a1;
+    logic [15:0] gf1_v_d0, gf1_v_d1;
+
+    aud_sdram_req_t emu_sm_req, gf1_dram_req, host_sdram_req;
+    aud_sdram_rsp_t emu_sm_rsp, gf1_dram_rsp, host_sdram_rsp;
+    logic           host_allow_rom_wr;
+    logic [1:0]     host_owner_q; // 0=none, 1=ioctl_rom, 2=emu_sm, 3=gf1_dram
+
+    always_comb begin
+        host_sdram_req    = AUD_SDRAM_REQ_IDLE;
+        host_allow_rom_wr = 1'b0;
+        if (rom_pend_aud) begin
+            host_sdram_req.valid     = 1'b1;
+            host_sdram_req.we        = 1'b1;
+            host_sdram_req.word_addr = AUD_EMU_ROM_WORD_BASE + {7'd0, rom_addr_cpu_q[19:1]};
+            host_sdram_req.wdata     = rom_wide_cpu_q ? rom_wdata_cpu_q : {rom_wdata_cpu_q[7:0], rom_wdata_cpu_q[7:0]};
+            host_sdram_req.be        = rom_wide_cpu_q ? 2'b11 : (rom_addr_cpu_q[0] ? 2'b10 : 2'b01);
+            host_allow_rom_wr        = 1'b1;
+        end else if (emu_sm_req.valid) begin
+            host_sdram_req = emu_sm_req;
+        end else if (gf1_dram_req.valid) begin
+            host_sdram_req = gf1_dram_req;
+        end
+    end
+
+    // Track which host client was accepted at slot_sub == 1 of slots 50..61
+    always_ff @(posedge clk_aud) begin
+        if (rst_aud) begin
+            host_owner_q  <= 2'd0;
+            rom_ack_aud_q <= 1'b0;
+        end else begin
+            if ((slot_idx >= 6'(AUD_SLOT_HOST_IO_LO)) && (slot_idx <= 6'(AUD_SLOT_HOST_IO_HI)) &&
+                (slot_sub == 4'd1) && sdram_init_done) begin
+                if (rom_pend_aud)           host_owner_q <= 2'd1;
+                else if (emu_sm_req.valid)  host_owner_q <= 2'd2;
+                else if (gf1_dram_req.valid) host_owner_q <= 2'd3;
+                else                        host_owner_q <= 2'd0;
+            end
+            if (host_sdram_rsp.ready && (host_owner_q == 2'd1)) begin
+                rom_ack_aud_q <= rom_req_meta2;
+                host_owner_q  <= 2'd0;
+            end else if (host_sdram_rsp.ready) begin
+                host_owner_q  <= 2'd0;
+            end
+        end
     end
 
     always_comb begin
-        isa_rsp            = isa_rsp_idle();
-        ioctl_wait         = 1'b0;
-        awe_mfben          = 1'b0;
-        pcm_out            = AUD_PCM_IDLE;
-        pcm_out.valid_44k1 = (frame_cnt_q == 10'd1023);
-
-        sdram_cke          = sdr_cke_q;
-        sdram_a            = 13'd0;
-        sdram_ba           = 2'd0;
-        sdram_dq_o         = 16'd0;
-        sdram_dq_oe        = 1'b0;
-        sdram_dqml         = 1'b1;
-        sdram_dqmh         = 1'b1;
-        sdram_ncs          = 1'b1;
-        sdram_ncas         = 1'b1;
-        sdram_nras         = 1'b1;
-        sdram_nwe          = 1'b1;
+        emu_sm_rsp   = AUD_SDRAM_RSP_IDLE;
+        gf1_dram_rsp = AUD_SDRAM_RSP_IDLE;
+        if (host_owner_q == 2'd2) emu_sm_rsp   = host_sdram_rsp;
+        if (host_owner_q == 2'd3) gf1_dram_rsp = host_sdram_rsp;
     end
+
+    aud_sdram_ctrl u_sdram (
+        .clk_aud           (clk_aud),
+        .clk_sdram         (clk_sdram),
+        .rst_aud           (rst_aud),
+        .rst_sdram         (rst_sdram),
+        .slot_idx          (slot_idx),
+        .slot_sub          (slot_sub),
+        .init_done         (sdram_init_done),
+        .emu_v_valid       (emu_v_valid),
+        .emu_v_addr0       (emu_v_a0),
+        .emu_v_addr1       (emu_v_a1),
+        .emu_v_addr2       (emu_v_a2),
+        .emu_v_addr3       (emu_v_a3),
+        .emu_v_rvalid      (emu_v_rvalid),
+        .emu_v_rdata0      (emu_v_d0),
+        .emu_v_rdata1      (emu_v_d1),
+        .emu_v_rdata2      (emu_v_d2),
+        .emu_v_rdata3      (emu_v_d3),
+        .fx_op0_valid      (fx_op0_valid),
+        .fx_op0_we         (fx_op0_we),
+        .fx_op0_addr       (fx_op0_addr),
+        .fx_op0_wdata      (fx_op0_wdata),
+        .fx_op1_valid      (fx_op1_valid),
+        .fx_op1_we         (fx_op1_we),
+        .fx_op1_addr       (fx_op1_addr),
+        .fx_op1_wdata      (fx_op1_wdata),
+        .fx_done           (fx_done),
+        .fx_rdata0         (fx_rdata0),
+        .fx_rdata1         (fx_rdata1),
+        .gf1_v_valid       (gf1_v_valid),
+        .gf1_v_addr0       (gf1_v_a0),
+        .gf1_v_addr1       (gf1_v_a1),
+        .gf1_v_rvalid      (gf1_v_rvalid),
+        .gf1_v_rdata0      (gf1_v_d0),
+        .gf1_v_rdata1      (gf1_v_d1),
+        .host_req          (host_sdram_req),
+        .host_allow_rom_wr (host_allow_rom_wr),
+        .host_rsp          (host_sdram_rsp),
+        .sdram_cke         (sdram_cke),
+        .sdram_a           (sdram_a),
+        .sdram_ba          (sdram_ba),
+        .sdram_dq_o        (sdram_dq_o),
+        .sdram_dq_oe       (sdram_dq_oe),
+        .sdram_dq_i        (sdram_dq_i),
+        .sdram_dqml        (sdram_dqml),
+        .sdram_dqmh        (sdram_dqmh),
+        .sdram_ncs         (sdram_ncs),
+        .sdram_ncas        (sdram_ncas),
+        .sdram_nras        (sdram_nras),
+        .sdram_nwe         (sdram_nwe)
+    );
+
+    // ------------------------------------------------------------------------
+    // Submodule 2: Sound Blaster 16 DSP v4.05 + CT1745 Mixer
+    // ------------------------------------------------------------------------
+    logic [4:0]         mix_master_l, mix_master_r;
+    logic [4:0]         mix_voice_l,  mix_voice_r;
+    logic [4:0]         mix_midi_l,   mix_midi_r;
+    logic               sb_dma16_folded;
+    logic signed [15:0] sb_pcm_l, sb_pcm_r;
+
+    sb16_dsp u_sb16 (
+        .clk_aud      (clk_aud),
+        .rst_aud      (rst_aud),
+        .en_awe       (en_awe_aud),
+        .reg_rd       (sb_reg_rd),
+        .reg_wr       (sb_reg_wr),
+        .reg_off      (io_sub_cpu_q[3:0]),
+        .reg_wdata    (io_wdata_cpu_q[7:0]),
+        .reg_rdata    (sb_reg_rdata),
+        .dma8_req     (aud_dma_req[0]),
+        .dma8_is_read (sb_dma8_is_rd_aud),
+        .dma8_rdata   (sb_dma8_rdata_aud),
+        .dma8_ack     (dma_ack_pulse[0]),
+        .dma8_wdata   (dma_wdata_cpu_q[0][7:0]),
+        .dma16_req    (aud_dma_req[1]),
+        .dma16_ack    (dma_ack_pulse[1]),
+        .dma16_wdata  (dma_wdata_cpu_q[1]),
+        .irq_pending  (sb_irq_pend_aud),
+        .irq_num      (sb_irq_num_aud),
+        .dma8_ch      (sb_dma8_ch_aud),
+        .dma16_ch     (sb_dma16_ch_aud),
+        .dma16_folded (sb_dma16_folded),
+        .awe_mfben    (awe_mfben_aud),
+        .mix_master_l (mix_master_l),
+        .mix_master_r (mix_master_r),
+        .mix_voice_l  (mix_voice_l),
+        .mix_voice_r  (mix_voice_r),
+        .mix_midi_l   (mix_midi_l),
+        .mix_midi_r   (mix_midi_r),
+        .pcm_l        (sb_pcm_l),
+        .pcm_r        (sb_pcm_r)
+    );
+
+    // ------------------------------------------------------------------------
+    // Submodule 3: Yamaha YMF262 (OPL3) FM Synthesizer
+    // ------------------------------------------------------------------------
+    logic signed [15:0] opl3_l, opl3_r;
+
+    ymf262_opl3 u_opl3 (
+        .clk_aud   (clk_aud),
+        .rst_aud   (rst_aud),
+        .en_awe    (en_awe_aud),
+        .reg_rd    (opl_reg_rd),
+        .reg_wr    (opl_reg_wr),
+        .port_off  (io_sub_cpu_q[1:0]),
+        .reg_wdata (io_wdata_cpu_q[7:0]),
+        .reg_rdata (opl_reg_rdata),
+        .fm_l      (opl3_l),
+        .fm_r      (opl3_r)
+    );
+
+    // ------------------------------------------------------------------------
+    // Submodule 4: E-mu EMU8000 (CT1971) 32-Voice Wavetable + 24-Bit FX Engine
+    // ------------------------------------------------------------------------
+    logic               fm_passthrough_active;
+    logic signed [23:0] emu_pcm_l, emu_pcm_r;
+
+    emu8000 u_emu8000 (
+        .clk_aud               (clk_aud),
+        .rst_aud               (rst_aud),
+        .en_awe                (en_awe_aud),
+        .slot_idx              (slot_idx),
+        .slot_sub              (slot_sub),
+        .frame_end             (frame_end),
+        .reg_req               (emu_reg_req),
+        .reg_wr                (io_wr_cpu_q),
+        .port_sel              (io_sub_cpu_q[2:0]),
+        .reg_wdata             (io_wdata_cpu_q),
+        .reg_ready             (emu_reg_ready),
+        .reg_rdata             (emu_reg_rdata),
+        .opl3_l                (opl3_l),
+        .opl3_r                (opl3_r),
+        .fm_passthrough_active (fm_passthrough_active),
+        .v_sdram_valid         (emu_v_valid),
+        .v_sdram_addr0         (emu_v_a0),
+        .v_sdram_addr1         (emu_v_a1),
+        .v_sdram_addr2         (emu_v_a2),
+        .v_sdram_addr3         (emu_v_a3),
+        .v_sdram_rvalid        (emu_v_rvalid),
+        .v_sdram_rdata0        (emu_v_d0),
+        .v_sdram_rdata1        (emu_v_d1),
+        .v_sdram_rdata2        (emu_v_d2),
+        .v_sdram_rdata3        (emu_v_d3),
+        .fx_op0_valid          (fx_op0_valid),
+        .fx_op0_we             (fx_op0_we),
+        .fx_op0_addr           (fx_op0_addr),
+        .fx_op0_wdata          (fx_op0_wdata),
+        .fx_op1_valid          (fx_op1_valid),
+        .fx_op1_we             (fx_op1_we),
+        .fx_op1_addr           (fx_op1_addr),
+        .fx_op1_wdata          (fx_op1_wdata),
+        .fx_done               (fx_done),
+        .fx_rdata0             (fx_rdata0),
+        .fx_rdata1             (fx_rdata1),
+        .sm_sdram_req          (emu_sm_req),
+        .sm_sdram_rsp          (emu_sm_rsp),
+        .pcm_l                 (emu_pcm_l),
+        .pcm_r                 (emu_pcm_r)
+    );
+
+    // ------------------------------------------------------------------------
+    // Submodule 5: Gravis UltraSound Classic (ICS GF1)
+    // ------------------------------------------------------------------------
+    logic signed [23:0] gf1_pcm_l, gf1_pcm_r;
+
+    gus_gf1 u_gf1 (
+        .clk_aud        (clk_aud),
+        .rst_aud        (rst_aud),
+        .en_gus         (en_gus_aud),
+        .slot_idx       (slot_idx),
+        .slot_sub       (slot_sub),
+        .reg_req        (gf1_reg_req),
+        .reg_wr         (io_wr_cpu_q),
+        .port_hi        (io_sub_cpu_q[4]),
+        .port_off       (io_sub_cpu_q[3:0]),
+        .is_16bit       (io_is16_cpu_q),
+        .reg_wdata      (io_wdata_cpu_q),
+        .reg_ready      (gf1_reg_ready),
+        .reg_rdata      (gf1_reg_rdata),
+        .dma_req        (aud_dma_req[2]),
+        .dma_is_read    (gf1_dma_is_rd_aud),
+        .dma_is_16bit   (gf1_dma_is16_aud),
+        .dma_rdata      (gf1_dma_rdata_aud),
+        .dma_ack        (dma_ack_pulse[2]),
+        .dma_tc         (dma_tc_cpu_q[2]),
+        .dma_wdata      (dma_wdata_cpu_q[2]),
+        .irq_pending    (gf1_irq_pend_aud),
+        .irq_num        (gf1_irq_num_aud),
+        .dma_ch         (gf1_dma_ch_aud),
+        .v_sdram_valid  (gf1_v_valid),
+        .v_sdram_addr0  (gf1_v_a0),
+        .v_sdram_addr1  (gf1_v_a1),
+        .v_sdram_rvalid (gf1_v_rvalid),
+        .v_sdram_rdata0 (gf1_v_d0),
+        .v_sdram_rdata1 (gf1_v_d1),
+        .dram_sdram_req (gf1_dram_req),
+        .dram_sdram_rsp (gf1_dram_rsp),
+        .pcm_l          (gf1_pcm_l),
+        .pcm_r          (gf1_pcm_r)
+    );
+
+    // ------------------------------------------------------------------------
+    // 24-Bit Signed Stereo 44.1 kHz Master Mixer (0 DSPs via 5-bit shift-add)
+    // ------------------------------------------------------------------------
+    function automatic logic signed [23:0] scale16_to_24(
+        input logic signed [15:0] s,
+        input logic [4:0]         g
+    );
+        logic signed [23:0] s_ext, acc;
+        s_ext = {{8{s[15]}}, s};
+        acc   = (g[0] ? s_ext : 24'sd0) +
+                (g[1] ? (s_ext <<< 1) : 24'sd0) +
+                (g[2] ? (s_ext <<< 2) : 24'sd0) +
+                (g[3] ? (s_ext <<< 3) : 24'sd0) +
+                (g[4] ? (s_ext <<< 4) : 24'sd0);
+        // Scale 16b * 5b = 21b up by << 2 -> +/- 2^22 headroom in 24b
+        scale16_to_24 = acc <<< 2;
+    endfunction
+
+    logic signed [23:0] pcm_l_out_q, pcm_r_out_q;
+    logic               pcm_valid_q;
+
+    always_ff @(posedge clk_aud) begin
+        if (rst_aud) begin
+            pcm_l_out_q <= 24'sd0;
+            pcm_r_out_q <= 24'sd0;
+            pcm_valid_q <= 1'b0;
+        end else begin
+            pcm_valid_q <= frame_end;
+            if (frame_end) begin
+                logic signed [25:0] mix_l, mix_r;
+                logic signed [23:0] sb_l24, sb_r24, fm_l24, fm_r24;
+
+                sb_l24 = scale16_to_24(sb_pcm_l, mix_voice_l);
+                sb_r24 = scale16_to_24(sb_pcm_r, mix_voice_r);
+                fm_l24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_l, mix_midi_l);
+                fm_r24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_r, mix_midi_r);
+
+                mix_l = (en_awe_aud ? ({{2{sb_l24[23]}}, sb_l24} +
+                                       {{2{fm_l24[23]}}, fm_l24} +
+                                       {{2{emu_pcm_l[23]}}, emu_pcm_l}) : 26'sd0) +
+                        (en_gus_aud ? {{2{gf1_pcm_l[23]}}, gf1_pcm_l} : 26'sd0);
+
+                mix_r = (en_awe_aud ? ({{2{sb_r24[23]}}, sb_r24} +
+                                       {{2{fm_r24[23]}}, fm_r24} +
+                                       {{2{emu_pcm_r[23]}}, emu_pcm_r}) : 26'sd0) +
+                        (en_gus_aud ? {{2{gf1_pcm_r[23]}}, gf1_pcm_r} : 26'sd0);
+
+                if (mix_l > 26'sd8388607)       pcm_l_out_q <= 24'sd8388607;
+                else if (mix_l < -26'sd8388608) pcm_l_out_q <= 24'sh800000;
+                else                            pcm_l_out_q <= mix_l[23:0];
+
+                if (mix_r > 26'sd8388607)       pcm_r_out_q <= 24'sd8388607;
+                else if (mix_r < -26'sd8388608) pcm_r_out_q <= 24'sh800000;
+                else                            pcm_r_out_q <= mix_r[23:0];
+            end
+        end
+    end
+
+    assign pcm_out.valid_44k1 = pcm_valid_q;
+    assign pcm_out.left       = pcm_l_out_q;
+    assign pcm_out.right      = pcm_r_out_q;
 
 endmodule

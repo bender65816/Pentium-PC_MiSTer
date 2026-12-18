@@ -15,18 +15,20 @@ module p1e_syn_top
     output logic [7:0] out_vga_digest
 );
 
-    localparam int IN_W  = $bits(pci_m2t_t) + $bits(isa_req_t) + $bits(ddr3_rsp_t);
-    localparam int OUT_W = $bits(pci_t2m_t) + 1 + $bits(isa_rsp_t) + $bits(ddr3_req_t);
+    localparam int IN_W  = $bits(rom_ioctl_t) + $bits(pci_m2t_t) + $bits(isa_req_t) + 2*$bits(ddr3_rsp_t);
+    localparam int OUT_W = 1 + $bits(pci_t2m_t) + 1 + $bits(isa_rsp_t) + 2*$bits(ddr3_req_t);
 
     logic [IN_W-1:0]  in_sr_q;
+    rom_ioctl_t       vbe_ioctl;
     pci_m2t_t         pci_m2t;
     isa_req_t         isa_req;
-    ddr3_rsp_t        ddr3_rsp;
+    ddr3_rsp_t        ddr3_scan_rsp, ddr3_draw_rsp;
 
+    logic             vbe_wait;
     pci_t2m_t         pci_t2m;
     logic             inta_n;
     isa_rsp_t         isa_rsp;
-    ddr3_req_t        ddr3_req;
+    ddr3_req_t        ddr3_scan_req, ddr3_draw_req;
     logic             ce_pixel, vga_hs, vga_vs, vga_de;
     logic [7:0]       vga_r, vga_g, vga_b;
 
@@ -38,32 +40,36 @@ module p1e_syn_top
         end
     end
 
-    assign {pci_m2t, isa_req, ddr3_rsp} = in_sr_q;
+    assign {vbe_ioctl, pci_m2t, isa_req, ddr3_scan_rsp, ddr3_draw_rsp} = in_sr_q;
 
     mga2064w_top u_dut (
-        .clk_cpu  (clk_cpu),
-        .pci_ce   (1'b1),
-        .clk_vga  (clk_vga),
-        .rst      (rst),
-        .pci_m2t  (pci_m2t),
-        .pci_t2m  (pci_t2m),
-        .inta_n   (inta_n),
-        .isa_req  (isa_req),
-        .isa_rsp  (isa_rsp),
-        .ddr3_req (ddr3_req),
-        .ddr3_rsp (ddr3_rsp),
-        .ce_pixel (ce_pixel),
-        .vga_r    (vga_r),
-        .vga_g    (vga_g),
-        .vga_b    (vga_b),
-        .vga_hs   (vga_hs),
-        .vga_vs   (vga_vs),
-        .vga_de   (vga_de)
+        .clk_cpu       (clk_cpu),
+        .pci_ce        (1'b1),
+        .clk_vga       (clk_vga),
+        .rst           (rst),
+        .vbe_ioctl     (vbe_ioctl),
+        .vbe_wait      (vbe_wait),
+        .pci_m2t       (pci_m2t),
+        .pci_t2m       (pci_t2m),
+        .inta_n        (inta_n),
+        .isa_req       (isa_req),
+        .isa_rsp       (isa_rsp),
+        .ddr3_scan_req (ddr3_scan_req),
+        .ddr3_scan_rsp (ddr3_scan_rsp),
+        .ddr3_draw_req (ddr3_draw_req),
+        .ddr3_draw_rsp (ddr3_draw_rsp),
+        .ce_pixel      (ce_pixel),
+        .vga_r         (vga_r),
+        .vga_g         (vga_g),
+        .vga_b         (vga_b),
+        .vga_hs        (vga_hs),
+        .vga_vs        (vga_vs),
+        .vga_de        (vga_de)
     );
 
     logic [OUT_W-1:0] out_bus;
     logic [7:0]       out_fold;
-    assign out_bus = {pci_t2m, inta_n, isa_rsp, ddr3_req};
+    assign out_bus = {vbe_wait, pci_t2m, inta_n, isa_rsp, ddr3_scan_req, ddr3_draw_req};
 
     always_comb begin
         out_fold = 8'd0;

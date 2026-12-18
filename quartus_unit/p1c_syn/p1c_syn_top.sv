@@ -13,30 +13,39 @@ module p1c_syn_top
     output logic [7:0] out_digest
 );
 
-    localparam int IN_W  = 1 + $bits(host_req_t) + $bits(snoop_rsp_t) + $bits(pci_t2m_t) +
+    localparam int IN_W  = 1 + 3 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
+                           $bits(host_req_t) + $bits(snoop_rsp_t) + $bits(pci_t2m_t) +
                            $bits(pci_bm_req_t) + 4 + $bits(isa_rsp_t) + $bits(ddr3_rsp_t);
-    localparam int OUT_W = $bits(host_rsp_t) + $bits(snoop_req_t) + $bits(cpu_sideband_t) +
-                           $bits(pci_m2t_t) + $bits(pci_bm_rsp_t) + $bits(isa_req_t) +
-                           $bits(ddr3_req_t) + 8;
+    localparam int OUT_W = 1 + 4*$bits(blk_hps_o_t) + $bits(host_rsp_t) + $bits(snoop_req_t) +
+                           $bits(cpu_sideband_t) + $bits(pci_m2t_t) + $bits(pci_bm_rsp_t) +
+                           $bits(isa_req_t) + $bits(ddr3_req_t) + 2 + 8;
 
-    logic [IN_W-1:0]  in_sr_q;
-    logic             cfg_id_440fx;
-    host_req_t        host_req;
-    snoop_rsp_t       snoop_rsp;
-    pci_t2m_t         pci_t2m;
-    pci_bm_req_t      pci_bm_req;
-    logic [3:0]       pirq_n;
-    isa_rsp_t         isa_rsp;
-    ddr3_rsp_t        ddr3_rsp;
+    logic [IN_W-1:0]   in_sr_q;
+    logic              cfg_id_440fx;
+    logic [2:0]        cfg_ram_sz;
+    logic [64:0]       hps_rtc;
+    rom_ioctl_t        bios_ioctl;
+    blk_hps_i_t [3:0]  ide_blk_i;
+    host_req_t         host_req;
+    snoop_rsp_t        snoop_rsp;
+    pci_t2m_t          pci_t2m;
+    pci_bm_req_t       pci_bm_req;
+    logic [3:0]        pirq_n;
+    isa_rsp_t          isa_rsp;
+    ddr3_rsp_t         ddr3_rsp;
 
-    host_rsp_t        host_rsp;
-    snoop_req_t       snoop_req;
-    cpu_sideband_t    sideband;
-    pci_m2t_t         pci_m2t;
-    pci_bm_rsp_t      pci_bm_rsp;
-    isa_req_t         isa_req;
-    ddr3_req_t        ddr3_req;
-    logic [7:0]       port80_post;
+    logic              bios_wait;
+    blk_hps_o_t [3:0]  ide_blk_o;
+    host_rsp_t         host_rsp;
+    snoop_req_t        snoop_req;
+    cpu_sideband_t     sideband;
+    pci_m2t_t          pci_m2t;
+    pci_bm_rsp_t       pci_bm_rsp;
+    isa_req_t          isa_req;
+    ddr3_req_t         ddr3_req;
+    logic              pc_spkr_out;
+    logic              acpi_soft_off;
+    logic [7:0]        port80_post;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
@@ -46,33 +55,43 @@ module p1c_syn_top
         end
     end
 
-    assign {cfg_id_440fx, host_req, snoop_rsp, pci_t2m, pci_bm_req, pirq_n, isa_rsp, ddr3_rsp} = in_sr_q;
+    assign {cfg_id_440fx, cfg_ram_sz, hps_rtc, bios_ioctl, ide_blk_i,
+            host_req, snoop_rsp, pci_t2m, pci_bm_req, pirq_n, isa_rsp, ddr3_rsp} = in_sr_q;
 
     chipset_430tx_piix4 u_dut (
-        .clk_cpu      (clk_cpu),
-        .pci_ce       (1'b1),
-        .rst          (rst),
-        .cfg_id_440fx (cfg_id_440fx),
-        .host_req     (host_req),
-        .host_rsp     (host_rsp),
-        .snoop_req    (snoop_req),
-        .snoop_rsp    (snoop_rsp),
-        .sideband     (sideband),
-        .pci_m2t      (pci_m2t),
-        .pci_t2m      (pci_t2m),
-        .pci_bm_req   (pci_bm_req),
-        .pci_bm_rsp   (pci_bm_rsp),
-        .pirq_n       (pirq_n),
-        .isa_req      (isa_req),
-        .isa_rsp      (isa_rsp),
-        .ddr3_req     (ddr3_req),
-        .ddr3_rsp     (ddr3_rsp),
-        .port80_post  (port80_post)
+        .clk_cpu       (clk_cpu),
+        .pci_ce        (1'b1),
+        .rst           (rst),
+        .cfg_id_440fx  (cfg_id_440fx),
+        .cfg_ram_sz    (cfg_ram_sz),
+        .hps_rtc       (hps_rtc),
+        .bios_ioctl    (bios_ioctl),
+        .bios_wait     (bios_wait),
+        .ide_blk_i     (ide_blk_i),
+        .ide_blk_o     (ide_blk_o),
+        .host_req      (host_req),
+        .host_rsp      (host_rsp),
+        .snoop_req     (snoop_req),
+        .snoop_rsp     (snoop_rsp),
+        .sideband      (sideband),
+        .pci_m2t       (pci_m2t),
+        .pci_t2m       (pci_t2m),
+        .pci_bm_req    (pci_bm_req),
+        .pci_bm_rsp    (pci_bm_rsp),
+        .pirq_n        (pirq_n),
+        .isa_req       (isa_req),
+        .isa_rsp       (isa_rsp),
+        .ddr3_req      (ddr3_req),
+        .ddr3_rsp      (ddr3_rsp),
+        .pc_spkr_out   (pc_spkr_out),
+        .acpi_soft_off (acpi_soft_off),
+        .port80_post   (port80_post)
     );
 
     logic [OUT_W-1:0] out_bus;
     logic [7:0]       out_fold;
-    assign out_bus = {host_rsp, snoop_req, sideband, pci_m2t, pci_bm_rsp, isa_req, ddr3_req, port80_post};
+    assign out_bus = {bios_wait, ide_blk_o, host_rsp, snoop_req, sideband,
+                      pci_m2t, pci_bm_rsp, isa_req, ddr3_req, pc_spkr_out, acpi_soft_off, port80_post};
 
     always_comb begin
         out_fold = 8'd0;

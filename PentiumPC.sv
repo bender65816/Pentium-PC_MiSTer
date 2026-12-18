@@ -9,6 +9,7 @@ module emu
 );
 
 import ddr3_map_pkg::*;
+import isa_pkg::*;
 import aud_sdram_pkg::*;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 3'bZZZ;
@@ -23,12 +24,10 @@ assign HDMI_BOB_DEINT = 1'b0;
 
 assign AUDIO_S   = 1'b1;
 assign AUDIO_MIX = status[20:19];
-assign LED_POWER = 2'b00;
-assign LED_DISK  = 2'b00;
+assign LED_POWER = {1'b1, ~acpi_soft_off};
+assign LED_DISK  = {1'b1, (|sd_rd) | (|sd_wr)};
 assign BUTTONS   = 2'b00;
-assign USER_OUT  = 7'h7F;
-assign UART_RTS  = 1'b0;
-assign UART_DTR  = 1'b0;
+assign USER_OUT  = {6'h3F, midi_txd};
 
 `include "build_id.v"
 localparam CONF_STR = {
@@ -42,6 +41,7 @@ localparam CONF_STR = {
     "SC5,VHDIMG,IDE 1 Slave (HDD);",
     "-;",
     "O[2:1],Audio Card,AWE32,GUS,Both,Off;",
+    "O[6:4],Memory,256MB,128MB,64MB,32MB,16MB;",
     "O[3],Chipset ID,430TX (7100),440FX (1237);",
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
@@ -93,10 +93,14 @@ wire   [1:0] buttons;
 wire         forced_scandoubler;
 wire         direct_video;
 wire  [21:0] gamma_bus;
+wire  [64:0] hps_rtc;
 
 wire  [10:0] ps2_key;
 wire  [24:0] ps2_mouse;
 wire  [15:0] ps2_mouse_ext;
+wire  [31:0] joy0, joy1;
+wire  [15:0] joy_a0, joy_a1;
+wire  [31:0] uart_speed;
 
 wire [VDNUM-1:0] img_mounted;
 wire             img_readonly;
@@ -118,16 +122,44 @@ wire [26:0] ioctl_addr;
 wire [15:0] ioctl_dout;
 wire        ioctl_wait;
 
+blk_hps_i_t [1:0] fdd_blk_i;
+blk_hps_o_t [1:0] fdd_blk_o;
+blk_hps_i_t [3:0] ide_blk_i;
+blk_hps_o_t [3:0] ide_blk_o;
+
 genvar g;
 generate
-    for (g = 0; g < VDNUM; g = g + 1) begin : gen_sd_idle
-        assign sd_lba[g]      = 32'd0;
-        assign sd_blk_cnt[g]  = 6'd0;
-        assign sd_buff_din[g] = 16'd0;
+    for (g = 0; g < 2; g = g + 1) begin : gen_fdd_blk
+        assign fdd_blk_i[g].img_mounted  = img_mounted[g];
+        assign fdd_blk_i[g].img_readonly = img_readonly;
+        assign fdd_blk_i[g].img_size     = img_size;
+        assign fdd_blk_i[g].sd_ack       = sd_ack[g];
+        assign fdd_blk_i[g].sd_buff_addr = sd_buff_addr;
+        assign fdd_blk_i[g].sd_buff_dout = sd_buff_dout;
+        assign fdd_blk_i[g].sd_buff_wr   = sd_buff_wr;
+
+        assign sd_lba[g]      = fdd_blk_o[g].sd_lba;
+        assign sd_blk_cnt[g]  = fdd_blk_o[g].sd_blk_cnt;
+        assign sd_rd[g]       = fdd_blk_o[g].sd_rd;
+        assign sd_wr[g]       = fdd_blk_o[g].sd_wr;
+        assign sd_buff_din[g] = fdd_blk_o[g].sd_buff_din;
+    end
+    for (g = 0; g < 4; g = g + 1) begin : gen_ide_blk
+        assign ide_blk_i[g].img_mounted  = img_mounted[g + 2];
+        assign ide_blk_i[g].img_readonly = img_readonly;
+        assign ide_blk_i[g].img_size     = img_size;
+        assign ide_blk_i[g].sd_ack       = sd_ack[g + 2];
+        assign ide_blk_i[g].sd_buff_addr = sd_buff_addr;
+        assign ide_blk_i[g].sd_buff_dout = sd_buff_dout;
+        assign ide_blk_i[g].sd_buff_wr   = sd_buff_wr;
+
+        assign sd_lba[g + 2]      = ide_blk_o[g].sd_lba;
+        assign sd_blk_cnt[g + 2]  = ide_blk_o[g].sd_blk_cnt;
+        assign sd_rd[g + 2]       = ide_blk_o[g].sd_rd;
+        assign sd_wr[g + 2]       = ide_blk_o[g].sd_wr;
+        assign sd_buff_din[g + 2] = ide_blk_o[g].sd_buff_din;
     end
 endgenerate
-assign sd_rd = {VDNUM{1'b0}};
-assign sd_wr = {VDNUM{1'b0}};
 
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hps_io (
     .clk_sys            (clk_cpu),
@@ -141,10 +173,18 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hp
     .gamma_bus          (gamma_bus),
     .video_rotated      (1'b0),
     .new_vmode          (1'b0),
+    .RTC                (hps_rtc),
 
     .ps2_key            (ps2_key),
     .ps2_mouse          (ps2_mouse),
     .ps2_mouse_ext      (ps2_mouse_ext),
+
+    .joystick_0         (joy0),
+    .joystick_1         (joy1),
+    .joystick_l_analog_0(joy_a0),
+    .joystick_l_analog_1(joy_a1),
+
+    .uart_speed         (uart_speed),
 
     .img_mounted        (img_mounted),
     .img_readonly       (img_readonly),
@@ -173,13 +213,18 @@ wire [1:0] ar = status[9:8];
 assign VIDEO_ARX = (!ar) ? 13'd4 : {11'd0, ar - 2'd1};
 assign VIDEO_ARY = (!ar) ? 13'd3 : 13'd0;
 
-ddr3_req_t      soc_ddr3_req;
-ddr3_rsp_t      soc_ddr3_rsp;
-aud_ioctl_rom_t aud_ioctl_rom;
-aud_pcm_t       soc_pcm;
-wire [15:0]     sdram_dq_o;
-wire            sdram_dq_oe;
-wire  [7:0]     port80_post;
+ddr3_req_t          soc_ddr3_req;
+ddr3_rsp_t          soc_ddr3_rsp;
+rom_ioctl_t         rom_ioctl;
+aud_ioctl_rom_t     aud_ioctl_rom;
+aud_pcm_t           soc_pcm;
+wire                pc_spkr_out;
+wire signed  [15:0] aux_pcm_l, aux_pcm_r;
+wire                midi_txd;
+wire                acpi_soft_off;
+wire         [15:0] sdram_dq_o;
+wire                sdram_dq_oe;
+wire          [7:0] port80_post;
 
 assign DDRAM_ADDR     = soc_ddr3_req.addr;
 assign DDRAM_BURSTCNT = soc_ddr3_req.burstcnt;
@@ -191,6 +236,12 @@ assign DDRAM_RD       = soc_ddr3_req.valid && !soc_ddr3_req.we && !ddr3_addr_is_
 assign soc_ddr3_rsp.ready  = ~DDRAM_BUSY;
 assign soc_ddr3_rsp.rvalid = DDRAM_DOUT_READY;
 assign soc_ddr3_rsp.rdata  = DDRAM_DOUT;
+
+assign rom_ioctl.download = ioctl_download && ((ioctl_index[7:0] == 8'h00) || (ioctl_index[7:0] == 8'h40));
+assign rom_ioctl.index    = ioctl_index[7:0];
+assign rom_ioctl.wr       = ioctl_wr && ((ioctl_index[7:0] == 8'h00) || (ioctl_index[7:0] == 8'h40));
+assign rom_ioctl.addr     = ioctl_addr[24:0];
+assign rom_ioctl.dout     = ioctl_dout;
 
 assign aud_ioctl_rom.download  = ioctl_download && (ioctl_index[7:0] == 8'h80);
 assign aud_ioctl_rom.wr        = ioctl_wr && (ioctl_index[7:0] == 8'h80);
@@ -206,18 +257,37 @@ pentium_pc_top u_pentium_pc (
     .rst           (sys_rst),
     .cfg_pci_div3  (1'b0),
     .cfg_id_440fx  (status[3]),
+    .cfg_ram_sz    (status[6:4]),
     .aud_mode      (aud_mode_e'(status[2:1])),
+    .hps_rtc       (hps_rtc),
 
     .ddr3_req      (soc_ddr3_req),
     .ddr3_rsp      (soc_ddr3_rsp),
 
+    .fdd_blk_i     (fdd_blk_i),
+    .fdd_blk_o     (fdd_blk_o),
+    .ide_blk_i     (ide_blk_i),
+    .ide_blk_o     (ide_blk_o),
+
+    .rom_ioctl     (rom_ioctl),
+    .ioctl_rom     (aud_ioctl_rom),
+    .ioctl_wait    (ioctl_wait),
+
     .ps2_key       (ps2_key),
     .ps2_mouse     (ps2_mouse),
     .ps2_mouse_ext (ps2_mouse_ext),
+    .uart_speed    (uart_speed),
     .uart_rxd      (UART_RXD),
     .uart_txd      (UART_TXD),
-    .ioctl_rom     (aud_ioctl_rom),
-    .ioctl_wait    (ioctl_wait),
+    .uart_cts      (UART_CTS),
+    .uart_dsr      (UART_DSR),
+    .uart_rts      (UART_RTS),
+    .uart_dtr      (UART_DTR),
+    .midi_txd      (midi_txd),
+    .joy0          (joy0),
+    .joy1          (joy1),
+    .joy_a0        (joy_a0),
+    .joy_a1        (joy_a1),
 
     .ce_pixel      (CE_PIXEL),
     .vga_r         (VGA_R),
@@ -228,6 +298,9 @@ pentium_pc_top u_pentium_pc (
     .vga_de        (VGA_DE),
 
     .pcm_out       (soc_pcm),
+    .pc_spkr_out   (pc_spkr_out),
+    .aux_pcm_l     (aux_pcm_l),
+    .aux_pcm_r     (aux_pcm_r),
 
     .sdram_cke     (SDRAM_CKE),
     .sdram_a       (SDRAM_A),
@@ -242,18 +315,19 @@ pentium_pc_top u_pentium_pc (
     .sdram_nras    (SDRAM_nRAS),
     .sdram_nwe     (SDRAM_nWE),
 
+    .acpi_soft_off (acpi_soft_off),
     .port80_post   (port80_post)
 );
 
 assign SDRAM_DQ = sdram_dq_oe ? sdram_dq_o : 16'hZZZZ;
 
-// Phase 0 audio output sync (replaced by 44.1 -> 48 kHz resampler in Track P2B)
 logic [15:0] aud_l_meta1, aud_l_meta2;
 logic [15:0] aud_r_meta1, aud_r_meta2;
+wire signed [15:0] spkr_s16 = pc_spkr_out ? 16'sd2048 : -16'sd2048;
 always_ff @(posedge CLK_AUDIO) begin
-    aud_l_meta1 <= soc_pcm.left[23:8];
+    aud_l_meta1 <= soc_pcm.left[23:8]  + aux_pcm_l + (pc_spkr_out ? spkr_s16 : 16'sd0);
     aud_l_meta2 <= aud_l_meta1;
-    aud_r_meta1 <= soc_pcm.right[23:8];
+    aud_r_meta1 <= soc_pcm.right[23:8] + aux_pcm_r + (pc_spkr_out ? spkr_s16 : 16'sd0);
     aud_r_meta2 <= aud_r_meta1;
 end
 assign AUDIO_L  = aud_l_meta2;

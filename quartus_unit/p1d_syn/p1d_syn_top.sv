@@ -13,19 +13,25 @@ module p1d_syn_top
     output logic [7:0] out_digest
 );
 
-    localparam int IN_W  = $bits(isa_req_t) + 1 + 11 + 25 + 16 + 1;
-    localparam int OUT_W = $bits(isa_rsp_t) + 1;
+    localparam int IN_W  = $bits(isa_req_t) + 2*$bits(blk_hps_i_t) + 1 + 11 + 25 + 16 + 32 + 3 + 64 + 32;
+    localparam int OUT_W = $bits(isa_rsp_t) + 2*$bits(blk_hps_o_t) + 4 + 32;
 
-    logic [IN_W-1:0]  in_sr_q;
-    isa_req_t         isa_req;
-    logic             awe_mfben;
-    logic [10:0]      ps2_key;
-    logic [24:0]      ps2_mouse;
-    logic [15:0]      ps2_mouse_ext;
-    logic             uart_rxd;
+    logic [IN_W-1:0]      in_sr_q;
+    isa_req_t             isa_req;
+    blk_hps_i_t [1:0]     fdd_blk_i;
+    logic                 awe_mfben;
+    logic [10:0]          ps2_key;
+    logic [24:0]          ps2_mouse;
+    logic [15:0]          ps2_mouse_ext;
+    logic [31:0]          uart_speed;
+    logic                 uart_rxd, uart_cts, uart_dsr;
+    logic [31:0]          joy0, joy1;
+    logic [15:0]          joy_a0, joy_a1;
 
-    isa_rsp_t         isa_rsp;
-    logic             uart_txd;
+    isa_rsp_t             isa_rsp;
+    blk_hps_o_t [1:0]     fdd_blk_o;
+    logic                 uart_txd, uart_rts, uart_dtr, midi_txd;
+    logic signed [15:0]   aux_pcm_l, aux_pcm_r;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
@@ -35,7 +41,8 @@ module p1d_syn_top
         end
     end
 
-    assign {isa_req, awe_mfben, ps2_key, ps2_mouse, ps2_mouse_ext, uart_rxd} = in_sr_q;
+    assign {isa_req, fdd_blk_i, awe_mfben, ps2_key, ps2_mouse, ps2_mouse_ext,
+            uart_speed, uart_rxd, uart_cts, uart_dsr, joy0, joy1, joy_a0, joy_a1} = in_sr_q;
 
     superio_w83977tf u_dut (
         .clk_cpu       (clk_cpu),
@@ -43,17 +50,31 @@ module p1d_syn_top
         .rst           (rst),
         .isa_req       (isa_req),
         .isa_rsp       (isa_rsp),
+        .fdd_blk_i     (fdd_blk_i),
+        .fdd_blk_o     (fdd_blk_o),
         .awe_mfben     (awe_mfben),
         .ps2_key       (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),
+        .uart_speed    (uart_speed),
         .uart_rxd      (uart_rxd),
-        .uart_txd      (uart_txd)
+        .uart_txd      (uart_txd),
+        .uart_cts      (uart_cts),
+        .uart_dsr      (uart_dsr),
+        .uart_rts      (uart_rts),
+        .uart_dtr      (uart_dtr),
+        .midi_txd      (midi_txd),
+        .joy0          (joy0),
+        .joy1          (joy1),
+        .joy_a0        (joy_a0),
+        .joy_a1        (joy_a1),
+        .aux_pcm_l     (aux_pcm_l),
+        .aux_pcm_r     (aux_pcm_r)
     );
 
     logic [OUT_W-1:0] out_bus;
     logic [7:0]       out_fold;
-    assign out_bus = {isa_rsp, uart_txd};
+    assign out_bus = {isa_rsp, fdd_blk_o, uart_txd, uart_rts, uart_dtr, midi_txd, aux_pcm_l, aux_pcm_r};
 
     always_comb begin
         out_fold = 8'd0;

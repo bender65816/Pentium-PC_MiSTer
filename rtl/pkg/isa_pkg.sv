@@ -50,4 +50,36 @@ package isa_pkg;
         return r;
     endfunction
 
+    // MiSTer hps_io WIDE=1 (16-bit) virtual block device channel contract
+    typedef struct packed {
+        logic        img_mounted;
+        logic        img_readonly;
+        logic [63:0] img_size;
+        logic        sd_ack;
+        logic [8:0]  sd_buff_addr;
+        logic [15:0] sd_buff_dout;
+        logic        sd_buff_wr;
+    } blk_hps_i_t;
+
+    typedef struct packed {
+        logic [31:0] sd_lba;
+        logic [5:0]  sd_blk_cnt;
+        logic        sd_rd;
+        logic        sd_wr;
+        logic [15:0] sd_buff_din;
+    } blk_hps_o_t;
+
+    // BIOS (index 8'h00) & Option ROM (index 8'h40) ioctl download contract
+    typedef struct packed {
+        logic        download;
+        logic [7:0]  index;
+        logic        wr;
+        logic [24:0] addr;
+        logic [15:0] dout;
+    } rom_ioctl_t;
+
+    localparam blk_hps_i_t BLK_HPS_I_IDLE = '0;
+    localparam blk_hps_o_t BLK_HPS_O_IDLE = '0;
+    localparam rom_ioctl_t ROM_IOCTL_IDLE = '0;
+
 endpackage

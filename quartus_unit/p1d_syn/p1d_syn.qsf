@@ -16,5 +16,11 @@ set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 
 set_global_assignment -name SDC_FILE p1d_syn.sdc
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/isa_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/sio_fifo_m10k.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/fdc_82077aa.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/lpt_ieee1284.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/uart_16550a.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/kbc_8042.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/mpu401_game_lm78.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/isa/superio_w83977tf.sv
 set_global_assignment -name SYSTEMVERILOG_FILE p1d_syn_top.sv

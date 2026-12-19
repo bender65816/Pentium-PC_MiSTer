@@ -206,6 +206,12 @@ ENTRIES = {
     "UROM_FPU_ENV_RSTOR": 1856,
     "UROM_EXC_UD":        1900,
     "UROM_EXC_GP0":       1904,
+    "UROM_BT16_MEM":      1912,
+    "UROM_BT32_MEM":      1924,
+    "UROM_BTRMW16_MEM":   1936,
+    "UROM_BTRMW32_MEM":   1948,
+    "UROM_FPU_LD80":      1960,
+    "UROM_FPU_ST80":      1976,
 }
 
 
@@ -1204,35 +1210,92 @@ def build_rom():
     u.org(ENTRIES["UROM_FPU_OP"], "UROM_FPU_OP")
     u.emit(alu=ALU_FPU_MMX, a=R_EA, b=R_INST_RM, imm=0, end=1)
 
-    # 1824: UROM_FPU_ENV_SAVE (FSAVE / FNSAVE / FSTENV / FNSTENV): 7 or 27 dword env_rd stream
+    # 1824: UROM_FPU_ENV_SAVE (FSAVE / FNSAVE / FSTENV / FNSTENV): 14 / 28 / 94 / 108-byte env_rd stream
     u.org(ENTRIES["UROM_FPU_ENV_SAVE"], "UROM_FPU_ENV_SAVE")
-    u.emit(alu=ALU_PASS_A, dst=R_T2, a=R_EA, sz=SZ_32)
-    u.emit(alu=ALU_PASS_A, dst=R_T3, a=R_ZERO, sz=SZ_32) # env_idx = 0
+    u.emit(alu=ALU_FPU_MMX, dst=R_T2, a=R_EA, imm=3, sz=SZ_32) # #NM check, wait FDIV, latch fsave/fstenv, T2=EA
+    u.emit(alu=ALU_PASS_A,  dst=R_T3, a=R_ZERO, sz=SZ_32)      # env_idx = 0
     u.label("fpu_save_lp")
     u.emit(alu=ALU_FPU_MMX, dst=R_T0, a=R_T3, fl=FL_U, imm=1, sz=SZ_32) # imm=1: env_rd_valid, uzf=1 on last idx
-    u.emit(alu=ALU_PASS_B, a=R_T2, b=R_T0, mem=MEM_WR_SEG, agu=AGU_A_IMM, imm=0, sz=SZ_32)
-    u.emit(alu=ALU_ADD, dst=R_T2, a=R_T2, b=R_UIMM, imm=4, sz=SZ_32)
-    u.emit(alu=ALU_INC, dst=R_T3, a=R_T3, sz=SZ_32)
-    u.emit(br=BR_UBR_NZ, tgt="fpu_save_lp")
-    u.emit(alu=ALU_NOP, end=1)
+    u.emit(br=BR_UBR_Z, tgt="fpu_save_last")
+    u.emit(alu=ALU_PASS_B,  a=R_T2, b=R_T0, mem=MEM_WR_SEG, agu=AGU_A_IMM, imm=0, sz=SZ_32)
+    u.emit(alu=ALU_ADD,     dst=R_T2, a=R_T2, b=R_UIMM, imm=4, sz=SZ_32)
+    u.emit(alu=ALU_INC,     dst=R_T3, a=R_T3, sz=SZ_32, br=BR_UBR_ALW, tgt="fpu_save_lp")
+    u.label("fpu_save_last")
+    u.emit(alu=ALU_PASS_B,  a=R_T2, b=R_T0, mem=MEM_WR_SEG, agu=AGU_A_IMM, imm=0, sz=SZ_32, aux=7, end=1)
 
-    # 1856: UROM_FPU_ENV_RSTOR (FRSTOR / FLDENV): 7 or 27 dword env_wr stream
+    # 1856: UROM_FPU_ENV_RSTOR (FRSTOR / FLDENV): 14 / 28 / 94 / 108-byte env_wr stream
     u.org(ENTRIES["UROM_FPU_ENV_RSTOR"], "UROM_FPU_ENV_RSTOR")
-    u.emit(alu=ALU_PASS_A, dst=R_T2, a=R_EA, sz=SZ_32)
-    u.emit(alu=ALU_PASS_A, dst=R_T3, a=R_ZERO, sz=SZ_32)
+    u.emit(alu=ALU_FPU_MMX, dst=R_T2, a=R_EA, imm=3, sz=SZ_32) # #NM check, wait FDIV, T2=EA
+    u.emit(alu=ALU_PASS_A,  dst=R_T3, a=R_ZERO, sz=SZ_32)
     u.label("fpu_rstor_lp")
-    u.emit(alu=ALU_PASS_B, dst=R_T0, a=R_T2, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_IMM, imm=0, sz=SZ_32)
-    u.emit(alu=ALU_FPU_MMX, a=R_T3, b=R_T0, fl=FL_U, imm=2, sz=SZ_32) # imm=2: env_wr_valid, uzf=1 on last idx
-    u.emit(alu=ALU_ADD, dst=R_T2, a=R_T2, b=R_UIMM, imm=4, sz=SZ_32)
-    u.emit(alu=ALU_INC, dst=R_T3, a=R_T3, sz=SZ_32)
+    u.emit(alu=ALU_PASS_B,  dst=R_T0, a=R_T2, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_IMM, imm=0, sz=SZ_32)
+    u.emit(alu=ALU_FPU_MMX, a=R_T3, b=R_T0, fl=FL_U, imm=2, sz=SZ_32) # imm=2: env_wr_valid, uzf=1 on (max_idx - 1)
+    u.emit(alu=ALU_ADD,     dst=R_T2, a=R_T2, b=R_UIMM, imm=4, sz=SZ_32)
+    u.emit(alu=ALU_INC,     dst=R_T3, a=R_T3, sz=SZ_32)
     u.emit(br=BR_UBR_NZ, tgt="fpu_rstor_lp")
-    u.emit(alu=ALU_NOP, end=1)
+    u.emit(alu=ALU_PASS_B,  dst=R_T0, a=R_T2, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_IMM, imm=0, sz=SZ_32, aux=7)
+    u.emit(alu=ALU_FPU_MMX, a=R_T3, b=R_T0, imm=2, sz=SZ_32, end=1)
 
     # 1900: UROM_EXC_UD / UROM_EXC_GP0
     u.org(ENTRIES["UROM_EXC_UD"], "UROM_EXC_UD")
     u.emit(alu=ALU_EXC_RAISE, imm=6, end=1)
     u.org(ENTRIES["UROM_EXC_GP0"], "UROM_EXC_GP0")
     u.emit(alu=ALU_EXC_RAISE, imm=13, end=1)
+
+    # 1912: UROM_BT16_MEM (0F A3 [mem], r16): byte_off = (sext16(reg) >>> 4) * 2
+    u.org(ENTRIES["UROM_BT16_MEM"], "UROM_BT16_MEM")
+    u.emit(alu=ALU_PASS_A,  dst=R_T1, a=R_EA, sz=SZ_32)
+    u.emit(alu=ALU_MOVSX16, dst=R_T0, b=R_INST_REG, sz=SZ_32)
+    u.emit(alu=ALU_SAR,     dst=R_T0, a=R_T0, b=R_UIMM, imm=3, sz=SZ_32)
+    u.emit(alu=ALU_AND,     dst=R_T0, a=R_T0, b=R_UIMM, imm=-2, sz=SZ_32)
+    u.emit(alu=ALU_PASS_B,  dst=R_T2, a=R_T1, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_B, aux=9)
+    u.emit(alu=ALU_BT,      a=R_T2, b=R_INST_REG, fl=FL_ARCH, end=1)
+
+    # 1924: UROM_BT32_MEM (0F A3 [mem], r32): byte_off = (reg >>> 5) * 4
+    u.org(ENTRIES["UROM_BT32_MEM"], "UROM_BT32_MEM")
+    u.emit(alu=ALU_PASS_A, dst=R_T1, a=R_EA, sz=SZ_32)
+    u.emit(alu=ALU_SAR,    dst=R_T0, a=R_INST_REG, b=R_UIMM, imm=3, sz=SZ_32)
+    u.emit(alu=ALU_AND,    dst=R_T0, a=R_T0, b=R_UIMM, imm=-4, sz=SZ_32)
+    u.emit(alu=ALU_PASS_B, dst=R_T2, a=R_T1, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_B, aux=9)
+    u.emit(alu=ALU_BT,     a=R_T2, b=R_INST_REG, fl=FL_ARCH, end=1)
+
+    # 1936: UROM_BTRMW16_MEM (0F AB/B3/BB [mem], r16)
+    u.org(ENTRIES["UROM_BTRMW16_MEM"], "UROM_BTRMW16_MEM")
+    u.emit(alu=ALU_PASS_A,  dst=R_T1, a=R_EA, sz=SZ_32)
+    u.emit(alu=ALU_MOVSX16, dst=R_T0, b=R_INST_REG, sz=SZ_32)
+    u.emit(alu=ALU_SAR,     dst=R_T0, a=R_T0, b=R_UIMM, imm=3, sz=SZ_32)
+    u.emit(alu=ALU_AND,     dst=R_T0, a=R_T0, b=R_UIMM, imm=-2, sz=SZ_32)
+    u.emit(alu=ALU_PASS_B,  dst=R_T2, a=R_T1, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_B, aux=9)
+    u.emit(alu=ALU_NOP,     dst=R_T2, a=R_T2, b=R_INST_REG, fl=FL_ARCH, aux=AUX_INST_ALU)
+    u.emit(alu=ALU_PASS_B,  a=R_T1, b=R_T2, mem=MEM_WR_SEG, agu=AGU_A_B, aux=9, end=1)
+
+    # 1948: UROM_BTRMW32_MEM (0F AB/B3/BB [mem], r32)
+    u.org(ENTRIES["UROM_BTRMW32_MEM"], "UROM_BTRMW32_MEM")
+    u.emit(alu=ALU_PASS_A, dst=R_T1, a=R_EA, sz=SZ_32)
+    u.emit(alu=ALU_SAR,    dst=R_T0, a=R_INST_REG, b=R_UIMM, imm=3, sz=SZ_32)
+    u.emit(alu=ALU_AND,    dst=R_T0, a=R_T0, b=R_UIMM, imm=-4, sz=SZ_32)
+    u.emit(alu=ALU_PASS_B, dst=R_T2, a=R_T1, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_B, aux=9)
+    u.emit(alu=ALU_NOP,    dst=R_T2, a=R_T2, b=R_INST_REG, fl=FL_ARCH, aux=AUX_INST_ALU)
+    u.emit(alu=ALU_PASS_B, a=R_T1, b=R_T2, mem=MEM_WR_SEG, agu=AGU_A_B, aux=9, end=1)
+
+    # 1960: UROM_FPU_LD80 (DB /5 FLD m80fp, DF /4 FBLD m80bcd): 64b [EA+0] + 16b [EA+8]
+    u.org(ENTRIES["UROM_FPU_LD80"], "UROM_FPU_LD80")
+    u.emit(alu=ALU_FPU_MMX, dst=R_T1, a=R_EA, imm=4, sz=SZ_32) # #NM check + T1 = EA
+    u.emit(alu=ALU_PASS_B,  dst=R_T0, b=R_UIMM, imm=8, sz=SZ_32)
+    u.emit(alu=ALU_PASS_B,  dst=R_T2, a=R_T1, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_A_B, aux=9, sz=SZ_16)
+    u.emit(alu=ALU_FPU_MMX, a=R_T2, mem=MEM_RD_SEG, agu=AGU_INST_EA, imm=5, sz=SZ_32, end=1)
+
+    # 1976: UROM_FPU_ST80 (DB /7 FSTP m80fp, DF /6 FBSTP m80bcd): pre-check [EA+0..7] & [EA+8..9], store 64b + 16b
+    u.org(ENTRIES["UROM_FPU_ST80"], "UROM_FPU_ST80")
+    u.emit(alu=ALU_FPU_MMX, dst=R_T1, a=R_EA, imm=4, sz=SZ_32) # #NM check + T1 = EA
+    u.emit(alu=ALU_PASS_B,  dst=R_T0, b=R_UIMM, imm=8, sz=SZ_32)
+    u.emit(alu=ALU_FPU_MMX, mem=MEM_WR_SEG, agu=AGU_INST_EA, imm=8, sz=SZ_32)            # pre-check [EA+0..7]
+    u.emit(alu=ALU_FPU_MMX, a=R_T1, mem=MEM_WR_SEG, agu=AGU_A_B, aux=9, imm=6, sz=SZ_16) # pre-check [EA+8..9]
+    u.emit(alu=ALU_FPU_MMX, dst=R_T2, fl=FL_U, mem=MEM_WR_SEG, agu=AGU_INST_EA, imm=7, sz=SZ_32)
+    u.emit(br=BR_UBR_Z, tgt="fpu_st80_skip")
+    u.emit(alu=ALU_PASS_B,  a=R_T1, b=R_T2, mem=MEM_WR_SEG, agu=AGU_A_B, aux=9, sz=SZ_16, end=1)
+    u.label("fpu_st80_skip")
+    u.emit(alu=ALU_NOP, end=1)
 
     u.resolve()
     return u.rom

@@ -18,6 +18,11 @@ module p55c_alu
 
     input  alu_op_e     op,
     input  op_sz_e      sz,
+    input  logic        is_sub_i,
+    input  logic        is_inc_dec_i,
+    input  logic        is_neg_i,
+    input  logic        is_logic_i,
+    input  logic [1:0]  logic_sel_i,
     input  logic [31:0] a,
     input  logic [31:0] b,
     input  logic [31:0] shd_src,   // 3rd operand for SHLD/SHRD (reg)
@@ -108,11 +113,10 @@ module p55c_alu
     // 1-Cycle Fast ALU Cone (Arithmetic, Logic, Pass, Byte-Extend, SETcc)
     // =========================================================================
     wire        cf_in     = flags_in[FL_CF];
-    wire        is_sub_op = (op == ALU_SUB || op == ALU_SBB || op == ALU_CMP ||
-                             op == ALU_DEC || op == ALU_NEG);
-    wire [31:0] add_lhs   = (op == ALU_NEG) ? 32'd0 : am;
-    wire [31:0] add_rhs   = (op == ALU_INC || op == ALU_DEC) ? 32'd1 :
-                            (op == ALU_NEG) ? am : bm;
+    wire        is_sub_op = is_sub_i;
+    wire [31:0] add_lhs   = is_neg_i ? 32'd0 : am;
+    wire [31:0] add_rhs   = is_inc_dec_i ? 32'd1 :
+                            is_neg_i     ? am : bm;
     wire [31:0] rhs_eff   = is_sub_op ? (~add_rhs & wmask) : add_rhs;
     wire        add_cin   = (op == ALU_ADC) ? cf_in :
                             (op == ALU_SBB) ? ~cf_in : is_sub_op;
@@ -123,6 +127,17 @@ module p55c_alu
     wire        raw_cout  = (sz == OSZ_8) ? sum33[8] : (sz == OSZ_16) ? sum33[16] : sum33[32];
     wire        add_cf    = is_sub_op ? ~raw_cout : raw_cout;
     wire        add_af    = is_sub_op ? ~sum5[4]  : sum5[4];
+    wire [31:0] r_logic = (logic_sel_i == 2'd0) ? (am & bm) :
+                          (logic_sel_i == 2'd1) ? (am | bm) : (am ^ bm);
+    (* keep = 1 *) wire add_zf_lo8  = (sum33[7:0]   == 8'd0);
+    (* keep = 1 *) wire add_zf_mid8 = (sum33[15:8]  == 8'd0);
+    (* keep = 1 *) wire add_zf_h0   = (sum33[20:16] == 5'd0);
+    (* keep = 1 *) wire add_zf_h1   = (sum33[26:21] == 6'd0);
+    (* keep = 1 *) wire add_zf_h2   = (sum33[31:27] == 5'd0);
+    wire        logic_zf  = (r_logic == 32'd0);
+    wire        zf_pre_hi = is_logic_i ? logic_zf : ((sz == OSZ_8) ? add_zf_lo8 : (add_zf_lo8 && add_zf_mid8));
+    wire        need_hi16 = !is_logic_i && (sz == OSZ_32);
+    wire [31:0] r_zsp     = is_logic_i ? r_logic : (sum33[31:0] & wmask);
 
     always_comb begin
         logic [31:0] r, fl;
@@ -174,12 +189,11 @@ module p55c_alu
             default:     r = a;
         endcase
 
-        zf_r = (r[7:0] == 8'd0) &&
-               ((sz == OSZ_8) || ((r[15:8] == 8'd0) && ((sz == OSZ_16) || (r[31:16] == 16'd0))));
+        zf_r = zf_pre_hi && (!need_hi16 || (add_zf_h0 && add_zf_h1 && add_zf_h2));
         if (upd_zsp) begin
             zf = zf_r;
-            sf = (sz == OSZ_8) ? r[7] : (sz == OSZ_16) ? r[15] : r[31];
-            pf = parity8(r[7:0]);
+            sf = (sz == OSZ_8) ? r_zsp[7] : (sz == OSZ_16) ? r_zsp[15] : r_zsp[31];
+            pf = parity8(r_zsp[7:0]);
         end
 
         fl[FL_CF]  = cf;
@@ -197,14 +211,14 @@ module p55c_alu
     // =========================================================================
     // 2-Cycle Slow ALU Cone: Cycle 1 Coarse Byte Shift & Operand Latch
     // =========================================================================
-    logic [39:0] sh_coarse_c;
-    logic [2:0]  sh_amt_lo_c;
+    logic [47:0] sh_coarse_c;
+    logic [3:0]  sh_amt_lo_c;
 
     always_comb begin
         logic [4:0]  cnt5;
         logic        msb_a;
         logic [65:0] fun_in;
-        logic [71:0] fun_pad;
+        logic [79:0] fun_pad;
         logic [5:0]  fun_amt;
 
         cnt5    = b[4:0];
@@ -287,21 +301,19 @@ module p55c_alu
             default: ;
         endcase
 
-        fun_pad     = {6'd0, fun_in};
-        sh_amt_lo_c = fun_amt[2:0];
-        case (fun_amt[5:3])
-            3'd0:    sh_coarse_c = fun_pad[0  +: 40];
-            3'd1:    sh_coarse_c = fun_pad[8  +: 40];
-            3'd2:    sh_coarse_c = fun_pad[16 +: 40];
-            3'd3:    sh_coarse_c = fun_pad[24 +: 40];
-            default: sh_coarse_c = fun_pad[32 +: 40];
+        fun_pad     = {14'd0, fun_in};
+        sh_amt_lo_c = fun_amt[3:0];
+        case (fun_amt[5:4])
+            2'd0:    sh_coarse_c = fun_pad[0  +: 48];
+            2'd1:    sh_coarse_c = fun_pad[16 +: 48];
+            default: sh_coarse_c = fun_pad[32 +: 48];
         endcase
     end
 
     logic [31:0] s1_am_q, s1_bm_q, s1_fl_q;
     logic [23:0] s1_a_hi_q;
-    logic [39:0] s1_sh_coarse_q;
-    logic [2:0]  s1_sh_amt_lo_q;
+    logic [47:0] s1_sh_coarse_q;
+    logic [3:0]  s1_sh_amt_lo_q;
     logic        s1_cnt_nz_q;
 
     always_ff @(posedge clk_cpu) begin
@@ -310,8 +322,8 @@ module p55c_alu
             s1_bm_q        <= 32'd0;
             s1_fl_q        <= 32'd0;
             s1_a_hi_q      <= 24'd0;
-            s1_sh_coarse_q <= 40'd0;
-            s1_sh_amt_lo_q <= 3'd0;
+            s1_sh_coarse_q <= 48'd0;
+            s1_sh_amt_lo_q <= 4'd0;
             s1_cnt_nz_q    <= 1'b0;
         end else if (s1_latch) begin
             s1_am_q        <= am;
@@ -332,11 +344,12 @@ module p55c_alu
         logic        cf, pf, af, zf, sf, of;
         logic        upd_zsp;
         logic        msb_a, msb_r;
-        logic [39:0] fun_out;
+        logic [47:0] fun_out;
         logic [4:0]  bit_idx;
         logic [31:0] bit_mask;
         logic        bit_val;
-        logic [7:0]  al0, al1, ah0;
+        logic [7:0]  al0, al1;
+        logic [15:0] ax16;
         logic        c0, c1, a1;
 
         r        = s1_am_q;
@@ -350,7 +363,7 @@ module p55c_alu
         upd_zsp  = 1'b0;
         al0      = 8'd0;
         al1      = 8'd0;
-        ah0      = 8'd0;
+        ax16     = 16'd0;
         c0       = 1'b0;
         c1       = 1'b0;
         a1       = 1'b0;
@@ -520,46 +533,44 @@ module p55c_alu
             end
 
             ALU_AAA: begin
-                al0 = s1_am_q[7:0];
-                ah0 = s1_a_hi_q[7:0];
-                if ((al0[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
-                    al0 = al0 + 8'd6;
-                    ah0 = ah0 + 8'd1;
-                    af  = 1'b1;
-                    cf  = 1'b1;
+                ax16 = {s1_a_hi_q[7:0], s1_am_q[7:0]};
+                if ((ax16[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
+                    ax16 = ax16 + 16'h0106;
+                    af   = 1'b1;
+                    cf   = 1'b1;
                 end else begin
-                    af  = 1'b0;
-                    cf  = 1'b0;
+                    af   = 1'b0;
+                    cf   = 1'b0;
                 end
-                r = {s1_a_hi_q[23:8], ah0, 4'd0, al0[3:0]};
+                r = {s1_a_hi_q[23:8], ax16[15:8], 4'd0, ax16[3:0]};
             end
 
             ALU_AAS: begin
-                al0 = s1_am_q[7:0];
-                ah0 = s1_a_hi_q[7:0];
-                if ((al0[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
-                    al0 = al0 - 8'd6;
-                    ah0 = ah0 - 8'd1;
-                    af  = 1'b1;
-                    cf  = 1'b1;
+                ax16 = {s1_a_hi_q[7:0], s1_am_q[7:0]};
+                if ((ax16[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
+                    ax16       = ax16 - 16'd6;
+                    ax16[15:8] = ax16[15:8] - 8'd1;
+                    af         = 1'b1;
+                    cf         = 1'b1;
                 end else begin
-                    af  = 1'b0;
-                    cf  = 1'b0;
+                    af         = 1'b0;
+                    cf         = 1'b0;
                 end
-                r = {s1_a_hi_q[23:8], ah0, 4'd0, al0[3:0]};
+                r = {s1_a_hi_q[23:8], ax16[15:8], 4'd0, ax16[3:0]};
             end
 
             default: r = s1_am_q;
         endcase
 
         begin
-            logic szf_r;
-            szf_r = (r[7:0] == 8'd0) &&
-                    ((sz == OSZ_8) || ((r[15:8] == 8'd0) && ((sz == OSZ_16) || (r[31:16] == 16'd0))));
+            logic        szf_r;
+            logic [31:0] sh_r;
+            sh_r  = ((op == ALU_SHL || op == ALU_SHLD) ? fun_out[31:0] : fun_out[32:1]) & wmask;
+            szf_r = (sh_r == 32'd0);
             if (upd_zsp) begin
                 zf = szf_r;
-                sf = (sz == OSZ_8) ? r[7] : (sz == OSZ_16) ? r[15] : r[31];
-                pf = parity8(r[7:0]);
+                sf = (sz == OSZ_8) ? sh_r[7] : (sz == OSZ_16) ? sh_r[15] : sh_r[31];
+                pf = parity8(sh_r[7:0]);
             end
 
             fl[FL_CF]  = cf;

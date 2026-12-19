@@ -349,6 +349,12 @@ package cpu_p55c_pkg;
     localparam logic [10:0] UROM_FPU_ENV_RSTOR = 11'd1856;
     localparam logic [10:0] UROM_EXC_UD        = 11'd1900;
     localparam logic [10:0] UROM_EXC_GP0       = 11'd1904;
+    localparam logic [10:0] UROM_BT16_MEM      = 11'd1912;
+    localparam logic [10:0] UROM_BT32_MEM      = 11'd1924;
+    localparam logic [10:0] UROM_BTRMW16_MEM   = 11'd1936;
+    localparam logic [10:0] UROM_BTRMW32_MEM   = 11'd1948;
+    localparam logic [10:0] UROM_FPU_LD80      = 11'd1960;
+    localparam logic [10:0] UROM_FPU_ST80      = 11'd1976;
 
     // Check valid P55C MSR indices (Intel 243192 Appendix B).
     function automatic logic p55c_msr_valid(input logic [31:0] ecx);

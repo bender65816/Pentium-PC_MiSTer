@@ -71,6 +71,8 @@ fw:
 
 clean:
 	rm -rf build
+	-$(MAKE) -C p1a clean
+	-$(MAKE) -C p2a clean
 
 # Per-track simulation Makefiles (added by Wave 1 & Wave 2 tracks)
 -include p1a/track.mk

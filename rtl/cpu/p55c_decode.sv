@@ -28,6 +28,7 @@ module p55c_decode
     input  logic         iq_push_fault_pf,
     input  logic         iq_push_fault_gp,
     input  logic [3:0]   iq_push_pf_err,
+    input  logic [31:0]  iq_push_pf_vaddr,
     output logic         iq_can_push,
 
     // Decoded instruction output (D1B -> D2)
@@ -67,6 +68,7 @@ module p55c_decode
     output logic         dec_fault_gp,
     output logic         dec_fault_pf,
     output logic [3:0]   dec_pf_err,
+    output logic [31:0]  dec_pf_vaddr,
     output logic         dec_is_fpu,
     output logic         dec_is_mmx,
     output logic         dec_is_fwait,
@@ -88,6 +90,7 @@ module p55c_decode
     logic         iq_pf_q;
     logic         iq_gp_q;
     logic [3:0]   iq_pf_err_q;
+    logic [31:0]  iq_pf_vaddr_q;
 
     logic         pfx_op_q;
     logic         pfx_ad_q;
@@ -253,7 +256,10 @@ module p55c_decode
             8'hA4, 8'hAC, 8'hBA: begin nm1 = 1'b1; imm1 = 3'd1; end
             8'h60, 8'h61, 8'h62, 8'h63, 8'h64, 8'h65, 8'h66, 8'h67,
             8'h68, 8'h69, 8'h6A, 8'h6B, 8'h6E, 8'h6F,
-            8'h74, 8'h75, 8'h76, 8'h7E, 8'h7F: nm1 = 1'b1;
+            8'h74, 8'h75, 8'h76, 8'h7E, 8'h7F,
+            8'hD1, 8'hD2, 8'hD3, 8'hD5, 8'hD8, 8'hD9, 8'hDB, 8'hDC, 8'hDD, 8'hDF,
+            8'hE1, 8'hE2, 8'hE5, 8'hE8, 8'hE9, 8'hEB, 8'hEC, 8'hED, 8'hEF,
+            8'hF1, 8'hF2, 8'hF3, 8'hF5, 8'hF8, 8'hF9, 8'hFA, 8'hFC, 8'hFD, 8'hFE: nm1 = 1'b1;
             8'h71, 8'h72, 8'h73: begin nm1 = 1'b1; imm1 = 3'd1; end
             default: ;
         endcase
@@ -475,14 +481,51 @@ module p55c_decode
         logic        fault_pf;
         logic        fault_gp;
         logic [3:0]  pf_err;
+        logic [31:0] pf_vaddr;
     } predec_t;
 
-    predec_t pd_q;
+    predec_t pd_q, pd_skid_q, d1a_pkt_c;
+    logic    d1a_emit_c;
 
     wire [31:0] s1_start_eip = (pfx_cnt_q != 4'd0) ? pfx_start_eip_q : iq_eip_q;
     wire [31:0] s1_end_eip   = iq_eip_q + {28'd0, cur_len};
     wire        do_iq_push   = iq_push_valid && iq_can_push;
-    wire        pd_ready     = !pd_q.valid || !d1_stall;
+    wire        pd_ready     = !pd_skid_q.valid;
+
+    always_comb begin
+        d1a_emit_c            = !do_iq_push && pd_ready && !peel_one_pfx &&
+                                (bytes_ready || iq_pf_q || iq_gp_q);
+        d1a_pkt_c             = '0;
+        d1a_pkt_c.valid       = d1a_emit_c;
+        d1a_pkt_c.eip         = s1_start_eip;
+        d1a_pkt_c.next_eip    = s1_end_eip;
+        d1a_pkt_c.op          = s1_op;
+        d1a_pkt_c.is_0f       = s1_is_0f;
+        d1a_pkt_c.modrm_b     = s1_modrm;
+        d1a_pkt_c.need_modrm  = s1_need_modrm;
+        d1a_pkt_c.is_mem      = s1_is_mem;
+        d1a_pkt_c.base_reg    = s1_base_reg;
+        d1a_pkt_c.has_base    = s1_has_base;
+        d1a_pkt_c.idx_reg     = s1_idx_reg;
+        d1a_pkt_c.has_idx     = s1_has_idx;
+        d1a_pkt_c.scale       = s1_scale;
+        d1a_pkt_c.def_ss      = s1_def_ss;
+        d1a_pkt_c.disp_val    = s1_disp_val;
+        d1a_pkt_c.imm_val     = s1_imm_val;
+        d1a_pkt_c.imm_seg_val = s1_imm_seg_val;
+        d1a_pkt_c.eff_op32    = s1_op32;
+        d1a_pkt_c.eff_ad32    = s1_ad32;
+        d1a_pkt_c.eff_seg_en  = pfx_seg_en_q;
+        d1a_pkt_c.eff_seg     = pfx_seg_q;
+        d1a_pkt_c.eff_rep     = pfx_rep_q;
+        d1a_pkt_c.eff_lock    = pfx_lock_q;
+        d1a_pkt_c.pred_taken  = bytes_ready && iq_pred_t_q && (s1_start_eip == iq_pred_br_eip_q);
+        d1a_pkt_c.pred_target = iq_pred_tgt_q;
+        d1a_pkt_c.fault_pf    = !bytes_ready && iq_pf_q;
+        d1a_pkt_c.fault_gp    = bytes_ready ? len_gt_15 : iq_gp_q;
+        d1a_pkt_c.pf_err      = iq_pf_err_q;
+        d1a_pkt_c.pf_vaddr    = iq_pf_vaddr_q;
+    end
 
     always_ff @(posedge clk_cpu) begin
         if (rst || flush) begin
@@ -495,6 +538,7 @@ module p55c_decode
             iq_pf_q          <= 1'b0;
             iq_gp_q          <= 1'b0;
             iq_pf_err_q      <= 4'd0;
+            iq_pf_vaddr_q    <= 32'd0;
             pfx_op_q         <= 1'b0;
             pfx_ad_q         <= 1'b0;
             pfx_seg_en_q     <= 1'b0;
@@ -504,15 +548,23 @@ module p55c_decode
             pfx_cnt_q        <= 4'd0;
             pfx_start_eip_q  <= 32'd0;
             pd_q             <= '0;
+            pd_skid_q        <= '0;
         end else begin
-            if (pd_q.valid && !d1_stall) begin
-                pd_q.valid <= 1'b0;
+            if (!pd_skid_q.valid) begin
+                pd_skid_q <= d1a_pkt_c;
             end
+            pd_skid_q.valid <= d1_stall && (pd_skid_q.valid || (pd_q.valid && d1a_emit_c));
+
+            if (!d1_stall || !pd_q.valid) begin
+                pd_q <= pd_skid_q.valid ? pd_skid_q : d1a_pkt_c;
+            end
+            pd_q.valid <= d1_stall ? (pd_q.valid || d1a_emit_c) : (pd_skid_q.valid || d1a_emit_c);
 
             if (do_iq_push) begin
                 if (iq_push_fault_pf) begin
-                    iq_pf_q     <= 1'b1;
-                    iq_pf_err_q <= iq_push_pf_err;
+                    iq_pf_q       <= 1'b1;
+                    iq_pf_err_q   <= iq_push_pf_err;
+                    iq_pf_vaddr_q <= iq_push_pf_vaddr;
                     if (iq_cnt_q == 5'd0) iq_eip_q <= iq_push_eip;
                 end else if (iq_push_fault_gp) begin
                     iq_gp_q <= 1'b1;
@@ -528,19 +580,7 @@ module p55c_decode
                     iq_cnt_q <= iq_cnt_q + iq_push_len;
                 end
             end else if (pd_ready) begin
-                if (iq_pf_q || iq_gp_q) begin
-                    iq_pf_q       <= 1'b0;
-                    iq_gp_q       <= 1'b0;
-                    pd_q          <= '0;
-                    pd_q.valid    <= 1'b1;
-                    pd_q.eip      <= s1_start_eip;
-                    pd_q.next_eip <= iq_eip_q;
-                    pd_q.eff_op32 <= s1_op32;
-                    pd_q.eff_ad32 <= s1_ad32;
-                    pd_q.fault_pf <= iq_pf_q;
-                    pd_q.fault_gp <= iq_gp_q;
-                    pd_q.pf_err   <= iq_pf_err_q;
-                end else if (peel_one_pfx) begin
+                if (peel_one_pfx) begin
                     if (pfx_cnt_q == 4'd0) pfx_start_eip_q <= iq_eip_q;
                     pfx_cnt_q <= pfx_cnt_q + 4'd1;
                     case (win[0])
@@ -575,35 +615,15 @@ module p55c_decode
                     end else begin
                         iq_eip_q    <= s1_end_eip;
                     end
-
-                    pd_q.valid       <= 1'b1;
-                    pd_q.eip         <= s1_start_eip;
-                    pd_q.next_eip    <= s1_end_eip;
-                    pd_q.op          <= s1_op;
-                    pd_q.is_0f       <= s1_is_0f;
-                    pd_q.modrm_b     <= s1_modrm;
-                    pd_q.need_modrm  <= s1_need_modrm;
-                    pd_q.is_mem      <= s1_is_mem;
-                    pd_q.base_reg    <= s1_base_reg;
-                    pd_q.has_base    <= s1_has_base;
-                    pd_q.idx_reg     <= s1_idx_reg;
-                    pd_q.has_idx     <= s1_has_idx;
-                    pd_q.scale       <= s1_scale;
-                    pd_q.def_ss      <= s1_def_ss;
-                    pd_q.disp_val    <= s1_disp_val;
-                    pd_q.imm_val     <= s1_imm_val;
-                    pd_q.imm_seg_val <= s1_imm_seg_val;
-                    pd_q.eff_op32    <= s1_op32;
-                    pd_q.eff_ad32    <= s1_ad32;
-                    pd_q.eff_seg_en  <= pfx_seg_en_q;
-                    pd_q.eff_seg     <= pfx_seg_q;
-                    pd_q.eff_rep     <= pfx_rep_q;
-                    pd_q.eff_lock    <= pfx_lock_q;
-                    pd_q.pred_taken  <= iq_pred_t_q && (s1_start_eip == iq_pred_br_eip_q);
-                    pd_q.pred_target <= iq_pred_tgt_q;
-                    pd_q.fault_pf    <= 1'b0;
-                    pd_q.fault_gp    <= len_gt_15;
-                    pd_q.pf_err      <= 4'd0;
+                end else if (iq_pf_q || iq_gp_q) begin
+                    iq_pf_q      <= 1'b0;
+                    iq_gp_q      <= 1'b0;
+                    pfx_op_q     <= 1'b0;
+                    pfx_ad_q     <= 1'b0;
+                    pfx_seg_en_q <= 1'b0;
+                    pfx_rep_q    <= 2'd0;
+                    pfx_lock_q   <= 1'b0;
+                    pfx_cnt_q    <= 4'd0;
                 end
             end
         end
@@ -1067,8 +1087,19 @@ module p55c_decode
                 8'b1101_1???: begin
                     is_fpu_c   = 1'b1;
                     use_urom_c = 1'b1;
+                    if (!is_mem && op == 8'hDF && modrm_b == 8'hE0) begin
+                        opsz_c = OSZ_16;
+                    end
                     if (is_mem && (op == 8'hD9 || op == 8'hDD) && (reg_f == 3'd4 || reg_f == 3'd6)) begin
                         urom_ent_c = (reg_f == 3'd6) ? UROM_FPU_ENV_SAVE : UROM_FPU_ENV_RSTOR;
+                    end else if (is_mem && ((op == 8'hDB && reg_f == 3'd5) || (op == 8'hDF && reg_f == 3'd4))) begin
+                        fpu_msz_c  = FPU_MEM_80;
+                        fpu_mrd_c  = 1'b1;
+                        urom_ent_c = UROM_FPU_LD80;
+                    end else if (is_mem && ((op == 8'hDB && reg_f == 3'd7) || (op == 8'hDF && reg_f == 3'd6))) begin
+                        fpu_msz_c  = FPU_MEM_80;
+                        fpu_mrd_c  = 1'b0;
+                        urom_ent_c = UROM_FPU_ST80;
                     end else begin
                         urom_ent_c = UROM_FPU_OP;
                         case (op[2:0])
@@ -1320,12 +1351,21 @@ module p55c_decode
 
                 8'h60, 8'h61, 8'h62, 8'h63, 8'h64, 8'h65, 8'h66, 8'h67,
                 8'h68, 8'h69, 8'h6A, 8'h6B, 8'h6E, 8'h6F,
-                8'h71, 8'h72, 8'h73, 8'h74, 8'h75, 8'h76, 8'h77, 8'h7E, 8'h7F: begin
-                    is_mmx_c   = 1'b1;
-                    use_urom_c = 1'b1;
-                    urom_ent_c = UROM_FPU_OP;
-                    fpu_msz_c  = (op == 8'h6E || op == 8'h7E) ? FPU_MEM_32 : FPU_MEM_64;
-                    fpu_mrd_c  = (op != 8'h7E && op != 8'h7F);
+                8'h71, 8'h72, 8'h73, 8'h74, 8'h75, 8'h76, 8'h77, 8'h7E, 8'h7F,
+                8'hD1, 8'hD2, 8'hD3, 8'hD5, 8'hD8, 8'hD9, 8'hDB, 8'hDC, 8'hDD, 8'hDF,
+                8'hE1, 8'hE2, 8'hE5, 8'hE8, 8'hE9, 8'hEB, 8'hEC, 8'hED, 8'hEF,
+                8'hF1, 8'hF2, 8'hF3, 8'hF5, 8'hF8, 8'hF9, 8'hFA, 8'hFC, 8'hFD, 8'hFE: begin
+                    if (((op == 8'h71 || op == 8'h72) && (is_mem || (reg_f != 3'd2 && reg_f != 3'd4 && reg_f != 3'd6))) ||
+                        ((op == 8'h73)                && (is_mem || (reg_f != 3'd2 && reg_f != 3'd6)))) begin
+                        fault_ud_c = 1'b1;
+                    end else begin
+                        opsz_c     = OSZ_32;
+                        is_mmx_c   = 1'b1;
+                        use_urom_c = 1'b1;
+                        urom_ent_c = UROM_FPU_OP;
+                        fpu_msz_c  = (op == 8'h6E || op == 8'h7E) ? FPU_MEM_32 : FPU_MEM_64;
+                        fpu_mrd_c  = (op != 8'h7E && op != 8'h7F);
+                    end
                 end
 
                 8'h80, 8'h81, 8'h82, 8'h83, 8'h84, 8'h85, 8'h86, 8'h87,
@@ -1359,15 +1399,16 @@ module p55c_decode
                           (op == 8'hB3) ? ALU_BTR : ALU_BTC;
                     rmw_alu_c = bop;
                     lock_ok_c = is_mem && (bop != ALU_BT);
-                    if (is_mem && bop != ALU_BT) begin
+                    if (is_mem) begin
                         use_urom_c = 1'b1;
-                        urom_ent_c = UROM_RMW_ALU;
+                        urom_ent_c = (bop == ALU_BT) ? (eff_op32 ? UROM_BT32_MEM    : UROM_BT16_MEM) :
+                                                       (eff_op32 ? UROM_BTRMW32_MEM : UROM_BTRMW16_MEM);
                     end else begin
                         fast_uop_c.alu_op    = bop;
                         fast_uop_c.dst       = (bop == ALU_BT) ? R_NONE : R_INST_RM;
-                        fast_uop_c.src_a     = is_mem ? R_MEM : R_INST_RM;
+                        fast_uop_c.src_a     = R_INST_RM;
                         fast_uop_c.src_b     = R_INST_REG;
-                        fast_uop_c.mem_op    = is_mem ? MEM_RD_SEG : MEM_NONE;
+                        fast_uop_c.mem_op    = MEM_NONE;
                         fast_uop_c.flag_mode = 2'd1;
                     end
                 end
@@ -1521,6 +1562,7 @@ module p55c_decode
     assign dec_fault_gp    = inst_fault_gp;
     assign dec_fault_pf    = inst_fault_pf;
     assign dec_pf_err      = pd_q.pf_err;
+    assign dec_pf_vaddr    = pd_q.pf_vaddr;
     assign dec_is_fpu      = is_fpu_c;
     assign dec_is_mmx      = is_mmx_c;
     assign dec_is_fwait    = is_fwait_c;

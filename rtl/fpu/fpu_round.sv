@@ -122,48 +122,68 @@ module fpu_round
             s1_r_q        <= vec_sh[1];
             s1_s_q        <= vec_sh[0];
         end
+    end
 
+    logic [63:0]        s1_sig_masked_c, s1_inc_val_c, s1_max_sig_pc_c;
+    logic               s1_inexact_c, s1_round_inc_c, s1_tiny_sub_c, s1_lt_min_base_c, s1_lt_min_p1_c;
+    logic signed [17:0] s1_exp_p1_c;
+    logic [14:0]        s1_wrap_base_c, s1_wrap_p1_c;
+    (* keep = 1 *) logic s1_ovf_base_c, s1_ovf_p1_c;
+
+    always_comb begin
+        logic lsb_bit, g_bit, r_bit, s_bit;
+
+        case (s1_eff_pc_q)
+            PC_24: begin
+                s1_sig_masked_c = {s1_sig_q[63:40], 40'd0};
+                lsb_bit         = s1_sig_q[40]; g_bit = s1_sig_q[39]; r_bit = s1_sig_q[38];
+                s_bit           = (|s1_sig_q[37:0]) | s1_g_q | s1_r_q | s1_s_q;
+                s1_inc_val_c    = 64'h0000_0100_0000_0000;
+                s1_max_sig_pc_c = 64'hFFFF_FF00_0000_0000;
+            end
+            PC_53: begin
+                s1_sig_masked_c = {s1_sig_q[63:11], 11'd0};
+                lsb_bit         = s1_sig_q[11]; g_bit = s1_sig_q[10]; r_bit = s1_sig_q[9];
+                s_bit           = (|s1_sig_q[8:0]) | s1_g_q | s1_r_q | s1_s_q;
+                s1_inc_val_c    = 64'h0000_0000_0000_0800;
+                s1_max_sig_pc_c = 64'hFFFF_FFFF_FFFF_F800;
+            end
+            default: begin
+                s1_sig_masked_c = s1_sig_q;
+                lsb_bit         = s1_sig_q[0]; g_bit = s1_g_q; r_bit = s1_r_q; s_bit = s1_s_q;
+                s1_inc_val_c    = 64'h0000_0000_0000_0001;
+                s1_max_sig_pc_c = 64'hFFFF_FFFF_FFFF_FFFF;
+            end
+        endcase
+
+        s1_inexact_c = g_bit | r_bit | s_bit;
+        case (s1_rc_q)
+            RC_RN: s1_round_inc_c = g_bit & (r_bit | s_bit | lsb_bit);
+            RC_RD: s1_round_inc_c = s1_sign_q & s1_inexact_c;
+            RC_RU: s1_round_inc_c = (~s1_sign_q) & s1_inexact_c;
+            RC_RZ: s1_round_inc_c = 1'b0;
+        endcase
+
+        // Parallel 18-bit exponent bounds (decoupled from 65-bit significand carry chain).
+        s1_tiny_sub_c    = s1_is_tiny_q && (s1_um_q || (s1_fmt_q != FMT_EXT80));
+        s1_exp_p1_c      = s1_exp_adj_q + 18'sd1;
+        s1_ovf_base_c    = (s1_exp_adj_q > s1_max_exp_q);
+        s1_ovf_p1_c      = (s1_exp_p1_c > s1_max_exp_q);
+        s1_lt_min_base_c = (s1_exp_adj_q < s1_min_exp_q);
+        s1_lt_min_p1_c   = (s1_exp_p1_c < s1_min_exp_q);
+        s1_wrap_base_c   = s1_exp_adj_q[14:0] - 15'd24576;
+        s1_wrap_p1_c     = s1_exp_p1_c[14:0] - 15'd24576;
+    end
+
+    always_ff @(posedge clk_cpu) begin
         if (s1_valid_q) begin
-            logic               lsb_bit, g_bit, r_bit, s_bit, inexact, round_inc;
-            logic [63:0]        sig_masked, inc_val, sig_post, max_sig_pc;
-            logic [64:0]        sig_sum;
-            logic signed [17:0] exp_post, exp_wrap;
-            logic               is_ovf, ovf_to_inf;
-            logic [14:0]        exp80_f;
-            fp_exc_t            exc_n;
+            logic [64:0] sig_sum;
+            logic [63:0] sig_post;
+            logic        is_ovf, ovf_to_inf;
+            logic [14:0] exp_wrap15, exp80_f;
+            fp_exc_t     exc_n;
 
-            case (s1_eff_pc_q)
-                PC_24: begin
-                    sig_masked = {s1_sig_q[63:40], 40'd0};
-                    lsb_bit    = s1_sig_q[40]; g_bit = s1_sig_q[39]; r_bit = s1_sig_q[38];
-                    s_bit      = (|s1_sig_q[37:0]) | s1_g_q | s1_r_q | s1_s_q;
-                    inc_val    = 64'h0000_0100_0000_0000;
-                    max_sig_pc = 64'hFFFF_FF00_0000_0000;
-                end
-                PC_53: begin
-                    sig_masked = {s1_sig_q[63:11], 11'd0};
-                    lsb_bit    = s1_sig_q[11]; g_bit = s1_sig_q[10]; r_bit = s1_sig_q[9];
-                    s_bit      = (|s1_sig_q[8:0]) | s1_g_q | s1_r_q | s1_s_q;
-                    inc_val    = 64'h0000_0000_0000_0800;
-                    max_sig_pc = 64'hFFFF_FFFF_FFFF_F800;
-                end
-                default: begin
-                    sig_masked = s1_sig_q;
-                    lsb_bit    = s1_sig_q[0]; g_bit = s1_g_q; r_bit = s1_r_q; s_bit = s1_s_q;
-                    inc_val    = 64'h0000_0000_0000_0001;
-                    max_sig_pc = 64'hFFFF_FFFF_FFFF_FFFF;
-                end
-            endcase
-
-            inexact = g_bit | r_bit | s_bit;
-            case (s1_rc_q)
-                RC_RN: round_inc = g_bit & (r_bit | s_bit | lsb_bit);
-                RC_RD: round_inc = s1_sign_q & inexact;
-                RC_RU: round_inc = (~s1_sign_q) & inexact;
-                RC_RZ: round_inc = 1'b0;
-            endcase
-
-            sig_sum      = {1'b0, sig_masked} + (round_inc ? {1'b0, inc_val} : 65'd0);
+            sig_sum      = {1'b0, s1_sig_masked_c} + (s1_round_inc_c ? {1'b0, s1_inc_val_c} : 65'd0);
             exc_n        = s1_exc_q;
             c1_out       <= 1'b0;
             rint_ovf_out <= 1'b0;
@@ -176,12 +196,12 @@ module fpu_round
                     res_fp80 <= {s1_sign_q, 79'd0};
                 end else if (sig_sum[64]) begin
                     rint_ovf_out <= 1'b1;
-                    exc_n.pe     = exc_n.pe | inexact;
-                    c1_out       <= round_inc;
+                    exc_n.pe     = exc_n.pe | s1_inexact_c;
+                    c1_out       <= s1_round_inc_c;
                     res_fp80     <= {s1_sign_q, 15'd16447, 64'h8000_0000_0000_0000};
                 end else begin
-                    exc_n.pe = exc_n.pe | inexact;
-                    c1_out   <= round_inc;
+                    exc_n.pe = exc_n.pe | s1_inexact_c;
+                    c1_out   <= s1_round_inc_c;
                     res_fp80 <= {s1_sign_q, 15'd0, sig_sum[63:0]};
                 end
             end else if (s1_is_nan_q) begin
@@ -191,18 +211,23 @@ module fpu_round
             end else if (s1_is_zero_q) begin
                 res_fp80 <= {s1_sign_q, 79'd0};
             end else begin
-                if (s1_is_tiny_q && (s1_um_q || (s1_fmt_q != FMT_EXT80))) begin
-                    sig_post = sig_sum[63:0];
-                    exp_post = sig_sum[63] ? s1_min_exp_q : (s1_min_exp_q - 18'sd1);
+                if (s1_tiny_sub_c) begin
+                    sig_post   = sig_sum[63:0];
+                    is_ovf     = 1'b0;
+                    exp_wrap15 = 15'd0;
+                    exp80_f    = sig_sum[63] ? s1_min_exp_q[14:0] : 15'd0;
                 end else if (sig_sum[64]) begin
-                    sig_post = 64'h8000_0000_0000_0000;
-                    exp_post = s1_exp_adj_q + 18'sd1;
+                    sig_post   = 64'h8000_0000_0000_0000;
+                    is_ovf     = s1_ovf_p1_c;
+                    exp_wrap15 = s1_wrap_p1_c;
+                    exp80_f    = s1_lt_min_p1_c ? 15'd0 : s1_exp_p1_c[14:0];
                 end else begin
-                    sig_post = sig_sum[63:0];
-                    exp_post = s1_exp_adj_q;
+                    sig_post   = sig_sum[63:0];
+                    is_ovf     = s1_ovf_base_c;
+                    exp_wrap15 = s1_wrap_base_c;
+                    exp80_f    = s1_lt_min_base_c ? 15'd0 : s1_exp_adj_q[14:0];
                 end
 
-                is_ovf     = (exp_post > s1_max_exp_q);
                 ovf_to_inf = (s1_rc_q == RC_RN) ||
                              ((s1_rc_q == RC_RU) && !s1_sign_q) ||
                              ((s1_rc_q == RC_RD) && s1_sign_q);
@@ -213,18 +238,16 @@ module fpu_round
                         exc_n.pe = 1'b1;
                         c1_out   <= ovf_to_inf;
                         if (ovf_to_inf) res_fp80 <= {s1_sign_q, 15'h7FFF, 64'h8000_0000_0000_0000};
-                        else            res_fp80 <= {s1_sign_q, s1_max_exp_q[14:0], max_sig_pc};
+                        else            res_fp80 <= {s1_sign_q, s1_max_exp_q[14:0], s1_max_sig_pc_c};
                     end else begin
-                        exp_wrap = exp_post - 18'sd24576;
-                        exc_n.pe = exc_n.pe | inexact;
-                        c1_out   <= round_inc;
-                        res_fp80 <= {s1_sign_q, exp_wrap[14:0], sig_post};
+                        exc_n.pe = exc_n.pe | s1_inexact_c;
+                        c1_out   <= s1_round_inc_c;
+                        res_fp80 <= {s1_sign_q, exp_wrap15, sig_post};
                     end
                 end else begin
-                    if (s1_is_tiny_q && (!s1_um_q || inexact)) exc_n.ue = 1'b1;
-                    exc_n.pe = exc_n.pe | inexact;
-                    c1_out   <= round_inc;
-                    exp80_f  = (exp_post < s1_min_exp_q) ? 15'd0 : exp_post[14:0];
+                    if (s1_is_tiny_q && (!s1_um_q || s1_inexact_c)) exc_n.ue = 1'b1;
+                    exc_n.pe = exc_n.pe | s1_inexact_c;
+                    c1_out   <= s1_round_inc_c;
                     res_fp80 <= {s1_sign_q, exp80_f, sig_post};
                 end
             end

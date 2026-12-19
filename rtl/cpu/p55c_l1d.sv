@@ -96,7 +96,7 @@ module p55c_l1d
     wire  [3:0]  meta_v = meta_q[3:0];
     wire  [3:0]  meta_d = meta_q[7:4];
 
-    // 4-entry x 64-bit Circular Store Buffer (sb_q[sb_head_q] is oldest).
+    // 2-entry x 64-bit Shift-Down Store Buffer (sb_q[0] is oldest, sb_q[1] is newest).
     typedef struct packed {
         logic        valid;
         logic [31:0] paddr;
@@ -108,16 +108,15 @@ module p55c_l1d
         logic        smiact_n;
     } sb_entry_t;
 
-    sb_entry_t  sb_q [0:3];
-    logic [7:0] sb_mem_be_q [0:3];
-    logic [1:0] sb_head_q;
-    logic [1:0] sb_tail_q;
-    logic [2:0] sb_cnt_q;
+    sb_entry_t  sb_q [0:1];
+    logic [7:0] sb_mem_be_q [0:1];
+    logic [1:0] sb_idx_eq_q;
+    logic [1:0] sb_cnt_q;
     sb_entry_t  sb_head_e;
-    assign sb_head_e = sb_q[sb_head_q];
+    assign sb_head_e = sb_q[0];
 
-    assign sb_full  = (sb_cnt_q == 3'd4);
-    assign sb_empty = (sb_cnt_q == 3'd0);
+    assign sb_full  = (sb_cnt_q == 2'd2);
+    assign sb_empty = (sb_cnt_q == 2'd0);
 
     // Shared 4-entry x 64-bit line buffer (evict-before-fill reuses lfb_q[0:3]).
     (* ramstyle = "logic" *) logic [63:0] lfb_q [0:3];
@@ -180,6 +179,7 @@ module p55c_l1d
     logic [19:0]  evict_tag_q;
     logic [6:0]   evict_set_q;
     logic         fill_ken_n_q;
+    logic         fill_aborted_q;
     logic [63:0]  uc_rdata_q;
     logic         uc_is_io_q;
     logic [7:0]   uc_be_q;
@@ -470,12 +470,9 @@ module p55c_l1d
     logic [63:0] m1_base_data;
     logic [63:0] m1_merged_data;
     logic        m1_uc_hit;
-    logic [3:0]  sb_pa_eq_a;
-    logic [3:0]  sb_pa_eq_b;
+    (* keep *) logic [1:0] sb_pa_eq;
 
     always_comb begin
-        logic [1:0] idx0, idx1, idx2, idx3;
-
         m1_hit_vec[0] = meta_q[0] && (t0_q == m1_paddr[31:12]);
         m1_hit_vec[1] = meta_q[1] && (t1_q == m1_paddr[31:12]);
         m1_hit_vec[2] = meta_q[2] && (t2_q == m1_paddr[31:12]);
@@ -483,7 +480,8 @@ module p55c_l1d
 
         m1_cache_qual = m1_val_q && m1_tlb_ok && !m1_recheck_q && !m1_io_q && !m1_pcd &&
                         !(!smiact_n && m1_paddr[31:17] == 15'h0005) && (st_q == D_IDLE);
-        m1_uc_hit     = m1_val_q && m1_tlb_ok && (st_q == D_UC_RDY);
+        m1_uc_hit     = m1_val_q && m1_tlb_ok && (st_q == D_UC_RDY) &&
+                        !fill_aborted_q && (m1_paddr == cur_pa_q) && (m1_io_q == uc_is_io_q);
 
         if (m1_hit_vec[0])      m1_hit_way = 2'd0;
         else if (m1_hit_vec[1]) m1_hit_way = 2'd1;
@@ -499,29 +497,24 @@ module p55c_l1d
 
         m1_base_data = m1_uc_hit ? uc_rdata_q : m1_cache_data;
 
-        for (int k = 0; k < 4; k = k + 1) begin
-            sb_pa_eq_a[k] = (sb_q[k].paddr[17:3]  == m1_paddr[17:3]);
-            sb_pa_eq_b[k] = (sb_q[k].paddr[31:18] == m1_paddr[31:18]);
+        for (int k = 0; k < 2; k = k + 1) begin
+            logic g0, g1, g2, g3, g4, g5, g6;
+            g0 = (sb_q[k].paddr[14:12] == m1_paddr[14:12]);
+            g1 = (sb_q[k].paddr[17:15] == m1_paddr[17:15]);
+            g2 = (sb_q[k].paddr[20:18] == m1_paddr[20:18]);
+            g3 = (sb_q[k].paddr[23:21] == m1_paddr[23:21]);
+            g4 = (sb_q[k].paddr[26:24] == m1_paddr[26:24]);
+            g5 = (sb_q[k].paddr[29:27] == m1_paddr[29:27]);
+            g6 = (sb_q[k].paddr[31:30] == m1_paddr[31:30]) && sb_idx_eq_q[k] && !m1_io_q;
+            sb_pa_eq[k] = (g0 && g1 && g2 && g3) && (g4 && g5 && g6);
         end
 
-        idx0 = sb_head_q;
-        idx1 = sb_head_q + 2'd1;
-        idx2 = sb_head_q + 2'd2;
-        idx3 = sb_head_q + 2'd3;
-
         for (int b = 0; b < 8; b = b + 1) begin
-            logic [3:0] bh;
-            logic [1:0] newest_idx;
-            for (int k = 0; k < 4; k = k + 1) begin
-                bh[k] = sb_pa_eq_a[k] && sb_pa_eq_b[k] && !m1_io_q && sb_mem_be_q[k][b];
-            end
-            if (bh[idx3])      newest_idx = idx3;
-            else if (bh[idx2]) newest_idx = idx2;
-            else if (bh[idx1]) newest_idx = idx1;
-            else               newest_idx = idx0;
-
-            m1_merged_data[b*8 +: 8] = (|bh) ? sb_q[newest_idx].data[b*8 +: 8] :
-                                               m1_base_data[b*8 +: 8];
+            logic h1, h0;
+            h1 = sb_pa_eq[1] && sb_mem_be_q[1][b];
+            h0 = sb_pa_eq[0] && sb_mem_be_q[0][b];
+            m1_merged_data[b*8 +: 8] = h1 ? sb_q[1].data[b*8 +: 8] :
+                                       (h0 ? sb_q[0].data[b*8 +: 8] : m1_base_data[b*8 +: 8]);
         end
 
         m1_hit   = m1_uc_hit || (m1_cache_qual && (|m1_hit_vec));
@@ -663,13 +656,59 @@ module p55c_l1d
         end
     end
 
+    sb_entry_t  sb_next_e  [0:1];
+    logic [7:0] sb_next_be [0:1];
+    logic [1:0] sb_next_cnt_c;
+    logic [1:0] sb_eq_new_c, sb_eq_old_c;
+    logic       m1_latch_c;
+
+    always_comb begin
+        logic       do_push;
+        logic [1:0] eff_cnt;
+        sb_entry_t  new_e;
+
+        do_push       = wb_st_valid && !sb_full;
+        eff_cnt       = sb_pop ? (sb_cnt_q - 2'd1) : sb_cnt_q;
+        sb_next_cnt_c = eff_cnt + (do_push ? 2'd1 : 2'd0);
+
+        new_e.valid    = 1'b1;
+        new_e.paddr    = wb_st_paddr;
+        new_e.data     = wb_st_wdata;
+        new_e.be       = wb_st_be;
+        new_e.uncached = wb_st_uncached;
+        new_e.is_io    = wb_st_is_io;
+        new_e.lock     = wb_st_lock;
+        new_e.smiact_n = smiact_n;
+
+        for (int i = 0; i < 2; i = i + 1) begin
+            if (do_push && (eff_cnt == i[1:0])) begin
+                sb_next_e[i]  = new_e;
+                sb_next_be[i] = wb_st_is_io ? 8'h00 : wb_st_be;
+            end else if (sb_pop) begin
+                if (i == 0) begin
+                    sb_next_e[0]  = sb_q[1];
+                    sb_next_be[0] = sb_mem_be_q[1];
+                end else begin
+                    sb_next_e[1]       = sb_q[1];
+                    sb_next_e[1].valid = 1'b0;
+                    sb_next_be[1]      = 8'h00;
+                end
+            end else begin
+                sb_next_e[i]  = sb_q[i];
+                sb_next_be[i] = sb_mem_be_q[i];
+            end
+            sb_eq_new_c[i] = (sb_next_e[i].paddr[11:3] == a1_vaddr[11:3]);
+            sb_eq_old_c[i] = (sb_next_e[i].paddr[11:3] == {m1_set_q, m1_qw_q});
+        end
+        m1_latch_c = !m1_flush && !m1_hold && !(m1_val_q && m1_tlb_ok && !m1_hit);
+    end
+
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
             st_q            <= D_RST_SWEEP;
             rst_sweep_q     <= 1'b1;
-            sb_head_q       <= 2'd0;
-            sb_tail_q       <= 2'd0;
-            sb_cnt_q        <= 3'd0;
+            sb_cnt_q        <= 2'd0;
+            sb_idx_eq_q     <= 2'd0;
             m1_val_q        <= 1'b0;
             m1_recheck_q    <= 1'b0;
             m1_set_q        <= 7'd0;
@@ -686,6 +725,7 @@ module p55c_l1d
             evict_tag_q     <= 20'd0;
             evict_set_q     <= 7'd0;
             fill_ken_n_q    <= 1'b1;
+            fill_aborted_q  <= 1'b0;
             uc_rdata_q      <= 64'd0;
             uc_is_io_q      <= 1'b0;
             uc_be_q         <= 8'h00;
@@ -700,7 +740,7 @@ module p55c_l1d
             wb_way_q        <= 2'd0;
             spec_done_q     <= 1'b0;
             inta_vec_q      <= 8'd0;
-            for (int i = 0; i < 4; i = i + 1) begin
+            for (int i = 0; i < 2; i = i + 1) begin
                 sb_q[i]        <= '0;
                 sb_mem_be_q[i] <= 8'h00;
             end
@@ -716,6 +756,7 @@ module p55c_l1d
             if (m1_flush) begin
                 m1_val_q     <= 1'b0;
                 m1_recheck_q <= 1'b0;
+                if (st_q != D_IDLE) fill_aborted_q <= 1'b1;
             end else if (!m1_hold && !(m1_val_q && m1_tlb_ok && !m1_hit)) begin
                 m1_val_q     <= a1_rd_valid;
                 m1_recheck_q <= a1_rd_valid && (st_q != D_IDLE);
@@ -766,10 +807,11 @@ module p55c_l1d
                         st_q        <= D_PTW_RD_TAG;
                     end else if (m1_val_q && m1_recheck_q) begin
                         st_q <= D_IDLE;
-                    end else if (!sb_empty && !(m1_val_q && m1_tlb_ok && m1_hit)) begin
+                    end else if (!sb_empty && (sb_full || m1_hold || !(m1_val_q && m1_tlb_ok && m1_hit))) begin
                         st_q <= D_SB_RD_TAG;
-                    end else if (m1_val_q && m1_tlb_ok && !m1_hit) begin
-                        cur_pa_q   <= m1_paddr;
+                    end else if (m1_val_q && m1_tlb_ok && !m1_hit && !m1_flush) begin
+                        fill_aborted_q <= 1'b0;
+                        cur_pa_q       <= m1_paddr;
                         cur_meta_q <= meta_q;
                         uc_is_io_q <= m1_io_q;
                         uc_be_q    <= m1_be;
@@ -845,7 +887,7 @@ module p55c_l1d
                         if (beat_q == 2'd3) begin
                             beat_q <= 2'd0;
                             if ((beat_q == 2'd0 ? host_rsp.ken_n : fill_ken_n_q)) begin
-                                st_q <= D_UC_RDY;
+                                st_q <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
                             end else begin
                                 st_q <= D_FILL_WR;
                             end
@@ -858,7 +900,7 @@ module p55c_l1d
                 D_FILL_WR: begin
                     if (beat_q == 2'd3) begin
                         beat_q <= 2'd0;
-                        st_q   <= D_UC_RDY;
+                        st_q   <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
                     end else begin
                         beat_q <= beat_q + 2'd1;
                     end
@@ -868,7 +910,7 @@ module p55c_l1d
                     if (host_rsp.ready) begin
                         if (host_rsp.rvalid) begin
                             uc_rdata_q <= host_rsp.rdata;
-                            st_q       <= D_UC_RDY;
+                            st_q       <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
                         end else begin
                             st_q <= D_UC_RD_WT;
                         end
@@ -878,7 +920,7 @@ module p55c_l1d
                 D_UC_RD_WT: begin
                     if (host_rsp.rvalid) begin
                         uc_rdata_q <= host_rsp.rdata;
-                        st_q       <= D_UC_RDY;
+                        st_q       <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
                     end
                 end
 
@@ -1119,35 +1161,13 @@ module p55c_l1d
                 default: st_q <= D_IDLE;
             endcase
 
-            // Circular 2-bit pointer Store Buffer FIFO push / pop.
-            begin
-                logic      do_push;
-                sb_entry_t new_e;
-                do_push        = wb_st_valid && !sb_full;
-                new_e.valid    = 1'b1;
-                new_e.paddr    = wb_st_paddr;
-                new_e.data     = wb_st_wdata;
-                new_e.be       = wb_st_be;
-                new_e.uncached = wb_st_uncached;
-                new_e.is_io    = wb_st_is_io;
-                new_e.lock     = wb_st_lock;
-                new_e.smiact_n = smiact_n;
-
-                if (sb_pop) begin
-                    sb_q[sb_head_q].valid   <= 1'b0;
-                    sb_mem_be_q[sb_head_q]  <= 8'h00;
-                    sb_head_q               <= sb_head_q + 2'd1;
-                end
-                if (do_push) begin
-                    sb_q[sb_tail_q]        <= new_e;
-                    sb_mem_be_q[sb_tail_q] <= wb_st_is_io ? 8'h00 : wb_st_be;
-                    sb_tail_q              <= sb_tail_q + 2'd1;
-                end
-                case ({do_push, sb_pop})
-                    2'b10: sb_cnt_q <= sb_cnt_q + 3'd1;
-                    2'b01: sb_cnt_q <= sb_cnt_q - 3'd1;
-                    default: ;
-                endcase
+            // 2-entry Shift-down Store Buffer FIFO update + pre-compared [11:3] flags.
+            sb_cnt_q <= sb_next_cnt_c;
+            for (int i = 0; i < 2; i = i + 1) begin
+                sb_q[i]        <= sb_next_e[i];
+                sb_mem_be_q[i] <= sb_next_be[i];
+                sb_idx_eq_q[i] <= sb_next_e[i].valid && !sb_next_e[i].is_io &&
+                                  (m1_latch_c ? sb_eq_new_c[i] : sb_eq_old_c[i]);
             end
         end
     end

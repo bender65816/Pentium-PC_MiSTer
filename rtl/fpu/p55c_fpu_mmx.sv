@@ -2205,7 +2205,7 @@ module p55c_fpu_mmx
                 fault_mf_q <= cmd_fault_mf;
             end
 
-            if (div_wb_now) wb_valid_q <= 1'b1;
+            if (div_wb_now && (mst_q == M_IDLE) && !(issue_now && !cmd.is_fwait && !fire_fast_fxch)) wb_valid_q <= 1'b1;
 
             case (mst_q)
                 M_IDLE: if (issue_now) begin

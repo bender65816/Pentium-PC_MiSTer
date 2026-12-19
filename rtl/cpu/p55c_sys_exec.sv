@@ -16,6 +16,7 @@ module p55c_sys_exec
     input  logic        s1_latch,
 
     input  alu_op_e     alu_op,
+    input  logic        is_desc_chk_i,
     input  op_sz_e      sz,
     input  logic [3:0]  aux_op,
     input  logic [10:0] u_imm,
@@ -93,10 +94,9 @@ module p55c_sys_exec
                               (alu_op == ALU_SEG_LD && (aux_op == SEGLD_HIDDEN_WR || aux_op == SEGLD_V86_SEG)) ?
                               uop_seg : eff_seg;
 
-    // Cycle-1 shared 32-bit descriptor/TSS linear address adder (17-bit limit compare deferred to Cycle 2).
+    // Cycle-1 shared 32-bit descriptor/TSS linear address mux (32-bit add + 17-bit limit compare in Cycle 2).
     logic [31:0] lin_base_c, lin_off_c, lim_rhs_c;
     logic [16:0] lim_lhs17_c;
-    wire  [31:0] lin_sum_c = lin_base_c + lin_off_c;
 
     always_comb begin
         logic       use_ldt, tss32;
@@ -110,36 +110,43 @@ module p55c_sys_exec
         lim_lhs17_c = 17'd0;
         lim_rhs_c   = segs[SEG_TR].limit;
 
-        if ((alu_op == ALU_SEG_LD && aux_op == SEGLD_DESC_ADDR) ||
-            (alu_op == ALU_DESC_CHK && u_imm[3:0] == 4'd1)) begin
+        if (is_desc_chk_i) begin
+            if (u_imm[3:0] == 4'd7) begin
+                lin_base_c  = idtr_base;
+                lin_off_c   = {21'd0, op_a[7:0], 3'b000};
+                lim_lhs17_c = {6'd0,  op_a[7:0], 3'b111};
+                lim_rhs_c   = {16'd0, idtr_lim};
+            end else if (u_imm[3:0] == 4'd1) begin
+                lin_base_c  = use_ldt ? segs[SEG_LDTR].base  : gdtr_base;
+                lin_off_c   = {16'd0, op_a[15:3], 3'b000};
+                lim_lhs17_c = {1'b0,  op_a[15:3], 3'b111};
+                lim_rhs_c   = use_ldt ? segs[SEG_LDTR].limit : {16'd0, gdtr_lim};
+            end
+        end else if (aux_op == SEGLD_DESC_ADDR) begin
             lin_base_c  = use_ldt ? segs[SEG_LDTR].base  : gdtr_base;
             lin_off_c   = {16'd0, op_a[15:3], 3'b000};
             lim_lhs17_c = {1'b0,  op_a[15:3], 3'b111};
             lim_rhs_c   = use_ldt ? segs[SEG_LDTR].limit : {16'd0, gdtr_lim};
-        end else if (alu_op == ALU_SEG_LD && aux_op == SEGLD_RING_CHK) begin
+        end else if (aux_op == SEGLD_RING_CHK) begin
             lin_base_c  = segs[SEG_TR].base;
             lin_off_c   = tss32 ? (32'd4 + {27'd0, dpl_c, 3'b000}) : (32'd2 + {28'd0, dpl_c, 2'b00});
             lim_lhs17_c = lin_off_c[16:0] + 17'd5;
             lim_rhs_c   = segs[SEG_TR].limit;
-        end else if (alu_op == ALU_SEG_LD && aux_op == SEGLD_IOBP_CHK) begin
+        end else if (aux_op == SEGLD_IOBP_CHK) begin
             lin_base_c  = segs[SEG_TR].base;
             lin_off_c   = {16'd0, op_a[15:0]} + {19'd0, port_addr[15:3]};
             lim_lhs17_c = lin_off_c[16:0] + 17'd1;
             lim_rhs_c   = segs[SEG_TR].limit;
-        end else if (alu_op == ALU_SEG_LD && aux_op == SEGLD_VME_CHK) begin
+        end else if (aux_op == SEGLD_VME_CHK) begin
             lin_base_c  = segs[SEG_TR].base;
             lin_off_c   = {16'd0, op_a[15:0]} - 32'd32 + {27'd0, op_b[7:3]};
             lim_lhs17_c = lin_off_c[16:0];
             lim_rhs_c   = segs[SEG_TR].limit;
-        end else if (alu_op == ALU_DESC_CHK && u_imm[3:0] == 4'd7) begin
-            lin_base_c  = idtr_base;
-            lin_off_c   = {21'd0, op_a[7:0], 3'b000};
-            lim_lhs17_c = {6'd0,  op_a[7:0], 3'b111};
-            lim_rhs_c   = {16'd0, idtr_lim};
         end
     end
 
-    logic [31:0] s1_op_a_q, s1_op_b_q, s1_lin_sum_q;
+    logic [31:0] s1_op_a_q, s1_op_b_q, s1_lin_base_q, s1_lin_off_q;
+    wire  [31:0] s1_lin_sum_q = s1_lin_base_q + s1_lin_off_q;
     logic [16:0] s1_lim_lhs17_q, s1_lim_rhs17_q;
     logic        s1_lim_rhs_hi_nz_q;
     seg_desc_t   s1_cur_seg_q;
@@ -151,7 +158,8 @@ module p55c_sys_exec
         if (rst) begin
             s1_op_a_q          <= 32'd0;
             s1_op_b_q          <= 32'd0;
-            s1_lin_sum_q       <= 32'd0;
+            s1_lin_base_q      <= 32'd0;
+            s1_lin_off_q       <= 32'd0;
             s1_lim_lhs17_q     <= 17'd0;
             s1_lim_rhs17_q     <= 17'd0;
             s1_lim_rhs_hi_nz_q <= 1'b0;
@@ -159,7 +167,8 @@ module p55c_sys_exec
         end else if (s1_latch) begin
             s1_op_a_q          <= op_a;
             s1_op_b_q          <= op_b;
-            s1_lin_sum_q       <= lin_sum_c;
+            s1_lin_base_q      <= lin_base_c;
+            s1_lin_off_q       <= lin_off_c;
             s1_lim_lhs17_q     <= lim_lhs17_c;
             s1_lim_rhs17_q     <= lim_rhs_c[16:0];
             s1_lim_rhs_hi_nz_q <= (lim_rhs_c[31:17] != 15'd0);

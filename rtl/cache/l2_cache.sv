@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Phase 0 placeholder for Track P1A: 256 KB 4-way write-back M10K L2 cache.
+// 256 KB (configurable 128/256 KB) 4-way 64-bit unified write-back M10K L2 cache.
+// 32-byte lines, Intel Pentium XOR burst order, 256-cycle hardware reset sweep,
+// coherent DMA snoop invalidate/write-back, and registered downstream mem_req.
+// Reference: Intel Pentium Processor Family Developer's Manual (241428).
 
 module l2_cache
     import host_bus_pkg::*;
@@ -18,21 +21,894 @@ module l2_cache
     output snoop_rsp_t snoop_rsp
 );
 
-    logic snoop_ack_q;
+    localparam int WAYS        = 4;
+    localparam int LINE_BYTES  = 32;
+    localparam int SETS        = (L2_SIZE_KB * 1024) / (WAYS * LINE_BYTES);
+    localparam int SET_BITS    = $clog2(SETS);
+    localparam int TAG_BITS    = 32 - 5 - SET_BITS;
+    localparam int SWEEP_DEPTH = SETS / 8;
+    localparam int SWEEP_BITS  = $clog2(SWEEP_DEPTH);
+    localparam int DATA_DEPTH  = WAYS * SETS * 4;
+    localparam int DATA_ADDR_W = 2 + SET_BITS + 2;
+
+    typedef enum logic [4:0] {
+        ST_RST_SWEEP   = 5'd0,
+        ST_IDLE        = 5'd1,
+        ST_REQ_DEC     = 5'd2,
+        ST_RX_BURST    = 5'd3,
+        ST_LOOKUP      = 5'd4,
+        ST_HIT_RD      = 5'd5,
+        ST_HIT_WR      = 5'd6,
+        ST_FILL_ISSUE  = 5'd7,
+        ST_FILL_WAIT   = 5'd8,
+        ST_EVICT_RD    = 5'd9,
+        ST_EVICT_WR    = 5'd10,
+        ST_FILL_WR     = 5'd11,
+        ST_PASS_RD_ISS = 5'd12,
+        ST_PASS_RD_WT  = 5'd13,
+        ST_PASS_WR     = 5'd14,
+        ST_PASS_BWR    = 5'd15,
+        ST_SNP_TAG     = 5'd16,
+        ST_SNP_CMP     = 5'd17,
+        ST_SNP_RD      = 5'd18,
+        ST_SNP_WR      = 5'd19,
+        ST_FLUSH_SWEEP = 5'd20,
+        ST_WB_RD       = 5'd21,
+        ST_WB_LATCH    = 5'd22,
+        ST_WB_CHECK    = 5'd23,
+        ST_WB_TAG_WT   = 5'd24,
+        ST_WB_DATA_RD  = 5'd25,
+        ST_WB_DATA_WR  = 5'd26,
+        ST_HIT_RD_PRE  = 5'd27,
+        ST_EVICT_PRE   = 5'd28,
+        ST_SNP_RD_PRE  = 5'd29,
+        ST_SNP_INV     = 5'd30
+    } l2_state_e;
+
+    (* syn_encoding = "user" *) l2_state_e state_q;
+
+    // 8 independent 1-D byte-lane M10Ks (32K x 8 = 32 M10Ks each -> 256 M10Ks total).
+    (* ramstyle = "M10K" *) logic [7:0] data_b0 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b1 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b2 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b3 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b4 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b5 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b6 [0:DATA_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [7:0] data_b7 [0:DATA_DEPTH-1];
+
+    // 4 way tag M10Ks (2048 x 16 = 4 M10Ks each -> 16 M10Ks total).
+    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w0 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w1 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w2 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w3 [0:SETS-1];
+
+    // Packed metadata M10Ks: 8 consecutive sets per row (cleared in 256 cycles).
+    (* ramstyle = "M10K" *) logic [31:0] valid_ram [0:SWEEP_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [31:0] dirty_ram [0:SWEEP_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [23:0] plru_ram  [0:SWEEP_DEPTH-1];
+
+    // Reset-free M10K read outputs.
+    logic [7:0]          data_r0_q, data_r1_q, data_r2_q, data_r3_q;
+    logic [7:0]          data_r4_q, data_r5_q, data_r6_q, data_r7_q;
+    logic [63:0]         data_rdata_q;
+    logic [TAG_BITS-1:0] tag_r0_q, tag_r1_q, tag_r2_q, tag_r3_q;
+    logic [31:0]         valid_r_q;
+    logic [31:0]         dirty_r_q;
+    logic [23:0]         plru_r_q;
+
+    logic [DATA_ADDR_W-1:0] data_addr;
+    logic                   data_we;
+    logic [7:0]             data_be;
+    logic [63:0]            data_wdata;
+
+    logic [SET_BITS-1:0]    tag_addr;
+    logic [3:0]             tag_we;
+    logic [TAG_BITS-1:0]    tag_wdata;
+
+    logic [SWEEP_BITS-1:0]  meta_addr;
+    logic                   valid_we;
+    logic [31:0]            valid_wdata;
+    logic                   dirty_we;
+    logic [31:0]            dirty_wdata;
+    logic                   plru_we;
+    logic [23:0]            plru_wdata;
 
     always_ff @(posedge clk_cpu) begin
-        if (rst) begin
-            snoop_ack_q <= 1'b0;
-        end else begin
-            snoop_ack_q <= snoop_req.valid;
-        end
+        if (data_we && data_be[0]) data_b0[data_addr] <= data_wdata[7:0];
+        if (data_we && data_be[1]) data_b1[data_addr] <= data_wdata[15:8];
+        if (data_we && data_be[2]) data_b2[data_addr] <= data_wdata[23:16];
+        if (data_we && data_be[3]) data_b3[data_addr] <= data_wdata[31:24];
+        if (data_we && data_be[4]) data_b4[data_addr] <= data_wdata[39:32];
+        if (data_we && data_be[5]) data_b5[data_addr] <= data_wdata[47:40];
+        if (data_we && data_be[6]) data_b6[data_addr] <= data_wdata[55:48];
+        if (data_we && data_be[7]) data_b7[data_addr] <= data_wdata[63:56];
+        data_r0_q <= data_b0[data_addr];
+        data_r1_q <= data_b1[data_addr];
+        data_r2_q <= data_b2[data_addr];
+        data_r3_q <= data_b3[data_addr];
+        data_r4_q <= data_b4[data_addr];
+        data_r5_q <= data_b5[data_addr];
+        data_r6_q <= data_b6[data_addr];
+        data_r7_q <= data_b7[data_addr];
+    end
+
+    assign data_rdata_q = {data_r7_q, data_r6_q, data_r5_q, data_r4_q,
+                           data_r3_q, data_r2_q, data_r1_q, data_r0_q};
+
+    always_ff @(posedge clk_cpu) begin
+        if (tag_we[0]) tag_w0[tag_addr] <= tag_wdata;
+        if (tag_we[1]) tag_w1[tag_addr] <= tag_wdata;
+        if (tag_we[2]) tag_w2[tag_addr] <= tag_wdata;
+        if (tag_we[3]) tag_w3[tag_addr] <= tag_wdata;
+        tag_r0_q <= tag_w0[tag_addr];
+        tag_r1_q <= tag_w1[tag_addr];
+        tag_r2_q <= tag_w2[tag_addr];
+        tag_r3_q <= tag_w3[tag_addr];
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (valid_we) valid_ram[meta_addr] <= valid_wdata;
+        if (dirty_we) dirty_ram[meta_addr] <= dirty_wdata;
+        if (plru_we)  plru_ram[meta_addr]  <= plru_wdata;
+        valid_r_q <= valid_ram[meta_addr];
+        dirty_r_q <= dirty_ram[meta_addr];
+        plru_r_q  <= plru_ram[meta_addr];
+    end
+
+    // Latched request, registered mem_req_q, shared line_buf_q, victim & sweep state.
+    host_req_t             req_q;
+    host_req_t             mem_req_q;
+    (* ramstyle = "logic" *) logic [63:0] line_buf_q [0:3];
+    logic [7:0]            wb_be_q    [0:3];
+    logic                  fill_ken_n_q;
+    logic                  fill_is_wb_alloc_q;
+    logic [2:0]            beat_q;
+    logic [1:0]            active_way_q;
+    logic [TAG_BITS-1:0]   evict_tag_q;
+    logic [SET_BITS-1:0]   evict_set_q;
+    logic [31:0]           meta_valid_q;
+    logic [31:0]           meta_dirty_q;
+    logic [23:0]           meta_plru_q;
+    logic [SWEEP_BITS-1:0] sweep_cnt_q;
+    logic [31:0]           wb_mask_q;
+    logic [2:0]            wb_sub_q;
+
+    // Snoop state.
+    logic [31:5]           snp_addr_q;
+    logic                  snp_inv_q;
+    logic                  snp_done_q;
+    logic                  snp_hit_dirty_q;
+    logic                  snp_wb_done_q;
+    logic                  snp_clean_hit_q;
+    logic [1:0]            snp_hit_way_q;
+    logic [2:0]            cmp_sub_q;
+    logic [TAG_BITS-1:0]   cmp_tag_q;
+
+    assign mem_req = mem_req_q;
+
+    wire [SET_BITS-1:0] req_set = req_q.addr[5 +: SET_BITS];
+    wire [TAG_BITS-1:0] req_tag = req_q.addr[5 + SET_BITS +: TAG_BITS];
+    wire [2:0]          req_sub = req_set[2:0];
+    wire [1:0]          req_qw  = req_q.addr[4:3];
+    wire [SET_BITS-1:0] snp_set = snp_addr_q[5 +: SET_BITS];
+    wire [TAG_BITS-1:0] snp_tag = snp_addr_q[5 + SET_BITS +: TAG_BITS];
+    wire [2:0]          snp_sub = snp_set[2:0];
+
+    wire req_smram_win   = (!req_q.smiact_n) && (req_q.addr[31:17] == 15'h0005);
+    wire req_bypass      = req_q.is_io || req_q.is_special || req_q.lock ||
+                           req_smram_win || (snp_done_q && req_q.we);
+    wire req_all_full_be = (wb_be_q[0] == 8'hFF) && (wb_be_q[1] == 8'hFF) &&
+                           (wb_be_q[2] == 8'hFF) && (wb_be_q[3] == 8'hFF);
+
+    logic [3:0] cur_valid;
+    logic [3:0] cur_dirty;
+    logic [2:0] cur_plru;
+    logic [3:0] hit_vec;
+    logic       is_hit;
+    logic [1:0] hit_way;
+    logic [1:0] victim_way;
+
+    always_comb begin
+        cur_valid = valid_r_q[{cmp_sub_q, 2'b00} +: 4];
+        cur_dirty = dirty_r_q[{cmp_sub_q, 2'b00} +: 4];
+        cur_plru  = plru_r_q[cmp_sub_q * 3 +: 3];
+
+        hit_vec[0] = cur_valid[0] && (tag_r0_q == cmp_tag_q);
+        hit_vec[1] = cur_valid[1] && (tag_r1_q == cmp_tag_q);
+        hit_vec[2] = cur_valid[2] && (tag_r2_q == cmp_tag_q);
+        hit_vec[3] = cur_valid[3] && (tag_r3_q == cmp_tag_q);
+        is_hit     = |hit_vec;
+
+        if (hit_vec[0])      hit_way = 2'd0;
+        else if (hit_vec[1]) hit_way = 2'd1;
+        else if (hit_vec[2]) hit_way = 2'd2;
+        else                 hit_way = 2'd3;
+
+        if (!cur_valid[0])      victim_way = 2'd0;
+        else if (!cur_valid[1]) victim_way = 2'd1;
+        else if (!cur_valid[2]) victim_way = 2'd2;
+        else if (!cur_valid[3]) victim_way = 2'd3;
+        else if (!cur_plru[0])  victim_way = cur_plru[1] ? 2'd1 : 2'd0;
+        else                    victim_way = cur_plru[2] ? 2'd3 : 2'd2;
+    end
+
+    function automatic logic [2:0] plru_update(input logic [2:0] old_p, input logic [1:0] w);
+        logic [2:0] p;
+        p = old_p;
+        case (w)
+            2'd0: begin p[0] = 1'b1; p[1] = 1'b1; end
+            2'd1: begin p[0] = 1'b1; p[1] = 1'b0; end
+            2'd2: begin p[0] = 1'b0; p[2] = 1'b1; end
+            2'd3: begin p[0] = 1'b0; p[2] = 1'b0; end
+        endcase
+        return p;
+    endfunction
+
+    function automatic logic [TAG_BITS-1:0] sel_tag(
+        input logic [1:0] w,
+        input logic [TAG_BITS-1:0] t0,
+        input logic [TAG_BITS-1:0] t1,
+        input logic [TAG_BITS-1:0] t2,
+        input logic [TAG_BITS-1:0] t3
+    );
+        case (w)
+            2'd0: return t0;
+            2'd1: return t1;
+            2'd2: return t2;
+            default: return t3;
+        endcase
+    endfunction
+
+    function automatic logic [2:0] ctz8(input logic [7:0] b);
+        if (b[0])      return 3'd0;
+        else if (b[1]) return 3'd1;
+        else if (b[2]) return 3'd2;
+        else if (b[3]) return 3'd3;
+        else if (b[4]) return 3'd4;
+        else if (b[5]) return 3'd5;
+        else if (b[6]) return 3'd6;
+        else           return 3'd7;
+    endfunction
+
+    logic [4:0] wb_first_bit;
+    always_comb begin
+        if (|wb_mask_q[7:0])        wb_first_bit = {2'd0, ctz8(wb_mask_q[7:0])};
+        else if (|wb_mask_q[15:8])  wb_first_bit = {2'd1, ctz8(wb_mask_q[15:8])};
+        else if (|wb_mask_q[23:16]) wb_first_bit = {2'd2, ctz8(wb_mask_q[23:16])};
+        else                        wb_first_bit = {2'd3, ctz8(wb_mask_q[31:24])};
+    end
+
+    wire        is_snp_meta   = (state_q == ST_SNP_INV || state_q == ST_SNP_WR || state_q == ST_PASS_BWR);
+    wire [2:0]  meta_sub_sel  = is_snp_meta ? snp_sub : req_sub;
+    wire [1:0]  meta_way_sel  = (state_q == ST_PASS_BWR) ? snp_hit_way_q : active_way_q;
+    wire [31:0] meta_bit_mask = 32'd1 << {meta_sub_sel, meta_way_sel};
+    logic [23:0] plru_upd_vec;
+
+    always_comb begin
+        plru_upd_vec = meta_plru_q;
+        plru_upd_vec[req_sub * 3 +: 3] = plru_update(meta_plru_q[req_sub * 3 +: 3], active_way_q);
     end
 
     always_comb begin
-        mem_req         = cpu_req;
-        cpu_rsp         = mem_rsp;
-        snoop_rsp       = SNOOP_RSP_IDLE;
-        snoop_rsp.ready = snoop_ack_q;
+        data_addr   = '0;
+        data_we     = 1'b0;
+        data_be     = 8'h00;
+        data_wdata  = 64'd0;
+
+        tag_addr    = req_set;
+        tag_we      = 4'b0000;
+        tag_wdata   = req_tag;
+
+        meta_addr   = req_set[SET_BITS-1:3];
+        valid_we    = 1'b0;
+        valid_wdata = meta_valid_q;
+        dirty_we    = 1'b0;
+        dirty_wdata = meta_dirty_q;
+        plru_we     = 1'b0;
+        plru_wdata  = plru_upd_vec;
+
+        cpu_rsp     = host_rsp_idle();
+
+        snoop_rsp           = SNOOP_RSP_IDLE;
+        snoop_rsp.ready     = snp_done_q && snoop_req.valid;
+        snoop_rsp.hit_dirty = snp_hit_dirty_q;
+        snoop_rsp.wb_done   = snp_wb_done_q;
+
+        case (state_q)
+            ST_RST_SWEEP, ST_FLUSH_SWEEP: begin
+                meta_addr   = sweep_cnt_q;
+                valid_we    = 1'b1;
+                valid_wdata = 32'd0;
+                dirty_we    = 1'b1;
+                dirty_wdata = 32'd0;
+                plru_we     = 1'b1;
+                plru_wdata  = 24'd0;
+            end
+
+            ST_IDLE: begin
+                cpu_rsp.ready = !(snoop_req.valid && !snp_done_q);
+            end
+
+            ST_REQ_DEC, ST_RX_BURST, ST_LOOKUP: begin
+                cpu_rsp.ready = (state_q == ST_RX_BURST);
+                tag_addr      = req_set;
+                meta_addr     = req_set[SET_BITS-1:3];
+            end
+
+            ST_HIT_RD_PRE: begin
+                meta_addr = req_set[SET_BITS-1:3];
+                plru_we   = 1'b1;
+                data_addr = {active_way_q, req_set, req_qw};
+            end
+
+            ST_HIT_RD: begin
+                cpu_rsp.rvalid = 1'b1;
+                cpu_rsp.rdata  = data_rdata_q;
+                cpu_rsp.ken_n  = 1'b0;
+                data_addr      = {active_way_q, req_set, req_qw ^ (beat_q[1:0] + 2'd1)};
+            end
+
+            ST_HIT_WR: begin
+                data_addr  = {active_way_q, req_set, req_q.burst4 ? beat_q[1:0] : req_qw};
+                data_we    = 1'b1;
+                data_be    = req_q.burst4 ? wb_be_q[beat_q[1:0]] : req_q.be;
+                data_wdata = req_q.burst4 ? line_buf_q[beat_q[1:0]] : req_q.wdata;
+                if (beat_q == 3'd0) begin
+                    meta_addr   = req_set[SET_BITS-1:3];
+                    dirty_we    = 1'b1;
+                    dirty_wdata = meta_dirty_q | meta_bit_mask;
+                    plru_we     = 1'b1;
+                end
+            end
+
+            ST_FILL_WAIT: begin
+                if (mem_rsp.rvalid) begin
+                    cpu_rsp.rvalid = 1'b1;
+                    cpu_rsp.rdata  = mem_rsp.rdata;
+                    cpu_rsp.ken_n  = mem_rsp.ken_n;
+                end
+            end
+
+            ST_EVICT_PRE, ST_SNP_RD_PRE: begin
+                data_addr = {active_way_q, evict_set_q, 2'd0};
+            end
+
+            ST_EVICT_RD, ST_SNP_RD, ST_WB_DATA_RD: begin
+                data_addr = {active_way_q, evict_set_q, beat_q[1:0] + 2'd1};
+            end
+
+            ST_EVICT_WR: begin
+                if (mem_rsp.ready && beat_q == 3'd3) begin
+                    meta_addr   = req_set[SET_BITS-1:3];
+                    dirty_we    = 1'b1;
+                    dirty_wdata = meta_dirty_q & ~meta_bit_mask;
+                end
+            end
+
+            ST_FILL_WR: begin
+                data_addr  = {active_way_q, req_set, beat_q[1:0]};
+                data_we    = 1'b1;
+                data_be    = 8'hFF;
+                data_wdata = line_buf_q[beat_q[1:0]];
+                if (beat_q == 3'd3) begin
+                    tag_addr    = req_set;
+                    tag_we      = 4'b0001 << active_way_q;
+                    tag_wdata   = req_tag;
+                    meta_addr   = req_set[SET_BITS-1:3];
+                    valid_we    = 1'b1;
+                    valid_wdata = meta_valid_q | meta_bit_mask;
+                    dirty_we    = 1'b1;
+                    dirty_wdata = fill_is_wb_alloc_q ? (meta_dirty_q | meta_bit_mask) :
+                                                       (meta_dirty_q & ~meta_bit_mask);
+                    plru_we     = 1'b1;
+                end
+            end
+
+            ST_PASS_RD_WT: begin
+                if (mem_rsp.rvalid) begin
+                    cpu_rsp.rvalid = 1'b1;
+                    cpu_rsp.rdata  = mem_rsp.rdata;
+                    cpu_rsp.ken_n  = 1'b1;
+                end
+            end
+
+            ST_PASS_BWR: begin
+                if (beat_q == 3'd0 && snp_done_q && snp_clean_hit_q && (req_q.addr[31:5] == snp_addr_q)) begin
+                    meta_addr   = snp_set[SET_BITS-1:3];
+                    valid_we    = 1'b1;
+                    valid_wdata = meta_valid_q & ~meta_bit_mask;
+                end
+            end
+
+            ST_SNP_TAG, ST_SNP_CMP: begin
+                tag_addr  = snp_set;
+                meta_addr = snp_set[SET_BITS-1:3];
+            end
+
+            ST_SNP_INV: begin
+                meta_addr   = snp_set[SET_BITS-1:3];
+                valid_we    = 1'b1;
+                valid_wdata = meta_valid_q & ~meta_bit_mask;
+            end
+
+            ST_SNP_WR: begin
+                if (mem_rsp.ready && beat_q == 3'd3) begin
+                    meta_addr   = snp_set[SET_BITS-1:3];
+                    dirty_we    = 1'b1;
+                    dirty_wdata = meta_dirty_q & ~meta_bit_mask;
+                    if (snp_inv_q) begin
+                        valid_we    = 1'b1;
+                        valid_wdata = meta_valid_q & ~meta_bit_mask;
+                    end
+                end
+            end
+
+            ST_WB_RD, ST_WB_LATCH: begin
+                meta_addr = sweep_cnt_q;
+            end
+
+            ST_WB_CHECK: begin
+                meta_addr = sweep_cnt_q;
+                if (wb_mask_q == 32'd0) begin
+                    valid_we    = 1'b1;
+                    valid_wdata = 32'd0;
+                    dirty_we    = 1'b1;
+                    dirty_wdata = 32'd0;
+                    plru_we     = 1'b1;
+                    plru_wdata  = 24'd0;
+                end else begin
+                    tag_addr = {sweep_cnt_q, wb_first_bit[4:2]};
+                end
+            end
+
+            ST_WB_TAG_WT: begin
+                tag_addr  = {sweep_cnt_q, wb_sub_q};
+                data_addr = {active_way_q, sweep_cnt_q, wb_sub_q, 2'd0};
+            end
+
+            default: ;
+        endcase
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            state_q            <= ST_RST_SWEEP;
+            sweep_cnt_q        <= '0;
+            req_q              <= host_req_idle();
+            mem_req_q          <= host_req_idle();
+            beat_q             <= 3'd0;
+            active_way_q       <= 2'd0;
+            evict_tag_q        <= '0;
+            evict_set_q        <= '0;
+            fill_ken_n_q       <= 1'b1;
+            fill_is_wb_alloc_q <= 1'b0;
+            meta_valid_q       <= 32'd0;
+            meta_dirty_q       <= 32'd0;
+            meta_plru_q        <= 24'd0;
+            wb_mask_q          <= 32'd0;
+            wb_sub_q           <= 3'd0;
+            snp_addr_q         <= '0;
+            snp_inv_q          <= 1'b0;
+            snp_done_q         <= 1'b0;
+            snp_hit_dirty_q    <= 1'b0;
+            snp_wb_done_q      <= 1'b0;
+            snp_clean_hit_q    <= 1'b0;
+            snp_hit_way_q      <= 2'd0;
+            cmp_sub_q          <= 3'd0;
+            cmp_tag_q          <= '0;
+        end else begin
+            if (!snoop_req.valid) begin
+                snp_done_q      <= 1'b0;
+                snp_hit_dirty_q <= 1'b0;
+                snp_wb_done_q   <= 1'b0;
+                snp_clean_hit_q <= 1'b0;
+            end
+
+            case (state_q)
+                ST_RST_SWEEP: begin
+                    if (sweep_cnt_q == SWEEP_BITS'(SWEEP_DEPTH - 1)) begin
+                        sweep_cnt_q <= '0;
+                        state_q     <= ST_IDLE;
+                    end else begin
+                        sweep_cnt_q <= sweep_cnt_q + SWEEP_BITS'(1);
+                    end
+                end
+
+                ST_IDLE: begin
+                    beat_q <= 3'd0;
+                    if (snoop_req.valid && !snp_done_q) begin
+                        snp_addr_q <= snoop_req.addr;
+                        snp_inv_q  <= snoop_req.inv;
+                        cmp_sub_q  <= snoop_req.addr[7:5];
+                        cmp_tag_q  <= snoop_req.addr[5 + SET_BITS +: TAG_BITS];
+                        state_q    <= ST_SNP_TAG;
+                    end else if (cpu_req.valid) begin
+                        req_q     <= cpu_req;
+                        cmp_sub_q <= cpu_req.addr[7:5];
+                        cmp_tag_q <= cpu_req.addr[5 + SET_BITS +: TAG_BITS];
+                        if (cpu_req.we && cpu_req.burst4) begin
+                            line_buf_q[0] <= cpu_req.wdata;
+                            wb_be_q[0]    <= cpu_req.be;
+                            beat_q        <= 3'd1;
+                            state_q       <= ST_RX_BURST;
+                        end else begin
+                            state_q <= ST_REQ_DEC;
+                        end
+                    end
+                end
+
+                ST_REQ_DEC: begin
+                    mem_req_q       <= req_q;
+                    mem_req_q.valid <= 1'b0;
+                    if (req_q.is_special && req_q.special_cyc == HOST_SPEC_FLUSH) begin
+                        sweep_cnt_q <= '0;
+                        state_q     <= ST_FLUSH_SWEEP;
+                    end else if (req_q.is_special && req_q.special_cyc == HOST_SPEC_WB) begin
+                        sweep_cnt_q <= '0;
+                        wb_mask_q   <= 32'd0;
+                        state_q     <= ST_WB_RD;
+                    end else if (req_bypass) begin
+                        mem_req_q.valid <= 1'b1;
+                        state_q         <= req_q.we ? ST_PASS_WR : ST_PASS_RD_ISS;
+                    end else begin
+                        state_q <= ST_LOOKUP;
+                    end
+                end
+
+                ST_RX_BURST: begin
+                    if (cpu_req.valid) begin
+                        line_buf_q[beat_q[1:0]] <= cpu_req.wdata;
+                        wb_be_q[beat_q[1:0]]    <= cpu_req.be;
+                        if (beat_q == 3'd3) begin
+                            beat_q           <= 3'd0;
+                            mem_req_q        <= req_q;
+                            mem_req_q.we     <= 1'b1;
+                            mem_req_q.burst4 <= 1'b1;
+                            mem_req_q.addr   <= {req_q.addr[31:5], 2'd0, 3'b000};
+                            mem_req_q.wdata  <= line_buf_q[0];
+                            mem_req_q.be     <= wb_be_q[0];
+                            if (req_bypass) begin
+                                mem_req_q.valid <= 1'b1;
+                                state_q         <= ST_PASS_BWR;
+                            end else begin
+                                mem_req_q.valid <= 1'b0;
+                                state_q         <= ST_LOOKUP;
+                            end
+                        end else begin
+                            beat_q <= beat_q + 3'd1;
+                        end
+                    end
+                end
+
+                ST_LOOKUP: begin
+                    meta_valid_q <= valid_r_q;
+                    meta_dirty_q <= dirty_r_q;
+                    meta_plru_q  <= plru_r_q;
+                    if (is_hit) begin
+                        active_way_q <= hit_way;
+                        beat_q       <= 3'd0;
+                        if (!req_q.we) state_q <= ST_HIT_RD_PRE;
+                        else           state_q <= ST_HIT_WR;
+                    end else begin
+                        logic vic_dirty;
+                        vic_dirty    = cur_valid[victim_way] && cur_dirty[victim_way];
+                        active_way_q <= victim_way;
+                        evict_set_q  <= req_set;
+                        evict_tag_q  <= sel_tag(victim_way, tag_r0_q, tag_r1_q, tag_r2_q, tag_r3_q);
+                        beat_q       <= 3'd0;
+                        if (!req_q.we && req_q.burst4) begin
+                            fill_is_wb_alloc_q <= 1'b0;
+                            if (vic_dirty) begin
+                                state_q <= ST_EVICT_PRE;
+                            end else begin
+                                mem_req_q.valid     <= 1'b1;
+                                mem_req_q.we        <= 1'b0;
+                                mem_req_q.burst4    <= 1'b1;
+                                mem_req_q.addr[2:0] <= 3'b000;
+                                state_q             <= ST_FILL_ISSUE;
+                            end
+                        end else if (!req_q.we && !req_q.burst4) begin
+                            mem_req_q.valid <= 1'b1;
+                            state_q         <= ST_PASS_RD_ISS;
+                        end else if (req_q.we && req_q.burst4 && req_all_full_be && !vic_dirty) begin
+                            fill_is_wb_alloc_q <= 1'b1;
+                            state_q            <= ST_FILL_WR;
+                        end else if (req_q.we && req_q.burst4) begin
+                            mem_req_q.valid <= 1'b1;
+                            state_q         <= ST_PASS_BWR;
+                        end else begin
+                            mem_req_q.valid <= 1'b1;
+                            state_q         <= ST_PASS_WR;
+                        end
+                    end
+                end
+
+                ST_HIT_RD_PRE: begin
+                    beat_q  <= 3'd0;
+                    state_q <= ST_HIT_RD;
+                end
+
+                ST_HIT_RD: begin
+                    if (!req_q.burst4 || beat_q == 3'd3) state_q <= ST_IDLE;
+                    else                                 beat_q  <= beat_q + 3'd1;
+                end
+
+                ST_HIT_WR: begin
+                    if (!req_q.burst4 || beat_q == 3'd3) state_q <= ST_IDLE;
+                    else                                 beat_q  <= beat_q + 3'd1;
+                end
+
+                ST_FILL_ISSUE: begin
+                    if (mem_rsp.ready) begin
+                        mem_req_q.valid <= 1'b0;
+                        beat_q          <= 3'd0;
+                        state_q         <= ST_FILL_WAIT;
+                    end
+                end
+
+                ST_FILL_WAIT: begin
+                    if (mem_rsp.rvalid) begin
+                        line_buf_q[req_qw ^ beat_q[1:0]] <= mem_rsp.rdata;
+                        if (beat_q == 3'd0) fill_ken_n_q <= mem_rsp.ken_n;
+                        if (beat_q == 3'd3) begin
+                            beat_q  <= 3'd0;
+                            state_q <= fill_ken_n_q ? ST_IDLE : ST_FILL_WR;
+                        end else begin
+                            beat_q <= beat_q + 3'd1;
+                        end
+                    end
+                end
+
+                ST_EVICT_PRE: begin
+                    beat_q  <= 3'd0;
+                    state_q <= ST_EVICT_RD;
+                end
+
+                ST_EVICT_RD: begin
+                    line_buf_q[beat_q[1:0]] <= data_rdata_q;
+                    if (beat_q == 3'd3) begin
+                        beat_q           <= 3'd0;
+                        mem_req_q        <= host_req_idle();
+                        mem_req_q.valid  <= 1'b1;
+                        mem_req_q.we     <= 1'b1;
+                        mem_req_q.burst4 <= 1'b1;
+                        mem_req_q.addr   <= {evict_tag_q, evict_set_q, 2'd0, 3'b000};
+                        mem_req_q.wdata  <= line_buf_q[0];
+                        mem_req_q.be     <= 8'hFF;
+                        state_q          <= ST_EVICT_WR;
+                    end else begin
+                        beat_q <= beat_q + 3'd1;
+                    end
+                end
+
+                ST_EVICT_WR: begin
+                    if (mem_rsp.ready) begin
+                        if (beat_q == 3'd3) begin
+                            meta_dirty_q        <= meta_dirty_q & ~meta_bit_mask;
+                            mem_req_q           <= req_q;
+                            mem_req_q.valid     <= 1'b1;
+                            mem_req_q.we        <= 1'b0;
+                            mem_req_q.burst4    <= 1'b1;
+                            mem_req_q.addr[2:0] <= 3'b000;
+                            beat_q              <= 3'd0;
+                            state_q             <= ST_FILL_ISSUE;
+                        end else begin
+                            logic [1:0] nb;
+                            nb              = beat_q[1:0] + 2'd1;
+                            beat_q          <= beat_q + 3'd1;
+                            mem_req_q.addr  <= {evict_tag_q, evict_set_q, nb, 3'b000};
+                            mem_req_q.wdata <= line_buf_q[nb];
+                        end
+                    end
+                end
+
+                ST_FILL_WR: begin
+                    if (beat_q == 3'd3) begin
+                        beat_q  <= 3'd0;
+                        state_q <= ST_IDLE;
+                    end else begin
+                        beat_q <= beat_q + 3'd1;
+                    end
+                end
+
+                ST_PASS_RD_ISS: begin
+                    if (mem_rsp.ready) begin
+                        mem_req_q.valid <= 1'b0;
+                        beat_q          <= 3'd0;
+                        state_q         <= ST_PASS_RD_WT;
+                    end
+                end
+
+                ST_PASS_RD_WT: begin
+                    if (mem_rsp.rvalid) begin
+                        if (!req_q.burst4 || beat_q == 3'd3) state_q <= ST_IDLE;
+                        else                                 beat_q  <= beat_q + 3'd1;
+                    end
+                end
+
+                ST_PASS_WR: begin
+                    if (mem_rsp.ready) begin
+                        mem_req_q.valid <= 1'b0;
+                        state_q         <= ST_IDLE;
+                    end
+                end
+
+                ST_PASS_BWR: begin
+                    if (mem_rsp.ready) begin
+                        if (beat_q == 3'd3) begin
+                            mem_req_q.valid <= 1'b0;
+                            beat_q          <= 3'd0;
+                            state_q         <= ST_IDLE;
+                        end else begin
+                            logic [1:0] nb;
+                            nb              = beat_q[1:0] + 2'd1;
+                            beat_q          <= beat_q + 3'd1;
+                            mem_req_q.addr  <= {req_q.addr[31:5], nb, 3'b000};
+                            mem_req_q.wdata <= line_buf_q[nb];
+                            mem_req_q.be    <= wb_be_q[nb];
+                        end
+                    end
+                end
+
+                ST_SNP_TAG: begin
+                    state_q <= ST_SNP_CMP;
+                end
+
+                ST_SNP_CMP: begin
+                    meta_valid_q <= valid_r_q;
+                    meta_dirty_q <= dirty_r_q;
+                    if (is_hit && cur_dirty[hit_way]) begin
+                        active_way_q <= hit_way;
+                        evict_set_q  <= snp_set;
+                        evict_tag_q  <= snp_tag;
+                        beat_q       <= 3'd0;
+                        state_q      <= ST_SNP_RD_PRE;
+                    end else if (is_hit && snp_inv_q) begin
+                        active_way_q <= hit_way;
+                        state_q      <= ST_SNP_INV;
+                    end else begin
+                        snp_done_q      <= 1'b1;
+                        snp_hit_dirty_q <= 1'b0;
+                        snp_wb_done_q   <= 1'b0;
+                        snp_clean_hit_q <= is_hit && !snp_inv_q;
+                        snp_hit_way_q   <= hit_way;
+                        state_q         <= ST_IDLE;
+                    end
+                end
+
+                ST_SNP_INV: begin
+                    snp_done_q      <= 1'b1;
+                    snp_hit_dirty_q <= 1'b0;
+                    snp_wb_done_q   <= 1'b0;
+                    snp_clean_hit_q <= 1'b0;
+                    state_q         <= ST_IDLE;
+                end
+
+                ST_SNP_RD_PRE: begin
+                    beat_q  <= 3'd0;
+                    state_q <= ST_SNP_RD;
+                end
+
+                ST_SNP_RD: begin
+                    line_buf_q[beat_q[1:0]] <= data_rdata_q;
+                    if (beat_q == 3'd3) begin
+                        beat_q           <= 3'd0;
+                        mem_req_q        <= host_req_idle();
+                        mem_req_q.valid  <= 1'b1;
+                        mem_req_q.we     <= 1'b1;
+                        mem_req_q.burst4 <= 1'b1;
+                        mem_req_q.addr   <= {evict_tag_q, evict_set_q, 2'd0, 3'b000};
+                        mem_req_q.wdata  <= line_buf_q[0];
+                        mem_req_q.be     <= 8'hFF;
+                        state_q          <= ST_SNP_WR;
+                    end else begin
+                        beat_q <= beat_q + 3'd1;
+                    end
+                end
+
+                ST_SNP_WR: begin
+                    if (mem_rsp.ready) begin
+                        if (beat_q == 3'd3) begin
+                            mem_req_q.valid <= 1'b0;
+                            beat_q          <= 3'd0;
+                            snp_done_q      <= 1'b1;
+                            snp_hit_dirty_q <= 1'b1;
+                            snp_wb_done_q   <= 1'b1;
+                            snp_clean_hit_q <= 1'b0;
+                            state_q         <= ST_IDLE;
+                        end else begin
+                            logic [1:0] nb;
+                            nb              = beat_q[1:0] + 2'd1;
+                            beat_q          <= beat_q + 3'd1;
+                            mem_req_q.addr  <= {evict_tag_q, evict_set_q, nb, 3'b000};
+                            mem_req_q.wdata <= line_buf_q[nb];
+                        end
+                    end
+                end
+
+                ST_FLUSH_SWEEP: begin
+                    if (sweep_cnt_q == SWEEP_BITS'(SWEEP_DEPTH - 1)) begin
+                        sweep_cnt_q     <= '0;
+                        mem_req_q       <= req_q;
+                        mem_req_q.valid <= 1'b1;
+                        state_q         <= ST_PASS_WR;
+                    end else begin
+                        sweep_cnt_q <= sweep_cnt_q + SWEEP_BITS'(1);
+                    end
+                end
+
+                ST_WB_RD: begin
+                    state_q <= ST_WB_LATCH;
+                end
+
+                ST_WB_LATCH: begin
+                    wb_mask_q <= valid_r_q & dirty_r_q;
+                    state_q   <= ST_WB_CHECK;
+                end
+
+                ST_WB_CHECK: begin
+                    if (wb_mask_q == 32'd0) begin
+                        if (sweep_cnt_q == SWEEP_BITS'(SWEEP_DEPTH - 1)) begin
+                            sweep_cnt_q     <= '0;
+                            mem_req_q       <= req_q;
+                            mem_req_q.valid <= 1'b1;
+                            state_q         <= ST_PASS_WR;
+                        end else begin
+                            sweep_cnt_q <= sweep_cnt_q + SWEEP_BITS'(1);
+                            state_q     <= ST_WB_RD;
+                        end
+                    end else begin
+                        wb_mask_q    <= wb_mask_q & ~(32'd1 << wb_first_bit);
+                        wb_sub_q     <= wb_first_bit[4:2];
+                        active_way_q <= wb_first_bit[1:0];
+                        evict_set_q  <= {sweep_cnt_q, wb_first_bit[4:2]};
+                        state_q      <= ST_WB_TAG_WT;
+                    end
+                end
+
+                ST_WB_TAG_WT: begin
+                    evict_tag_q <= sel_tag(active_way_q, tag_r0_q, tag_r1_q, tag_r2_q, tag_r3_q);
+                    beat_q      <= 3'd0;
+                    state_q     <= ST_WB_DATA_RD;
+                end
+
+                ST_WB_DATA_RD: begin
+                    line_buf_q[beat_q[1:0]] <= data_rdata_q;
+                    if (beat_q == 3'd3) begin
+                        beat_q           <= 3'd0;
+                        mem_req_q        <= host_req_idle();
+                        mem_req_q.valid  <= 1'b1;
+                        mem_req_q.we     <= 1'b1;
+                        mem_req_q.burst4 <= 1'b1;
+                        mem_req_q.addr   <= {evict_tag_q, evict_set_q, 2'd0, 3'b000};
+                        mem_req_q.wdata  <= line_buf_q[0];
+                        mem_req_q.be     <= 8'hFF;
+                        state_q          <= ST_WB_DATA_WR;
+                    end else begin
+                        beat_q <= beat_q + 3'd1;
+                    end
+                end
+
+                ST_WB_DATA_WR: begin
+                    if (mem_rsp.ready) begin
+                        if (beat_q == 3'd3) begin
+                            mem_req_q.valid <= 1'b0;
+                            beat_q          <= 3'd0;
+                            state_q         <= ST_WB_CHECK;
+                        end else begin
+                            logic [1:0] nb;
+                            nb              = beat_q[1:0] + 2'd1;
+                            beat_q          <= beat_q + 3'd1;
+                            mem_req_q.addr  <= {evict_tag_q, evict_set_q, nb, 3'b000};
+                            mem_req_q.wdata <= line_buf_q[nb];
+                        end
+                    end
+                end
+
+                default: state_q <= ST_IDLE;
+            endcase
+        end
     end
 
 endmodule

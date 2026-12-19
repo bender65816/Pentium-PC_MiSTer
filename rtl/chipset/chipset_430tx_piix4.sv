@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Phase 0 placeholder for Track P1C: Intel 430TX Northbridge & PIIX4 Southbridge.
+// Track P1C Top-Level: Intel 82439TX (430TX) Northbridge + Intel 82371AB (PIIX4)
+// Southbridge (Fn 0 PCI-ISA/PIC/PIT/DMA/RTC, Fn 1 Dual Bus-Master IDE/ATAPI,
+// Fn 2 UHCI USB stub, Fn 3 ACPI 1.0 PMBA/PMTMR + SMBus SPD ROM).
+// Reference: Intel 82439TX (290559-001), Intel PIIX4 (290562-001),
+//            SFF-8038i Rev 1.0, ATA/ATAPI-4 (NCITS 317-1998).
 
 module chipset_430tx_piix4
     import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*;
@@ -35,47 +39,1135 @@ module chipset_430tx_piix4
     output logic [7:0]       port80_post
 );
 
-    logic [7:0] post_q;
+    // -------------------------------------------------------------------------
+    // 1. Reset-Free 1024x8 M10K PCI Config Space Store (1 M10K)
+    //    Initialized by 1024-cycle cold-reset sweep; serves all 5 internal BDFs
+    //    directly from M10K so zero large combinational config read muxes exist.
+    //    0x000..0x0FF: 430TX 00:00.0 (256B)
+    //    0x100..0x1FF: PIIX4 Fn0 00:07.0 (256B)
+    //    0x200..0x27F: PIIX4 Fn1 00:07.1 (128B)
+    //    0x280..0x2FF: PIIX4 Fn2 00:07.2 (128B)
+    //    0x300..0x3FF: PIIX4 Fn3 00:07.3 (256B)
+    // -------------------------------------------------------------------------
+    (* ramstyle = "M10K" *) logic [7:0] pci_cfg_ram [0:1023];
+    logic [9:0] cfg_ram_addr;
+    logic       cfg_ram_we;
+    logic [7:0] cfg_ram_wdata;
+    logic [7:0] cfg_ram_rdata_q;
 
     always_ff @(posedge clk_cpu) begin
-        if (rst) begin
-            post_q <= 8'h00;
-        end else if (pci_ce && host_req.valid && host_req.is_io && host_req.we && (host_req.addr[15:0] == 16'h0080)) begin
-            post_q <= host_req.wdata[7:0];
+        if (cfg_ram_we) pci_cfg_ram[cfg_ram_addr] <= cfg_ram_wdata;
+        cfg_ram_rdata_q <= pci_cfg_ram[cfg_ram_addr];
+    end
+
+    logic       cfg_sweep_q;
+    logic [9:0] cfg_sweep_idx_q;
+
+    // Compact factored reset default generator for 1024-byte PCI Config M10K sweep
+    logic [7:0] cfg_sweep_val;
+    always_comb begin
+        automatic logic [2:0] sl = (cfg_sweep_idx_q[9:8] == 2'b10) ? (cfg_sweep_idx_q[7] ? 3'd3 : 3'd2)
+                                                                   : (cfg_sweep_idx_q[9:8] == 2'b11 ? 3'd4 : {1'b0, cfg_sweep_idx_q[9:8]});
+        automatic logic [7:0] ro = (cfg_sweep_idx_q[9:8] == 2'b10) ? {1'b0, cfg_sweep_idx_q[6:0]} : cfg_sweep_idx_q[7:0];
+        cfg_sweep_val = 8'h00;
+        case (ro)
+            8'h00: cfg_sweep_val = PCI_VID_INTEL[7:0];
+            8'h01: cfg_sweep_val = PCI_VID_INTEL[15:8];
+            8'h02: cfg_sweep_val = (sl == 3'd0) ? 8'h00 : {4'h1, 1'b0, (sl - 3'd1)}; // 7100, 7110..7113
+            8'h03: cfg_sweep_val = 8'h71;
+            8'h04: cfg_sweep_val = (sl == 3'd0) ? 8'h06 : ((sl == 3'd1) ? 8'h07 : ((sl == 3'd2) ? 8'h01 : 8'h00));
+            8'h06: cfg_sweep_val = 8'h80;
+            8'h07: cfg_sweep_val = 8'h02;
+            8'h08: cfg_sweep_val = ((sl == 3'd1) || (sl == 3'd4)) ? 8'h02 : 8'h01;
+            8'h09: cfg_sweep_val = (sl == 3'd2) ? 8'h80 : 8'h00;
+            8'h0A: cfg_sweep_val = (sl == 3'd1 || sl == 3'd2) ? 8'h01 : ((sl == 3'd3) ? 8'h03 : ((sl == 3'd4) ? 8'h80 : 8'h00));
+            8'h0B: cfg_sweep_val = (sl == 3'd2) ? 8'h01 : ((sl == 3'd3) ? 8'h0C : 8'h06);
+            8'h0E: cfg_sweep_val = (sl == 3'd1) ? 8'h80 : 8'h00;
+            8'h20: cfg_sweep_val = ((sl == 3'd2) || (sl == 3'd3)) ? 8'h01 : 8'h00;
+            8'h3D: cfg_sweep_val = (sl == 3'd3) ? 8'h04 : 8'h00;
+            8'h40: cfg_sweep_val = (sl == 3'd4) ? 8'h01 : 8'h00;
+            8'h41, 8'h43: cfg_sweep_val = (sl == 3'd2) ? 8'h80 : 8'h00;
+            8'h4E: cfg_sweep_val = (sl == 3'd1) ? 8'h03 : 8'h00;
+            8'h60: cfg_sweep_val = (sl == 3'd0) ? 8'h01 : ((sl == 3'd1) ? 8'h80 : ((sl == 3'd3) ? 8'h10 : 8'h00));
+            8'h61, 8'h62, 8'h63: cfg_sweep_val = (sl == 3'd0) ? 8'h01 : ((sl == 3'd1) ? 8'h80 : 8'h00);
+            8'h64, 8'h65: cfg_sweep_val = (sl == 3'd0) ? 8'h01 : 8'h00;
+            8'h72: cfg_sweep_val = (sl == 3'd0) ? 8'h02 : 8'h00;
+            8'h90: cfg_sweep_val = (sl == 3'd4) ? 8'h01 : 8'h00;
+            default: cfg_sweep_val = 8'h00;
+        endcase
+    end
+
+    // -------------------------------------------------------------------------
+    // 2. Active Hardware Control Shadow FFs (minimal set needed by live logic)
+    // -------------------------------------------------------------------------
+    logic [31:0] cfg_addr_q;     // 0xCF8 Type-1 CONFIG_ADDRESS
+    logic [7:0]  rc_0cf9_q;      // 0xCF9 Reset Control
+    logic [3:0]  cpurst_cnt_q;
+    logic [3:0]  soft_init_cnt_q;
+
+    // 430TX live control
+    logic [7:0]  pam_q [0:6];    // 0x59..0x5F
+    logic [7:0]  drb3_q, drb4_q, drb5_q;
+    logic [7:0]  esmramc_q;      // 0x71
+    logic [7:0]  smram_q;        // 0x72
+
+    // PIIX4 live control
+    logic        xbcs_bioswe_q, xbcs_ebios_q;
+    logic [7:0]  pirqrc_q [0:3];
+    logic        ide_io_en_q, ide_bm_en_q, ide_pri_en_q, ide_sec_en_q;
+    logic [15:4] ide_bar4_q;
+    logic        usb_io_en_q;
+    logic [15:5] usb_bar4_q;
+    logic [15:6] pmba_q;
+    logic        devactb_apmc_en_q;
+    logic        pm_io_en_q;
+    logic [15:4] smbba_q;
+    logic        smb_io_en_q;
+
+    logic [7:0] pop_ram_4mb;
+    always_comb begin
+        case (cfg_ram_sz)
+            3'd0: pop_ram_4mb = 8'd64;
+            3'd1: pop_ram_4mb = 8'd32;
+            3'd2: pop_ram_4mb = 8'd16;
+            3'd3: pop_ram_4mb = 8'd8;
+            3'd4: pop_ram_4mb = 8'd4;
+            default: pop_ram_4mb = 8'd16;
+        endcase
+    end
+
+    // -------------------------------------------------------------------------
+    // 3. Submodule Interconnect & Instantiations
+    // -------------------------------------------------------------------------
+    logic        flash_req_valid, flash_req_we, flash_req_burst4;
+    logic [17:0] flash_req_addr;
+    logic [63:0] flash_req_wdata;
+    logic [7:0]  flash_req_be;
+    logic        flash_rsp_ready, flash_rsp_rvalid;
+    logic [63:0] flash_rsp_rdata;
+    ddr3_req_t   flash_ddr_req;
+    ddr3_rsp_t   flash_ddr_rsp;
+
+    logic        int_io_valid, int_io_we;
+    logic [15:0] int_io_addr;
+    logic [3:0]  int_io_be;
+    logic [31:0] int_io_wdata;
+    logic [7:0]  int_io_byte_w;
+
+    logic        pic_claim, pmtmr_tick, pit_tick;
+    logic [7:0]  pic_rdata, inta_vec;
+    logic        inta_req;
+    logic        pic_intr, pic_nmi, pic_a20m_n, pic_init_n;
+
+    logic        dma8237_claim, dma8237_ready, dma8237_bus_active;
+    logic [7:0]  dma8237_rdata;
+    isa_req_t    dma8237_isa_req;
+    logic        dma8237_mem_valid, dma8237_mem_we, dma8237_mem_ready, dma8237_mem_rvalid;
+    logic [31:0] dma8237_mem_addr, dma8237_mem_wdata, dma8237_mem_rdata;
+    logic [3:0]  dma8237_mem_be;
+
+    logic        rtc_claim, rtc_ready, nmi_mask_70, rtc_irq;
+    logic [7:0]  rtc_rdata;
+    logic        spd_rd_req, spd_rd_valid;
+    logic [6:0]  spd_rd_addr;
+    logic [7:0]  spd_rd_data;
+
+    logic        acpi_claim, acpi_smi_n, acpi_sci, smi_ack_pulse;
+    logic [31:0] acpi_rdata;
+
+    logic        ide_claim, ide_ready;
+    logic [31:0] ide_rdata;
+    logic        ide_dma_valid, ide_dma_we, ide_dma_ready, ide_dma_rvalid;
+    logic [31:0] ide_dma_addr, ide_dma_wdata, ide_dma_rdata;
+    logic [3:0]  ide_dma_be;
+    logic [1:0]  ide_irq;
+
+    chipset_bios_flash u_flash (
+        .clk_cpu     (clk_cpu),
+        .rst         (rst),
+        .bios_ioctl  (bios_ioctl),
+        .bios_wait   (bios_wait),
+        .flash_we_en (xbcs_bioswe_q),
+        .req_valid   (flash_req_valid),
+        .req_we      (flash_req_we),
+        .req_burst4  (flash_req_burst4),
+        .req_addr    (flash_req_addr),
+        .req_wdata   (flash_req_wdata),
+        .req_be      (flash_req_be),
+        .rsp_ready   (flash_rsp_ready),
+        .rsp_rvalid  (flash_rsp_rvalid),
+        .rsp_rdata   (flash_rsp_rdata),
+        .ddr_req     (flash_ddr_req),
+        .ddr_rsp     (flash_ddr_rsp)
+    );
+
+    piix4_pic_pit u_pic_pit (
+        .clk_cpu     (clk_cpu),
+        .rst         (rst),
+        .io_valid    (int_io_valid && pic_claim),
+        .io_we       (int_io_we),
+        .io_addr     (int_io_addr),
+        .io_wdata    (int_io_byte_w),
+        .io_claim    (pic_claim),
+        .io_rdata    (pic_rdata),
+        .inta_req    (inta_req),
+        .inta_vec    (inta_vec),
+        .pirq_route  (pirqrc_q),
+        .pirq_n      (pirq_n),
+        .isa_irq     (isa_rsp.irq),
+        .rtc_irq     (rtc_irq),
+        .ide_irq     (ide_irq),
+        .acpi_sci    (acpi_sci),
+        .isa_iochk_n (isa_rsp.iochk_n),
+        .nmi_mask_70 (nmi_mask_70),
+        .pmtmr_tick  (pmtmr_tick),
+        .pit_tick    (pit_tick),
+        .intr_out    (pic_intr),
+        .nmi_out     (pic_nmi),
+        .a20m_n_out  (pic_a20m_n),
+        .init_n_out  (pic_init_n),
+        .pc_spkr_out (pc_spkr_out),
+        .port80_post (port80_post)
+    );
+
+    piix4_dma_8237 u_dma8237 (
+        .clk_cpu        (clk_cpu),
+        .pci_ce         (pci_ce),
+        .rst            (rst),
+        .io_valid       (int_io_valid && dma8237_claim),
+        .io_we          (int_io_we),
+        .io_addr        (int_io_addr),
+        .io_wdata       (int_io_byte_w),
+        .io_claim       (dma8237_claim),
+        .io_ready       (dma8237_ready),
+        .io_rdata       (dma8237_rdata),
+        .isa_drq        (isa_rsp.drq),
+        .isa_iochrdy    (isa_rsp.iochrdy),
+        .isa_rdata      (isa_rsp.rdata),
+        .dma_bus_active (dma8237_bus_active),
+        .dma_isa_req    (dma8237_isa_req),
+        .mem_valid      (dma8237_mem_valid),
+        .mem_we         (dma8237_mem_we),
+        .mem_addr       (dma8237_mem_addr),
+        .mem_wdata      (dma8237_mem_wdata),
+        .mem_be         (dma8237_mem_be),
+        .mem_ready      (dma8237_mem_ready),
+        .mem_rvalid     (dma8237_mem_rvalid),
+        .mem_rdata      (dma8237_mem_rdata)
+    );
+
+    piix4_rtc_spd u_rtc_spd (
+        .clk_cpu      (clk_cpu),
+        .rst          (rst),
+        .cfg_ram_sz   (cfg_ram_sz),
+        .hps_rtc      (hps_rtc),
+        .pit_tick     (pit_tick),
+        .io_valid     (int_io_valid && rtc_claim),
+        .io_we        (int_io_we),
+        .io_addr      (int_io_addr),
+        .io_wdata     (int_io_byte_w),
+        .io_claim     (rtc_claim),
+        .io_ready     (rtc_ready),
+        .io_rdata     (rtc_rdata),
+        .spd_rd_req   (spd_rd_req),
+        .spd_rd_addr  (spd_rd_addr),
+        .spd_rd_valid (spd_rd_valid),
+        .spd_rd_data  (spd_rd_data),
+        .nmi_mask_70  (nmi_mask_70),
+        .rtc_irq      (rtc_irq)
+    );
+
+    piix4_acpi_smb u_acpi_smb (
+        .clk_cpu         (clk_cpu),
+        .rst             (rst),
+        .pmtmr_tick      (pmtmr_tick),
+        .pm_io_en        (pm_io_en_q),
+        .pmba_base       (pmba_q),
+        .devactb_apmc_en (devactb_apmc_en_q),
+        .smb_io_en       (smb_io_en_q),
+        .smbba_base      (smbba_q),
+        .usb_io_en       (usb_io_en_q),
+        .usb_base        (usb_bar4_q),
+        .io_valid        (int_io_valid && acpi_claim),
+        .io_we           (int_io_we),
+        .io_addr         (int_io_addr),
+        .io_be           (int_io_be),
+        .io_wdata        (int_io_wdata),
+        .io_claim        (acpi_claim),
+        .io_rdata        (acpi_rdata),
+        .smi_ack         (smi_ack_pulse),
+        .spd_rd_req      (spd_rd_req),
+        .spd_rd_addr     (spd_rd_addr),
+        .spd_rd_valid    (spd_rd_valid),
+        .spd_rd_data     (spd_rd_data),
+        .smi_n_out       (acpi_smi_n),
+        .acpi_sci        (acpi_sci),
+        .acpi_soft_off   (acpi_soft_off)
+    );
+
+    piix4_ide_bm u_ide (
+        .clk_cpu       (clk_cpu),
+        .rst           (rst),
+        .pri_decode_en (ide_pri_en_q),
+        .sec_decode_en (ide_sec_en_q),
+        .bm_io_en      (ide_io_en_q),
+        .bm_master_en  (ide_bm_en_q),
+        .bm_base       (ide_bar4_q),
+        .io_valid      (int_io_valid && ide_claim),
+        .io_we         (int_io_we),
+        .io_addr       (int_io_addr),
+        .io_be         (int_io_be),
+        .io_wdata      (int_io_wdata),
+        .io_claim      (ide_claim),
+        .io_ready      (ide_ready),
+        .io_rdata      (ide_rdata),
+        .ide_blk_i     (ide_blk_i),
+        .ide_blk_o     (ide_blk_o),
+        .dma_valid     (ide_dma_valid),
+        .dma_we        (ide_dma_we),
+        .dma_addr      (ide_dma_addr),
+        .dma_wdata     (ide_dma_wdata),
+        .dma_be        (ide_dma_be),
+        .dma_ready     (ide_dma_ready),
+        .dma_rvalid    (ide_dma_rvalid),
+        .dma_rdata     (ide_dma_rdata),
+        .ide_irq       (ide_irq)
+    );
+
+    always_comb begin
+        sideband          = cpu_sideband_idle();
+        sideband.intr     = pic_intr;
+        sideband.nmi      = pic_nmi;
+        sideband.smi_n    = acpi_smi_n;
+        sideband.init_n   = pic_init_n && (soft_init_cnt_q == 4'd0);
+        sideband.a20m_n   = pic_a20m_n;
+        sideband.ignne_n  = 1'b1;
+        sideband.stpclk_n = 1'b1;
+        sideband.cpurst   = rst || (cpurst_cnt_q != 4'd0);
+    end
+
+    // -------------------------------------------------------------------------
+    // 4. 430TX Address Decode (DRB5, PAM0..6, SMRAM, ESMRAMC, BIOS Flash)
+    // -------------------------------------------------------------------------
+    typedef enum logic [2:0] {
+        TGT_DRAM  = 3'd0,
+        TGT_FLOAT = 3'd1,
+        TGT_FLASH = 3'd2,
+        TGT_PCI   = 3'd3,
+        TGT_VGA   = 3'd4
+    } mem_tgt_e;
+
+    mem_tgt_e    dec_mem_tgt;
+    logic        dec_ken_n;
+    logic        dec_is_hsmram;
+    logic [1:0]  dec_flash_hi2;
+
+    logic [3:0] pam_nib;
+    always_comb begin
+        case (host_req.addr[17:14])
+            4'h0: pam_nib = pam_q[1][3:0];
+            4'h1: pam_nib = pam_q[1][7:4];
+            4'h2: pam_nib = pam_q[2][3:0];
+            4'h3: pam_nib = pam_q[2][7:4];
+            4'h4: pam_nib = pam_q[3][3:0];
+            4'h5: pam_nib = pam_q[3][7:4];
+            4'h6: pam_nib = pam_q[4][3:0];
+            4'h7: pam_nib = pam_q[4][7:4];
+            4'h8: pam_nib = pam_q[5][3:0];
+            4'h9: pam_nib = pam_q[5][7:4];
+            4'hA: pam_nib = pam_q[6][3:0];
+            4'hB: pam_nib = pam_q[6][7:4];
+            default: pam_nib = pam_q[0][7:4];
+        endcase
+    end
+
+    logic [11:0] eff_dram_128k, tseg_sz_128k, tseg_base_128k;
+    logic [7:0]  eff_dram_4mb;
+    assign eff_dram_4mb  = (drb5_q < pop_ram_4mb) ? drb5_q : pop_ram_4mb;
+    assign eff_dram_128k = {eff_dram_4mb[6:0], 5'd0};
+    always_comb begin
+        case (esmramc_q[2:1])
+            2'b00: tseg_sz_128k = 12'd1;
+            2'b01: tseg_sz_128k = 12'd2;
+            2'b10: tseg_sz_128k = 12'd4;
+            default: tseg_sz_128k = 12'd8;
+        endcase
+        tseg_base_128k = (eff_dram_128k > tseg_sz_128k) ? (eff_dram_128k - tseg_sz_128k) : 12'd0;
+    end
+
+    always_comb begin
+        dec_mem_tgt   = TGT_PCI;
+        dec_ken_n     = 1'b1;
+        dec_is_hsmram = 1'b0;
+        dec_flash_hi2 = host_req.addr[17:16];
+
+        if (host_req.addr[31:18] == 14'h3FFF) begin
+            dec_mem_tgt   = TGT_FLASH;
+            dec_flash_hi2 = host_req.addr[17:16];
+        end else if ((host_req.addr[31:17] == 15'h7F6D) && smram_q[3] && esmramc_q[7] &&
+                     ((smram_q[6] && !smram_q[4]) || !host_req.smiact_n)) begin
+            dec_mem_tgt   = TGT_DRAM;
+            dec_is_hsmram = 1'b1;
+            dec_ken_n     = 1'b0;
+        end else if (host_req.addr[31:17] == 15'h0005) begin
+            if (smram_q[3] && ((smram_q[6] && !smram_q[4]) ||
+                               (!host_req.smiact_n && (host_req.is_code || !smram_q[5])))) begin
+                dec_mem_tgt = TGT_DRAM;
+                dec_ken_n   = 1'b0;
+            end else begin
+                dec_mem_tgt = TGT_VGA;
+            end
+        end else if (host_req.addr[31:18] == 14'h0003) begin
+            if (host_req.we ? pam_nib[1] : pam_nib[0]) begin
+                dec_mem_tgt = TGT_DRAM;
+                dec_ken_n   = ~pam_nib[2];
+            end else if (host_req.addr[17:16] == 2'b11) begin
+                dec_mem_tgt   = TGT_FLASH;
+                dec_flash_hi2 = 2'b11;
+            end else if ((host_req.addr[17:16] == 2'b10) && xbcs_ebios_q) begin
+                dec_mem_tgt   = TGT_FLASH;
+                dec_flash_hi2 = 2'b10;
+            end else begin
+                dec_mem_tgt = TGT_PCI;
+            end
+        end else if ({2'b00, host_req.addr[31:22]} < {4'd0, drb5_q}) begin
+            if ({2'b00, host_req.addr[31:22]} >= {4'd0, pop_ram_4mb}) begin
+                dec_mem_tgt = TGT_FLOAT;
+            end else if (smram_q[3] && esmramc_q[0] &&
+                         ({1'b0, host_req.addr[27:17]} >= tseg_base_128k) &&
+                         ({1'b0, host_req.addr[27:17]} <  eff_dram_128k) &&
+                         host_req.smiact_n && !(smram_q[6] && !smram_q[4])) begin
+                dec_mem_tgt = TGT_FLOAT;
+            end else begin
+                dec_mem_tgt = TGT_DRAM;
+                dec_ken_n   = 1'b0;
+            end
+        end else begin
+            dec_mem_tgt = TGT_PCI;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 5. Internal PCI Config Space M10K Access & Tiny 5-Byte Dynamic Overlay
+    // -------------------------------------------------------------------------
+    logic       cfg_int_hit;
+    logic [2:0] cfg_fn_slot;
+
+    always_comb begin
+        cfg_int_hit = 1'b0;
+        cfg_fn_slot = 3'd0;
+        case (cfg_addr_q[23:8])
+            PCI_BDF_430TX:   begin cfg_int_hit = 1'b1; cfg_fn_slot = 3'd0; end
+            PCI_BDF_PIIX4_0: begin cfg_int_hit = 1'b1; cfg_fn_slot = 3'd1; end
+            PCI_BDF_PIIX4_1: begin cfg_int_hit = 1'b1; cfg_fn_slot = 3'd2; end
+            PCI_BDF_PIIX4_2: begin cfg_int_hit = 1'b1; cfg_fn_slot = 3'd3; end
+            PCI_BDF_PIIX4_3: begin cfg_int_hit = 1'b1; cfg_fn_slot = 3'd4; end
+            default: ;
+        endcase
+    end
+
+    function automatic logic [9:0] cfg_m10k_addr(input logic [2:0] slot, input logic [7:0] reg_b);
+        case (slot)
+            3'd0: return {2'b00, reg_b};
+            3'd1: return {2'b01, reg_b};
+            3'd2: return {3'b100, reg_b[6:0]};
+            3'd3: return {3'b101, reg_b[6:0]};
+            default: return {2'b11, reg_b};
+        endcase
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // 6. Coherent DMA Snoop + DDR3 Arbiter & Host FSM
+    // -------------------------------------------------------------------------
+    typedef enum logic [2:0] {
+        DMA_IDLE     = 3'd0,
+        DMA_SNOOP    = 3'd1,
+        DMA_SNOOP_WB = 3'd2,
+        DMA_DDR_REQ  = 3'd3,
+        DMA_DDR_DAT  = 3'd4
+    } dma_arb_e;
+
+    dma_arb_e    dma_fsm_q;
+    logic [1:0]  dma_src_q;
+    logic        dma_we_q;
+    logic [27:0] dma_addr_q;
+    logic [31:0] dma_wdata_q;
+    logic [3:0]  dma_be_q;
+
+    (* syn_encoding = "user" *)
+    typedef enum logic [3:0] {
+        H_IDLE      = 4'd0,
+        H_DRAM_REQ  = 4'd1,
+        H_DRAM_DAT  = 4'd2,
+        H_FLASH_REQ = 4'd3,
+        H_FLASH_DAT = 4'd4,
+        H_CFG_INT   = 4'd5,
+        H_PCI_WAIT  = 4'd6,
+        H_ISA_WAIT  = 4'd7,
+        H_IO_INT    = 4'd8,
+        H_RSP_ONE   = 4'd9
+    } host_fsm_e;
+
+    host_fsm_e   h_fsm_q;
+    logic        h_we_q, h_is_io_q, h_burst4_q, h_ken_n_q, h_is_hsmram_q, h_is_float_q;
+    logic [1:0]  h_flash_hi2_q;
+    logic [31:0] h_addr_q;
+    logic [63:0] h_wdata_q;
+    logic [7:0]  h_be_q;
+    logic [63:0] h_rdata_q;
+    logic        h_dw_hi_q;
+    logic        h_split_2nd_q;
+    logic [1:0]  h_beat_q;
+    logic [1:0]  pci_to_q;
+    pci_space_e  h_pci_space_q;
+    logic        h_isa_fallback_q;
+    logic [2:0]  cfg_byte_step_q;
+    logic [23:0] cfg_rd_acc_q;
+
+    function automatic logic [1:0] first_be4(input logic [3:0] b);
+        if (b[0])      return 2'd0;
+        else if (b[1]) return 2'd1;
+        else if (b[2]) return 2'd2;
+        else           return 2'd3;
+    endfunction
+
+    logic [3:0]  cur_dw_be;
+    logic [31:0] cur_dw_wdata;
+    logic [31:0] cur_dw_addr;
+    logic [15:0] cur_io_port;
+    assign cur_dw_be    = h_dw_hi_q ? h_be_q[7:4] : h_be_q[3:0];
+    assign cur_dw_wdata = h_dw_hi_q ? h_wdata_q[63:32] : h_wdata_q[31:0];
+    assign cur_dw_addr  = {h_addr_q[31:3], h_dw_hi_q, 2'b00};
+    assign cur_io_port  = {h_addr_q[15:3], h_dw_hi_q, first_be4(cur_dw_be)};
+
+    always_comb begin
+        int_io_valid  = (h_fsm_q == H_IO_INT);
+        int_io_we     = h_we_q;
+        int_io_addr   = cur_io_port;
+        int_io_be     = cur_dw_be;
+        int_io_wdata  = cur_dw_wdata;
+        case (first_be4(cur_dw_be))
+            2'd0: int_io_byte_w = cur_dw_wdata[7:0];
+            2'd1: int_io_byte_w = cur_dw_wdata[15:8];
+            2'd2: int_io_byte_w = cur_dw_wdata[23:16];
+            default: int_io_byte_w = cur_dw_wdata[31:24];
+        endcase
+    end
+
+    logic        int_io_any_claim, int_io_ready, sel_io_f0;
+    logic [31:0] int_io_rdata32;
+    assign sel_io_f0        = (cur_io_port == 16'h00F0);
+    assign int_io_any_claim = pic_claim | dma8237_claim | rtc_claim | acpi_claim | ide_claim | sel_io_f0;
+
+    always_comb begin
+        int_io_ready   = 1'b1;
+        int_io_rdata32 = 32'hFFFF_FFFF;
+        if (pic_claim)          int_io_rdata32 = {4{pic_rdata}};
+        else if (dma8237_claim) begin int_io_ready = dma8237_ready; int_io_rdata32 = {4{dma8237_rdata}}; end
+        else if (rtc_claim)     begin int_io_ready = rtc_ready; int_io_rdata32 = {4{rtc_rdata}}; end
+        else if (acpi_claim)    int_io_rdata32 = acpi_rdata;
+        else if (ide_claim)     begin int_io_ready = ide_ready; int_io_rdata32 = ide_rdata; end
+    end
+
+    assign flash_req_valid  = (h_fsm_q == H_FLASH_REQ);
+    assign flash_req_we     = h_we_q;
+    assign flash_req_burst4 = h_burst4_q;
+    assign flash_req_addr   = {h_flash_hi2_q, h_addr_q[15:0]};
+    assign flash_req_wdata  = h_wdata_q;
+    assign flash_req_be     = h_be_q;
+
+    // PCI Config M10K write filter (enforces RO headers, BAR masks, SMRAM D_LCK)
+    logic [7:0] cfg_cur_off, cfg_raw_wbyte, cfg_masked_wbyte;
+    logic       cfg_wr_allowed;
+    assign cfg_cur_off   = {cfg_addr_q[7:2], cfg_byte_step_q[1:0]};
+    assign cfg_raw_wbyte = cur_dw_wdata[cfg_byte_step_q[1:0] * 8 +: 8];
+
+    always_comb begin
+        cfg_wr_allowed   = 1'b1;
+        cfg_masked_wbyte = cfg_raw_wbyte;
+
+        // Standard PCI RO header bytes (VID/DID/Status/Rev/Class/HdrType)
+        if ((cfg_cur_off < 8'h04) || ((cfg_cur_off >= 8'h06) && (cfg_cur_off <= 8'h0F))) begin
+            cfg_wr_allowed = 1'b0;
+        end else if (cfg_fn_slot == 3'd0) begin
+            if (cfg_cur_off == 8'h59) cfg_masked_wbyte = {1'b0, cfg_raw_wbyte[6:4], 4'h0};
+            else if ((cfg_cur_off >= 8'h5A) && (cfg_cur_off <= 8'h5F))
+                cfg_masked_wbyte = {1'b0, cfg_raw_wbyte[6:4], 1'b0, cfg_raw_wbyte[2:0]};
+            else if (cfg_cur_off == 8'h71) cfg_wr_allowed = !smram_q[4];
+            else if (cfg_cur_off == 8'h72) begin
+                cfg_wr_allowed   = !smram_q[4];
+                cfg_masked_wbyte = cfg_raw_wbyte[4]
+                    ? {1'b0, 1'b0, cfg_raw_wbyte[5], 1'b1, cfg_raw_wbyte[3], 3'b010}
+                    : {1'b0, cfg_raw_wbyte[6:5], 1'b0, cfg_raw_wbyte[3], 3'b010};
+            end
+        end else if (cfg_fn_slot == 3'd2) begin
+            if (cfg_cur_off == 8'h20) cfg_masked_wbyte = {cfg_raw_wbyte[7:4], 4'b0001};
+            else if (cfg_cur_off[7])  cfg_wr_allowed   = 1'b0;
+        end else if (cfg_fn_slot == 3'd3) begin
+            if (cfg_cur_off == 8'h20) cfg_masked_wbyte = {cfg_raw_wbyte[7:5], 5'b00001};
+            else if ((cfg_cur_off == 8'h3D) || (cfg_cur_off == 8'h60) || cfg_cur_off[7]) cfg_wr_allowed = 1'b0;
+        end else if (cfg_fn_slot == 3'd4) begin
+            if (cfg_cur_off == 8'h40) cfg_masked_wbyte = {cfg_raw_wbyte[7:6], 6'b000001};
+            else if ((cfg_cur_off == 8'h42) || (cfg_cur_off == 8'h43)) cfg_masked_wbyte = 8'h00;
+            else if (cfg_cur_off == 8'h90) cfg_masked_wbyte = {cfg_raw_wbyte[7:4], 4'b0001};
+            else if ((cfg_cur_off == 8'h92) || (cfg_cur_off == 8'h93)) cfg_masked_wbyte = 8'h00;
         end
     end
 
     always_comb begin
-        bios_wait       = 1'b0;
-        ide_blk_o       = '0;
+        cfg_ram_addr  = 10'd0;
+        cfg_ram_we    = 1'b0;
+        cfg_ram_wdata = 8'h00;
 
-        host_rsp        = host_rsp_idle();
-        host_rsp.ready  = ddr3_rsp.ready;
-        host_rsp.rvalid = ddr3_rsp.rvalid;
-        host_rsp.rdata  = ddr3_rsp.rdata;
+        if (cfg_sweep_q) begin
+            cfg_ram_addr  = cfg_sweep_idx_q;
+            cfg_ram_we    = 1'b1;
+            cfg_ram_wdata = cfg_sweep_val;
+        end else if (h_fsm_q == H_CFG_INT) begin
+            cfg_ram_addr  = cfg_m10k_addr(cfg_fn_slot, cfg_cur_off);
+            cfg_ram_we    = h_we_q && (cfg_byte_step_q < 3'd4) && cur_dw_be[cfg_byte_step_q[1:0]] && cfg_wr_allowed;
+            cfg_ram_wdata = cfg_masked_wbyte;
+        end
+    end
 
-        snoop_req       = SNOOP_REQ_IDLE;
-        sideband        = cpu_sideband_idle();
-        sideband.cpurst = rst;
-        sideband.intr   = |isa_rsp.irq | ~(&pirq_n);
+    // Minimal 5-byte dynamic overlay on top of M10K PCI config reads
+    logic [1:0] cfg_rd_lane;
+    logic [7:0] cfg_rd_off, cfg_rd_byte;
+    assign cfg_rd_lane = cfg_byte_step_q[1:0] - 2'd1;
+    assign cfg_rd_off  = {cfg_addr_q[7:2], cfg_rd_lane};
 
-        pci_m2t          = PCI_M2T_IDLE;
-        pci_bm_rsp       = PCI_BM_RSP_IDLE;
-        pci_bm_rsp.ready = 1'b1;
+    always_comb begin
+        cfg_rd_byte = cfg_ram_rdata_q;
+        if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h02) && cfg_id_440fx) cfg_rd_byte = PCI_DID_440FX[7:0];
+        else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h03) && cfg_id_440fx) cfg_rd_byte = PCI_DID_440FX[15:8];
+        else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h63)) cfg_rd_byte = drb3_q;
+        else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h64)) cfg_rd_byte = drb4_q;
+        else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h65)) cfg_rd_byte = drb5_q;
+        else if (((cfg_fn_slot == 3'd2) || (cfg_fn_slot == 3'd3)) && cfg_rd_off[7]) cfg_rd_byte = 8'h00;
+    end
 
-        isa_req          = ISA_REQ_IDLE;
+    // Snoop output
+    always_comb begin
+        snoop_req = SNOOP_REQ_IDLE;
+        if ((dma_fsm_q == DMA_SNOOP) || (dma_fsm_q == DMA_SNOOP_WB)) begin
+            snoop_req.valid = (dma_fsm_q == DMA_SNOOP);
+            snoop_req.inv   = dma_we_q;
+            snoop_req.addr  = {4'd0, dma_addr_q[27:5]};
+        end
+    end
 
-        ddr3_req          = DDR3_REQ_IDLE;
-        ddr3_req.valid    = host_req.valid && !host_req.is_io && !host_req.is_special;
-        ddr3_req.we       = host_req.we;
-        ddr3_req.addr     = DDR3_DRAM_BASE + {4'd0, host_req.addr[27:3]};
-        ddr3_req.wdata    = host_req.wdata;
-        ddr3_req.be       = host_req.be;
-        ddr3_req.burstcnt = host_req.burst4 ? 8'd4 : 8'd1;
+    // DDR3 Arbiter
+    logic       ddr_rd_busy_q;
+    logic [1:0] ddr_rd_owner_q;
+    logic [1:0] ddr_rd_beats_q;
+    logic       grant_flash_ddr, grant_host_ddr, grant_dma_ddr;
 
-        pc_spkr_out       = 1'b0;
-        acpi_soft_off     = 1'b0;
-        port80_post       = post_q ^ {5'd0, cfg_ram_sz} ^ {7'd0, cfg_id_440fx};
+    always_comb begin
+        grant_flash_ddr = 1'b0;
+        grant_host_ddr  = 1'b0;
+        grant_dma_ddr   = 1'b0;
+        if (!ddr_rd_busy_q) begin
+            if (flash_ddr_req.valid)         grant_flash_ddr = 1'b1;
+            else if (h_fsm_q == H_DRAM_REQ)  grant_host_ddr  = 1'b1;
+            else if (dma_fsm_q == DMA_DDR_REQ) grant_dma_ddr = 1'b1;
+        end
+    end
+
+    logic [24:0] host_dram_word;
+    assign host_dram_word = h_is_hsmram_q ? {11'h005, h_addr_q[16:3]} : h_addr_q[27:3];
+
+    always_comb begin
+        ddr3_req      = DDR3_REQ_IDLE;
+        flash_ddr_rsp = DDR3_RSP_IDLE;
+
+        ddr3_req.valid    = grant_flash_ddr | grant_host_ddr | grant_dma_ddr;
+        ddr3_req.we       = grant_flash_ddr ? flash_ddr_req.we       : (grant_host_ddr ? h_we_q : dma_we_q);
+        ddr3_req.addr     = grant_flash_ddr ? flash_ddr_req.addr     :
+                            (grant_host_ddr ? (DDR3_DRAM_BASE + {4'd0, host_dram_word}) :
+                                              (DDR3_DRAM_BASE + {4'd0, dma_addr_q[27:3]}));
+        ddr3_req.wdata    = grant_flash_ddr ? flash_ddr_req.wdata    :
+                            (grant_host_ddr ? h_wdata_q : {dma_wdata_q, dma_wdata_q});
+        ddr3_req.be       = grant_flash_ddr ? flash_ddr_req.be       :
+                            (grant_host_ddr ? h_be_q : (dma_addr_q[2] ? {dma_be_q, 4'h0} : {4'h0, dma_be_q}));
+        ddr3_req.burstcnt = grant_flash_ddr ? flash_ddr_req.burstcnt :
+                            (grant_host_ddr ? (h_burst4_q ? 8'd4 : 8'd1) : 8'd1);
+
+        if (grant_flash_ddr) flash_ddr_rsp.ready = ddr3_rsp.ready;
+
+        if (ddr_rd_busy_q && (ddr_rd_owner_q == 2'd1)) begin
+            flash_ddr_rsp.rvalid = ddr3_rsp.rvalid;
+            flash_ddr_rsp.rdata  = ddr3_rsp.rdata;
+        end
+    end
+
+    logic [31:0] dma_rdata32;
+    logic        dma_ddr_rvalid;
+    assign dma_ddr_rvalid = ddr_rd_busy_q && (ddr_rd_owner_q == 2'd2) && ddr3_rsp.rvalid;
+    assign dma_rdata32    = dma_addr_q[2] ? ddr3_rsp.rdata[63:32] : ddr3_rsp.rdata[31:0];
+
+    always_comb begin
+        pci_bm_rsp         = PCI_BM_RSP_IDLE;
+        ide_dma_ready      = 1'b0;
+        ide_dma_rvalid     = 1'b0;
+        ide_dma_rdata      = dma_rdata32;
+        dma8237_mem_ready  = 1'b0;
+        dma8237_mem_rvalid = 1'b0;
+        dma8237_mem_rdata  = dma_rdata32;
+
+        if ((dma_fsm_q == DMA_DDR_REQ) && grant_dma_ddr && ddr3_rsp.ready) begin
+            case (dma_src_q)
+                2'd0: pci_bm_rsp.ready  = 1'b1;
+                2'd1: ide_dma_ready     = 1'b1;
+                2'd2: dma8237_mem_ready = 1'b1;
+                default: ;
+            endcase
+        end
+        if (dma_ddr_rvalid) begin
+            case (dma_src_q)
+                2'd0: begin pci_bm_rsp.rvalid = 1'b1; pci_bm_rsp.rdata = dma_rdata32; end
+                2'd1: ide_dma_rvalid     = 1'b1;
+                2'd2: dma8237_mem_rvalid = 1'b1;
+                default: ;
+            endcase
+        end
+    end
+
+    always_comb begin
+        pci_m2t = PCI_M2T_IDLE;
+        if (h_fsm_q == H_PCI_WAIT) begin
+            pci_m2t.valid = 1'b1;
+            pci_m2t.space = h_pci_space_q;
+            pci_m2t.we    = h_we_q;
+            pci_m2t.bdf   = cfg_addr_q[23:8];
+            pci_m2t.addr  = (h_pci_space_q == PCI_CFG) ? {24'd0, cfg_addr_q[7:2], 2'b00} : cur_dw_addr;
+            pci_m2t.wdata = cur_dw_wdata;
+            pci_m2t.be    = cur_dw_be;
+        end
+    end
+
+    always_comb begin
+        if (dma8237_bus_active) begin
+            isa_req = dma8237_isa_req;
+        end else if (h_fsm_q == H_ISA_WAIT) begin
+            isa_req       = ISA_REQ_IDLE;
+            isa_req.ior   =  h_is_io_q && !h_we_q;
+            isa_req.iow   =  h_is_io_q &&  h_we_q;
+            isa_req.memr  = !h_is_io_q && !h_we_q;
+            isa_req.memw  = !h_is_io_q &&  h_we_q;
+            isa_req.addr  = h_is_io_q ? {8'h00, cur_io_port} : {h_addr_q[23:3], h_dw_hi_q, first_be4(cur_dw_be)};
+            isa_req.wdata = cur_dw_wdata;
+            isa_req.be    = cur_dw_be;
+        end else begin
+            isa_req = ISA_REQ_IDLE;
+        end
+    end
+
+    always_comb begin
+        host_rsp       = host_rsp_idle();
+        host_rsp.ready = (h_fsm_q == H_IDLE) && !cfg_sweep_q;
+        host_rsp.ken_n = h_ken_n_q;
+
+        host_rsp.rvalid = ((h_fsm_q == H_DRAM_DAT) && ddr_rd_busy_q && (ddr_rd_owner_q == 2'd0) && ddr3_rsp.rvalid) ||
+                          ((h_fsm_q == H_FLASH_DAT) && flash_rsp_rvalid) ||
+                          (h_fsm_q == H_RSP_ONE);
+        host_rsp.rdata  = (h_fsm_q == H_DRAM_DAT)  ? ddr3_rsp.rdata :
+                          ((h_fsm_q == H_FLASH_DAT) ? flash_rsp_rdata :
+                           (h_is_float_q ? 64'hFFFF_FFFF_FFFF_FFFF : h_rdata_q));
+    end
+
+    // Single shared 32-bit write-back mux for h_rdata_q (replaces 13:1 x 64b mux)
+    logic        hrd_wr_lo, hrd_wr_hi;
+    logic [31:0] hrd_wr_val;
+    always_comb begin
+        hrd_wr_lo  = 1'b0;
+        hrd_wr_hi  = 1'b0;
+        hrd_wr_val = 32'hFFFF_FFFF;
+
+        if ((h_fsm_q == H_IDLE) && !cfg_sweep_q && host_req.valid) begin
+            if (host_req.is_special && (host_req.special_cyc == HOST_SPEC_INTA)) begin
+                hrd_wr_lo  = 1'b1;
+                hrd_wr_val = {24'd0, inta_vec};
+            end else if (host_req.is_io && !host_req.we) begin
+                automatic logic lo_act = (host_req.be[3:0] != 4'h0);
+                automatic logic dw_hi  = !lo_act;
+                automatic logic [3:0]  dw_be = dw_hi ? host_req.be[7:4] : host_req.be[3:0];
+                automatic logic [15:0] port  = {host_req.addr[15:3], dw_hi, first_be4(dw_be)};
+                if ((port[15:2] == 14'h033E) && (dw_be == 4'b1111)) begin
+                    hrd_wr_lo = 1'b1; hrd_wr_hi = 1'b1; hrd_wr_val = cfg_addr_q;
+                end else if (port == 16'h0CF9) begin
+                    hrd_wr_lo = 1'b1; hrd_wr_hi = 1'b1; hrd_wr_val = {4{rc_0cf9_q}};
+                end
+            end
+        end else if ((h_fsm_q == H_CFG_INT) && !h_we_q && (cfg_byte_step_q == 3'd4)) begin
+            hrd_wr_lo  = !h_dw_hi_q;
+            hrd_wr_hi  =  h_dw_hi_q;
+            hrd_wr_val = {cfg_rd_byte, cfg_rd_acc_q[23:0]};
+        end else if ((h_fsm_q == H_IO_INT) && int_io_any_claim && int_io_ready && !h_we_q) begin
+            hrd_wr_lo  = !h_dw_hi_q;
+            hrd_wr_hi  =  h_dw_hi_q;
+            hrd_wr_val = int_io_rdata32;
+        end else if ((h_fsm_q == H_PCI_WAIT) && pci_ce && !h_we_q) begin
+            if (pci_t2m.devsel && pci_t2m.ready) begin
+                hrd_wr_lo  = !h_dw_hi_q;
+                hrd_wr_hi  =  h_dw_hi_q;
+                hrd_wr_val = pci_t2m.rdata;
+            end else if (!pci_t2m.devsel && (pci_to_q >= 2'd2) && !h_isa_fallback_q) begin
+                hrd_wr_lo  = !h_dw_hi_q;
+                hrd_wr_hi  =  h_dw_hi_q;
+                hrd_wr_val = 32'hFFFF_FFFF;
+            end
+        end else if ((h_fsm_q == H_ISA_WAIT) && !dma8237_bus_active && pci_ce && isa_rsp.iochrdy && !h_we_q) begin
+            hrd_wr_lo  = !h_dw_hi_q;
+            hrd_wr_hi  =  h_dw_hi_q;
+            hrd_wr_val = isa_rsp.claim ? isa_rsp.rdata : 32'hFFFF_FFFF;
+        end
+    end
+
+    assign smi_ack_pulse = (h_fsm_q == H_IDLE) && !cfg_sweep_q && host_req.valid &&
+                           host_req.is_special && (host_req.special_cyc == HOST_SPEC_SMIACK);
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            cfg_sweep_q     <= 1'b1;
+            cfg_sweep_idx_q <= 10'd0;
+
+            cfg_addr_q      <= 32'h0000_0000;
+            rc_0cf9_q       <= 8'h00;
+            cpurst_cnt_q    <= 4'd0;
+            soft_init_cnt_q <= 4'd0;
+
+            for (int i = 0; i < 7; i = i + 1) pam_q[i] <= 8'h00;
+            drb3_q          <= 8'h01;
+            drb4_q          <= 8'h01;
+            drb5_q          <= 8'h01;
+            esmramc_q       <= 8'h00;
+            smram_q         <= 8'h02;
+
+            xbcs_bioswe_q   <= 1'b0;
+            xbcs_ebios_q    <= 1'b0;
+            for (int i = 0; i < 4; i = i + 1) pirqrc_q[i] <= 8'h80;
+
+            ide_io_en_q     <= 1'b1;
+            ide_bm_en_q     <= 1'b0;
+            ide_pri_en_q    <= 1'b1;
+            ide_sec_en_q    <= 1'b1;
+            ide_bar4_q      <= 12'd0;
+
+            usb_io_en_q     <= 1'b0;
+            usb_bar4_q      <= 11'd0;
+
+            pmba_q            <= 10'd0;
+            devactb_apmc_en_q <= 1'b0;
+            pm_io_en_q        <= 1'b0;
+            smbba_q           <= 12'd0;
+            smb_io_en_q       <= 1'b0;
+
+            dma_fsm_q       <= DMA_IDLE;
+            dma_src_q       <= 2'd0;
+            dma_we_q        <= 1'b0;
+            dma_addr_q      <= 28'd0;
+            dma_wdata_q     <= 32'd0;
+            dma_be_q        <= 4'h0;
+
+            ddr_rd_busy_q   <= 1'b0;
+            ddr_rd_owner_q  <= 2'd0;
+            ddr_rd_beats_q  <= 2'd0;
+
+            h_fsm_q          <= H_IDLE;
+            h_we_q           <= 1'b0;
+            h_is_io_q        <= 1'b0;
+            h_burst4_q       <= 1'b0;
+            h_ken_n_q        <= 1'b1;
+            h_is_hsmram_q    <= 1'b0;
+            h_is_float_q     <= 1'b0;
+            h_flash_hi2_q    <= 2'b00;
+            h_addr_q         <= 32'd0;
+            h_wdata_q        <= 64'd0;
+            h_be_q           <= 8'h00;
+            h_rdata_q        <= 64'd0;
+            h_dw_hi_q        <= 1'b0;
+            h_split_2nd_q    <= 1'b0;
+            h_beat_q         <= 2'd0;
+            pci_to_q         <= 2'd0;
+            h_pci_space_q    <= PCI_MEM;
+            h_isa_fallback_q <= 1'b0;
+            cfg_byte_step_q  <= 3'd0;
+            cfg_rd_acc_q     <= 24'd0;
+            inta_req         <= 1'b0;
+        end else begin
+            inta_req <= 1'b0;
+            if (cpurst_cnt_q != 4'd0)    cpurst_cnt_q    <= cpurst_cnt_q - 4'd1;
+            if (soft_init_cnt_q != 4'd0) soft_init_cnt_q <= soft_init_cnt_q - 4'd1;
+
+            if (cfg_sweep_q) begin
+                if (cfg_sweep_idx_q == 10'd1023) cfg_sweep_q <= 1'b0;
+                else cfg_sweep_idx_q <= cfg_sweep_idx_q + 10'd1;
+            end
+
+            if (ddr_rd_busy_q) begin
+                if (ddr3_rsp.rvalid) begin
+                    if (ddr_rd_beats_q == 2'd0) ddr_rd_busy_q <= 1'b0;
+                    else ddr_rd_beats_q <= ddr_rd_beats_q - 2'd1;
+                end
+            end else if (ddr3_req.valid && !ddr3_req.we && ddr3_rsp.ready) begin
+                ddr_rd_busy_q  <= 1'b1;
+                ddr_rd_beats_q <= (ddr3_req.burstcnt == 8'd4) ? 2'd3 : 2'd0;
+                if (grant_flash_ddr)      ddr_rd_owner_q <= 2'd1;
+                else if (grant_host_ddr)  ddr_rd_owner_q <= 2'd0;
+                else                      ddr_rd_owner_q <= 2'd2;
+            end
+
+            // Coherent DMA Snoop + DDR3 FSM
+            case (dma_fsm_q)
+                DMA_IDLE: begin
+                    if (pci_bm_req.valid && pci_ce) begin
+                        dma_src_q <= 2'd0; dma_we_q <= pci_bm_req.we; dma_addr_q <= pci_bm_req.addr[27:0];
+                        dma_wdata_q <= pci_bm_req.wdata; dma_be_q <= pci_bm_req.be; dma_fsm_q <= DMA_SNOOP;
+                    end else if (ide_dma_valid) begin
+                        dma_src_q <= 2'd1; dma_we_q <= ide_dma_we; dma_addr_q <= ide_dma_addr[27:0];
+                        dma_wdata_q <= ide_dma_wdata; dma_be_q <= ide_dma_be; dma_fsm_q <= DMA_SNOOP;
+                    end else if (dma8237_mem_valid) begin
+                        dma_src_q <= 2'd2; dma_we_q <= dma8237_mem_we; dma_addr_q <= dma8237_mem_addr[27:0];
+                        dma_wdata_q <= dma8237_mem_wdata; dma_be_q <= dma8237_mem_be; dma_fsm_q <= DMA_SNOOP;
+                    end
+                end
+                DMA_SNOOP: begin
+                    if (snoop_rsp.ready) begin
+                        dma_fsm_q <= (snoop_rsp.hit_dirty && !snoop_rsp.wb_done) ? DMA_SNOOP_WB : DMA_DDR_REQ;
+                    end
+                end
+                DMA_SNOOP_WB: if (snoop_rsp.wb_done) dma_fsm_q <= DMA_DDR_REQ;
+                DMA_DDR_REQ:  if (grant_dma_ddr && ddr3_rsp.ready) dma_fsm_q <= dma_we_q ? DMA_IDLE : DMA_DDR_DAT;
+                DMA_DDR_DAT:  if (dma_ddr_rvalid) dma_fsm_q <= DMA_IDLE;
+                default: dma_fsm_q <= DMA_IDLE;
+            endcase
+
+            if (hrd_wr_lo) h_rdata_q[31:0]  <= hrd_wr_val;
+            if (hrd_wr_hi) h_rdata_q[63:32] <= hrd_wr_val;
+
+            // Host Bus Transaction FSM
+            case (h_fsm_q)
+                H_IDLE: begin
+                    if (!cfg_sweep_q && host_req.valid) begin
+                        h_we_q        <= host_req.we;
+                        h_is_io_q     <= host_req.is_io;
+                        h_burst4_q    <= host_req.burst4;
+                        h_addr_q      <= host_req.addr;
+                        h_is_hsmram_q <= dec_is_hsmram;
+                        h_is_float_q  <= 1'b0;
+                        h_flash_hi2_q <= dec_flash_hi2;
+                        h_wdata_q     <= host_req.wdata;
+                        h_be_q        <= host_req.be;
+                        h_ken_n_q     <= 1'b1;
+                        h_beat_q      <= 2'd0;
+                        pci_to_q      <= 2'd0;
+
+                        if (host_req.is_special) begin
+                            case (host_req.special_cyc)
+                                HOST_SPEC_INTA: begin
+                                    inta_req <= 1'b1; h_fsm_q <= H_RSP_ONE;
+                                end
+                                HOST_SPEC_SHUTDOWN: soft_init_cnt_q <= 4'd15;
+                                default: ;
+                            endcase
+                        end else if (host_req.is_io) begin
+                            automatic logic lo_act = (host_req.be[3:0] != 4'h0);
+                            automatic logic hi_act = (host_req.be[7:4] != 4'h0);
+                            automatic logic dw_hi  = !lo_act;
+                            automatic logic [3:0]  dw_be = dw_hi ? host_req.be[7:4] : host_req.be[3:0];
+                            automatic logic [31:0] dw_wd = dw_hi ? host_req.wdata[63:32] : host_req.wdata[31:0];
+                            automatic logic [15:0] port  = {host_req.addr[15:3], dw_hi, first_be4(dw_be)};
+
+                            h_dw_hi_q     <= dw_hi;
+                            h_split_2nd_q <= lo_act && hi_act;
+
+                            if ((port[15:2] == 14'h033E) && (dw_be == 4'b1111)) begin
+                                if (host_req.we) cfg_addr_q <= {dw_wd[31:2], 2'b00};
+                                else             h_fsm_q    <= H_RSP_ONE;
+                            end else if (port == 16'h0CF9) begin
+                                if (host_req.we) begin
+                                    rc_0cf9_q <= dw_wd[15:8];
+                                    if (dw_wd[10] && !rc_0cf9_q[2]) begin
+                                        if (dw_wd[9]) cpurst_cnt_q    <= 4'd15;
+                                        else          soft_init_cnt_q <= 4'd15;
+                                    end
+                                end else begin
+                                    h_fsm_q <= H_RSP_ONE;
+                                end
+                            end else if ((port[15:2] == 14'h033F) && cfg_addr_q[31]) begin
+                                if (cfg_int_hit) begin
+                                    cfg_byte_step_q <= 3'd0; cfg_rd_acc_q <= 24'd0; h_fsm_q <= H_CFG_INT;
+                                end else begin
+                                    h_pci_space_q <= PCI_CFG; h_isa_fallback_q <= 1'b0; h_fsm_q <= H_PCI_WAIT;
+                                end
+                            end else begin
+                                h_pci_space_q <= PCI_IO; h_isa_fallback_q <= 1'b1; h_fsm_q <= H_IO_INT;
+                            end
+                        end else begin
+                            h_ken_n_q <= dec_ken_n;
+                            case (dec_mem_tgt)
+                                TGT_DRAM:  h_fsm_q <= H_DRAM_REQ;
+                                TGT_FLOAT: if (!host_req.we) begin h_is_float_q <= 1'b1; h_fsm_q <= H_RSP_ONE; end
+                                TGT_FLASH: h_fsm_q <= H_FLASH_REQ;
+                                default: begin
+                                    automatic logic lo_act = (host_req.be[3:0] != 4'h0);
+                                    automatic logic hi_act = (host_req.be[7:4] != 4'h0);
+                                    h_dw_hi_q        <= !lo_act;
+                                    h_split_2nd_q    <= lo_act && hi_act;
+                                    h_pci_space_q    <= PCI_MEM;
+                                    h_isa_fallback_q <= (host_req.addr[31:24] == 8'h00);
+                                    h_fsm_q          <= H_PCI_WAIT;
+                                end
+                            endcase
+                        end
+                    end
+                end
+
+                H_DRAM_REQ: if (grant_host_ddr && ddr3_rsp.ready) begin h_beat_q <= 2'd0; h_fsm_q <= h_we_q ? H_IDLE : H_DRAM_DAT; end
+                H_DRAM_DAT: if (ddr_rd_busy_q && (ddr_rd_owner_q == 2'd0) && ddr3_rsp.rvalid) begin
+                    if (!h_burst4_q || (h_beat_q == 2'd3)) h_fsm_q <= H_IDLE; else h_beat_q <= h_beat_q + 2'd1;
+                end
+
+                H_FLASH_REQ: if (flash_rsp_ready) begin h_beat_q <= 2'd0; h_fsm_q <= h_we_q ? H_IDLE : H_FLASH_DAT; end
+                H_FLASH_DAT: if (flash_rsp_rvalid) begin
+                    if (!h_burst4_q || (h_beat_q == 2'd3)) h_fsm_q <= H_IDLE; else h_beat_q <= h_beat_q + 2'd1;
+                end
+
+                H_CFG_INT: begin
+                    if (h_we_q) begin
+                        if ((cfg_byte_step_q < 3'd4) && cur_dw_be[cfg_byte_step_q[1:0]] && cfg_wr_allowed) begin
+                            case (cfg_fn_slot)
+                                3'd0: begin
+                                    case (cfg_cur_off)
+                                        8'h59: pam_q[0] <= cfg_masked_wbyte;
+                                        8'h5A: pam_q[1] <= cfg_masked_wbyte;
+                                        8'h5B: pam_q[2] <= cfg_masked_wbyte;
+                                        8'h5C: pam_q[3] <= cfg_masked_wbyte;
+                                        8'h5D: pam_q[4] <= cfg_masked_wbyte;
+                                        8'h5E: pam_q[5] <= cfg_masked_wbyte;
+                                        8'h5F: pam_q[6] <= cfg_masked_wbyte;
+                                        8'h63: begin drb3_q <= cfg_masked_wbyte; drb4_q <= cfg_masked_wbyte; drb5_q <= cfg_masked_wbyte; end
+                                        8'h64: begin drb4_q <= cfg_masked_wbyte; drb5_q <= cfg_masked_wbyte; end
+                                        8'h65: drb5_q <= cfg_masked_wbyte;
+                                        8'h71: esmramc_q <= cfg_masked_wbyte;
+                                        8'h72: smram_q   <= cfg_masked_wbyte;
+                                        default: ;
+                                    endcase
+                                end
+                                3'd1: begin
+                                    case (cfg_cur_off)
+                                        8'h4E: begin xbcs_bioswe_q <= cfg_masked_wbyte[2]; xbcs_ebios_q <= cfg_masked_wbyte[6]; end
+                                        8'h60: pirqrc_q[0] <= cfg_masked_wbyte;
+                                        8'h61: pirqrc_q[1] <= cfg_masked_wbyte;
+                                        8'h62: pirqrc_q[2] <= cfg_masked_wbyte;
+                                        8'h63: pirqrc_q[3] <= cfg_masked_wbyte;
+                                        default: ;
+                                    endcase
+                                end
+                                3'd2: begin
+                                    case (cfg_cur_off)
+                                        8'h04: begin ide_io_en_q <= cfg_masked_wbyte[0]; ide_bm_en_q <= cfg_masked_wbyte[2]; end
+                                        8'h20: ide_bar4_q[7:4]  <= cfg_masked_wbyte[7:4];
+                                        8'h21: ide_bar4_q[15:8] <= cfg_masked_wbyte;
+                                        8'h41: ide_pri_en_q     <= cfg_masked_wbyte[7];
+                                        8'h43: ide_sec_en_q     <= cfg_masked_wbyte[7];
+                                        default: ;
+                                    endcase
+                                end
+                                3'd3: begin
+                                    case (cfg_cur_off)
+                                        8'h04: usb_io_en_q      <= cfg_masked_wbyte[0];
+                                        8'h20: usb_bar4_q[7:5]  <= cfg_masked_wbyte[7:5];
+                                        8'h21: usb_bar4_q[15:8] <= cfg_masked_wbyte;
+                                        default: ;
+                                    endcase
+                                end
+                                default: begin
+                                    case (cfg_cur_off)
+                                        8'h40: pmba_q[7:6]       <= cfg_masked_wbyte[7:6];
+                                        8'h41: pmba_q[15:8]      <= cfg_masked_wbyte;
+                                        8'h5B: devactb_apmc_en_q <= cfg_masked_wbyte[1];
+                                        8'h80: pm_io_en_q        <= cfg_masked_wbyte[0];
+                                        8'h90: smbba_q[7:4]      <= cfg_masked_wbyte[7:4];
+                                        8'h91: smbba_q[15:8]     <= cfg_masked_wbyte;
+                                        8'hD2: smb_io_en_q       <= cfg_masked_wbyte[0];
+                                        default: ;
+                                    endcase
+                                end
+                            endcase
+                        end
+                        if (cfg_byte_step_q == 3'd3) h_fsm_q <= H_IDLE;
+                        else cfg_byte_step_q <= cfg_byte_step_q + 3'd1;
+                    end else begin
+                        if (cfg_byte_step_q >= 3'd1) begin
+                            case (cfg_byte_step_q - 3'd1)
+                                3'd0: cfg_rd_acc_q[7:0]   <= cfg_rd_byte;
+                                3'd1: cfg_rd_acc_q[15:8]  <= cfg_rd_byte;
+                                3'd2: cfg_rd_acc_q[23:16] <= cfg_rd_byte;
+                                3'd3: h_fsm_q <= H_RSP_ONE;
+                                default: ;
+                            endcase
+                        end
+                        if (cfg_byte_step_q < 3'd4) cfg_byte_step_q <= cfg_byte_step_q + 3'd1;
+                    end
+                end
+
+                H_IO_INT: begin
+                    if (int_io_any_claim) begin
+                        if (int_io_ready) begin
+                            if (h_split_2nd_q) begin
+                                h_split_2nd_q <= 1'b0; h_dw_hi_q <= 1'b1;
+                            end else begin
+                                h_fsm_q <= h_we_q ? H_IDLE : H_RSP_ONE;
+                            end
+                        end
+                    end else begin
+                        pci_to_q <= 2'd0; h_fsm_q <= H_PCI_WAIT;
+                    end
+                end
+
+                H_PCI_WAIT: begin
+                    if (pci_ce) begin
+                        if (pci_t2m.devsel && pci_t2m.ready) begin
+                            if (h_split_2nd_q) begin
+                                h_split_2nd_q <= 1'b0; h_dw_hi_q <= 1'b1; pci_to_q <= 2'd0;
+                            end else begin
+                                h_fsm_q <= h_we_q ? H_IDLE : H_RSP_ONE;
+                            end
+                        end else if (!pci_t2m.devsel) begin
+                            if (pci_to_q >= 2'd2) begin
+                                if (h_isa_fallback_q) begin
+                                    h_fsm_q <= H_ISA_WAIT;
+                                end else if (h_split_2nd_q) begin
+                                    h_split_2nd_q <= 1'b0; h_dw_hi_q <= 1'b1; pci_to_q <= 2'd0;
+                                end else begin
+                                    h_fsm_q <= h_we_q ? H_IDLE : H_RSP_ONE;
+                                end
+                            end else begin
+                                pci_to_q <= pci_to_q + 2'd1;
+                            end
+                        end
+                    end
+                end
+
+                H_ISA_WAIT: begin
+                    if (!dma8237_bus_active && pci_ce && isa_rsp.iochrdy) begin
+                        if (h_split_2nd_q) begin
+                            h_split_2nd_q <= 1'b0; h_dw_hi_q <= 1'b1; pci_to_q <= 2'd0; h_fsm_q <= H_PCI_WAIT;
+                        end else begin
+                            h_fsm_q <= h_we_q ? H_IDLE : H_RSP_ONE;
+                        end
+                    end
+                end
+
+                H_RSP_ONE: begin
+                    if (!h_burst4_q || (h_beat_q == 2'd3)) h_fsm_q <= H_IDLE;
+                    else h_beat_q <= h_beat_q + 2'd1;
+                end
+
+                default: h_fsm_q <= H_IDLE;
+            endcase
+        end
     end
 
 endmodule

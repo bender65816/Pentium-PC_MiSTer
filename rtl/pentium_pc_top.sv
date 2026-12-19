@@ -291,25 +291,19 @@ module pentium_pc_top
         .ddr3_rsp (ddr3_rsp_nic)
     );
 
-    // Phase 0 placeholder 4-port DDR3 mux (replaced by burst-locked arbiter in Track P2B)
-    always_comb begin
-        ddr3_rsp_scan    = DDR3_RSP_IDLE;
-        ddr3_rsp_chipset = DDR3_RSP_IDLE;
-        ddr3_rsp_draw    = DDR3_RSP_IDLE;
-        ddr3_rsp_nic     = DDR3_RSP_IDLE;
-        if (ddr3_req_scan.valid) begin
-            ddr3_req      = ddr3_req_scan;
-            ddr3_rsp_scan = ddr3_rsp;
-        end else if (ddr3_req_chipset.valid) begin
-            ddr3_req         = ddr3_req_chipset;
-            ddr3_rsp_chipset = ddr3_rsp;
-        end else if (ddr3_req_draw.valid) begin
-            ddr3_req      = ddr3_req_draw;
-            ddr3_rsp_draw = ddr3_rsp;
-        end else begin
-            ddr3_req     = ddr3_req_nic;
-            ddr3_rsp_nic = ddr3_rsp;
-        end
-    end
+    ddr3_burst_arb u_ddr3_arb (
+        .clk_cpu     (clk_cpu),
+        .rst         (rst),
+        .req_scan    (ddr3_req_scan),
+        .rsp_scan    (ddr3_rsp_scan),
+        .req_chipset (ddr3_req_chipset),
+        .rsp_chipset (ddr3_rsp_chipset),
+        .req_draw    (ddr3_req_draw),
+        .rsp_draw    (ddr3_rsp_draw),
+        .req_nic     (ddr3_req_nic),
+        .rsp_nic     (ddr3_rsp_nic),
+        .ddr3_req    (ddr3_req),
+        .ddr3_rsp    (ddr3_rsp)
+    );
 
 endmodule

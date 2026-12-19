@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Phase 0 placeholder for Track P1B: True 80-bit x87 FPU & 64-bit MMX SIMD.
+// Track P1B: 80-bit Extended-Precision x87 FPU (0-cycle FXCH, non-blocking
+// radix-4 FDIV/FSQRT, M10K-microcoded transcendentals, BCD, FSAVE/FRSTOR) and
+// 64-bit P55C MMX SIMD coprocessor (all 57 opcodes + EMMS).
+// Reference: Intel Pentium Processor Family Developer's Manual (241428/243192)
+//            and Intel Architecture MMX Technology Programmer's Manual (243007).
 
 module p55c_fpu_mmx
-    import p55c_fpu_mmx_pkg::*;
+    import p55c_fpu_mmx_pkg::*, fpu_00_pkg::*;
 (
     input  logic     clk_cpu,
     input  logic     rst,
@@ -12,25 +16,2430 @@ module p55c_fpu_mmx
     output fpu_rsp_t rsp
 );
 
-    logic        wb_valid_q;
-    logic [79:0] wb_data_q;
+    // Architectural x87 Control, Status, and Environment Registers
+    logic [15:0] fcw_q;
+    logic [6:0]  fsw_exc_q;     // {SF, PE, UE, OE, ZE, DE, IE}
+    logic [3:0]  fsw_cc_q;      // {C3, C2, C1, C0}
+    logic [31:0] fip_q, fdp_q;
+    logic [15:0] fcs_q, fds_q;
+    logic [10:0] fop_q;
+    logic        fsave_pend_q, fstenv_pend_q;
+    logic        env_rd_saw_end_q, env_rd_saw_env_q;
 
-    always_ff @(posedge clk_cpu) begin
-        if (rst || cmd.fninit_rst || cmd.flush) begin
-            wb_valid_q <= 1'b0;
-            wb_data_q  <= 80'd0;
+    // Regfile interface (deferred FTW tag classification + dedicated env read ports)
+    logic [2:0]  rf_rd_a_phys, rf_rd_b_phys, rf_env_a_phys, rf_env_b_phys;
+    logic [79:0] rf_rd_a_data, rf_rd_b_data, rf_env_a_data;
+    logic [15:0] rf_env_b_lo16;
+    logic        rf_rd_a_empty, rf_rd_b_empty;
+    logic [7:0]  st_empty;
+    logic        rf_data_we, rf_empty_we, rf_wr_indef, rf_wr_keep_tag, rf_a_qbit;
+    logic [2:0]  rf_data_phys, rf_empty_phys;
+    logic [1:0]  rf_wsel;
+    logic        rf_a_wsgn;
+    logic [79:0] rf_wr_data;
+    logic        rf_fxch_en;
+    logic [2:0]  rf_fxch_a, rf_fxch_b, rf_fxch_st_b;
+    logic        rf_mmx_touch, rf_emms;
+    logic        rf_top_we;
+    logic [2:0]  rf_top_wdata;
+    logic        rf_ftw_we, rf_rename_rst;
+    logic [15:0] rf_ftw_wdata;
+    logic        rf_fninit;
+    logic [2:0]  top_q;
+    logic [15:0] ftw_arch;
+    logic [2:0]  rename_tbl  [0:7];
+    logic [2:0]  st_phys_tbl [0:7];
+
+    wire         fsw_es   = |(fsw_exc_q[5:0] & ~fcw_q[5:0]);
+    wire  [15:0] fsw_arch = {fsw_es, fsw_cc_q[3], top_q, fsw_cc_q[2:0], fsw_es, fsw_exc_q};
+
+    fpu_regfile u_regfile (
+        .clk_cpu      (clk_cpu),
+        .rst          (rst),
+        .fninit_we    (rf_fninit),
+        .rd_a_phys    (rf_rd_a_phys),
+        .rd_b_phys    (rf_rd_b_phys),
+        .rd_a_data    (rf_rd_a_data),
+        .rd_b_data    (rf_rd_b_data),
+        .rd_a_empty    (rf_rd_a_empty),
+        .rd_b_empty    (rf_rd_b_empty),
+        .st_empty      (st_empty),
+        .env_rd_a_phys (rf_env_a_phys),
+        .env_rd_b_phys (rf_env_b_phys),
+        .env_rd_a_data (rf_env_a_data),
+        .env_rd_b_lo16 (rf_env_b_lo16),
+        .data_we       (rf_data_we),
+        .data_phys    (rf_data_phys),
+        .wr_data      (rf_wr_data),
+        .wr_indef     (rf_wr_indef),
+        .wr_keep_tag  (rf_wr_keep_tag),
+        .empty_we     (rf_empty_we),
+        .empty_phys   (rf_empty_phys),
+        .fxch_en      (rf_fxch_en),
+        .fxch_arch_a  (rf_fxch_a),
+        .fxch_arch_b  (rf_fxch_b),
+        .fxch_st_b    (rf_fxch_st_b),
+        .mmx_touch_en (rf_mmx_touch),
+        .emms_en      (rf_emms),
+        .top_we       (rf_top_we),
+        .top_wdata    (rf_top_wdata),
+        .ftw_we       (rf_ftw_we),
+        .ftw_wdata    (rf_ftw_wdata),
+        .rename_reset (rf_rename_rst),
+        .top_q        (top_q),
+        .ftw_arch     (ftw_arch),
+        .rename_tbl   (rename_tbl),
+        .st_phys_tbl  (st_phys_tbl)
+    );
+
+    typedef enum logic [3:0] {
+        M_IDLE       = 4'd0,
+        M_DEC        = 4'd1,
+        M_NORM       = 4'd2,
+        M_EXEC       = 4'd3,
+        M_WAIT_RND   = 4'd4,
+        M_WAIT_TRANS = 4'd5,
+        M_PUSH2      = 4'd6,
+        M_MMX_EXEC   = 4'd7,
+        M_MMX_MUL    = 4'd8,
+        M_WAIT_RINT  = 4'd9,
+        M_FSCALE_GO  = 4'd10,
+        M_PREP       = 4'd11
+    } mstate_e;
+
+    (* syn_encoding = "one-hot" *) mstate_e mst_q;
+
+    typedef enum logic [3:0] {
+        N_MEM_B  = 4'd0,
+        N_FMUL_A = 4'd1,
+        N_FMUL_B = 4'd2,
+        N_FST_A  = 4'd3,
+        N_FSC_A  = 4'd4,
+        N_FXT_A  = 4'd5,
+        N_FXT_E  = 4'd6,
+        N_FRND   = 4'd7,
+        N_TMUL_A = 4'd8,
+        N_TMUL_B = 4'd9,
+        N_TPLO   = 4'd10
+    } nret_e;
+
+    nret_e              nret_q;
+    logic signed [17:0] norm_e_q;
+    logic [5:0]         norm_cnt_q;
+
+    typedef enum logic [5:0] {
+        XOP_INVALID = 6'd0,    XOP_NOP = 6'd1,        XOP_FADD = 6'd2,
+        XOP_FSUB = 6'd3,       XOP_FSUBR = 6'd4,      XOP_FMUL = 6'd5,
+        XOP_FDIV = 6'd6,       XOP_FDIVR = 6'd7,      XOP_FCOM = 6'd8,
+        XOP_FUCOM = 6'd9,      XOP_FTST = 6'd10,      XOP_FXAM = 6'd11,
+        XOP_FCHS = 6'd12,      XOP_FABS = 6'd13,      XOP_FLD = 6'd14,
+        XOP_FST = 6'd15,       XOP_FXCH = 6'd16,      XOP_FFREE = 6'd17,
+        XOP_FDECSTP = 6'd18,   XOP_FINCSTP = 6'd19,   XOP_FLD_CONST = 6'd20,
+        XOP_FLDCW = 6'd21,     XOP_FNSTCW = 6'd22,    XOP_FNSTSW_M = 6'd23,
+        XOP_FNSTSW_AX = 6'd24, XOP_FNCLEX = 6'd25,    XOP_FNINIT = 6'd26,
+        XOP_FNSTENV = 6'd27,   XOP_FLDENV = 6'd28,    XOP_FNSAVE = 6'd29,
+        XOP_FRSTOR = 6'd30,    XOP_FILD = 6'd31,      XOP_FIST = 6'd32,
+        XOP_FSQRT = 6'd33,     XOP_FRNDINT = 6'd34,   XOP_FSCALE = 6'd35,
+        XOP_FXTRACT = 6'd36,   XOP_TRANS = 6'd37
+    } x87_op_e;
+
+    typedef enum logic [2:0] {
+        SRC_REG = 3'd0,    SRC_M32FP = 3'd1,  SRC_M64FP = 3'd2,  SRC_M80FP = 3'd3,
+        SRC_M16INT = 3'd4, SRC_M32INT = 3'd5, SRC_M64INT = 3'd6, SRC_M80BCD = 3'd7
+    } x87_src_e;
+
+    // Registered M_DEC command & pre-decoded regfile addresses (0 decode LUTs before MLAB read)
+    logic               m_is_mmx_q, m_has_mem_q;
+    logic [1:0]         m_st_cwsw_q;
+    logic [2:0]         m_esc_op_q, m_rd_a_phys_q, m_rd_b_phys_q, m_rd_b_arch_q, m_rd_b_st_q, div_active_phys_q;
+    logic [7:0]         m_modrm_q, m_mmx_op_q, m_imm8_q;
+    fpu_mem_sz_e        m_mem_sz_q;
+    logic               pend_ptr_we_q;
+    logic [31:0]        pend_fip_q, pend_fdp_q;
+    logic [15:0]        pend_fcs_q, pend_fds_q;
+    logic [10:0]        pend_fop_q;
+
+    x87_op_e            m_xop_q;
+    x87_src_e           m_src_q;
+    logic [3:0]         m_trans_op_q;
+    logic [2:0]         m_dst_phys_q, m_st0_phys_q, m_sti_phys_q, m_const_q;
+    logic [1:0]         m_pop_cnt_q, m_fmt_q, m_fsc_spec_q;
+    logic               m_st0_empty_q, m_is_push_q, m_is_mem_q, m_pop_on_done_q;
+    logic               m_de_q, m_mem_de_q;
+    logic               m_stk_fault_q, m_stk_ovf_q, m_stk_a_emp_q, m_stk_b_emp_q;
+    logic               m_fsc_ie_q, m_fsc_sgn_q;
+    logic [79:0]        m_op_a_q, m_op_b_q;
+    logic signed [17:0] m_ea_q;
+    logic               m_rint_sgn_q, m_rint_ovf_q;
+    fp_class_e          cls_a_q, cls_b_q;
+    logic               mag_b_gt_a_q, mag_a_eq_b_q, a_is_one_mag_q;
+
+    // MMX ALU driven purely from registered m_*_q
+    logic        mmx_req, mmx_dec_latch, mmx_dec_emms;
+    logic        mmx_ex_mul_q, mmx_ex_wr_mm_q, mmx_ex_wr_mem_q, mmx_ex_wr_gpr_q, mmx_ex_sz64_q;
+    logic        mmx_mul_valid_q;
+    logic [63:0] mmx_res;
+
+    assign mmx_dec_latch = (mst_q == M_DEC) && m_is_mmx_q && !mmx_dec_emms;
+
+    mmx_alu u_mmx (
+        .clk_cpu     (clk_cpu),
+        .rst         (rst),
+        .dec_latch   (mmx_dec_latch),
+        .req_valid   (mmx_req),
+        .mmx_op      (m_mmx_op_q),
+        .modrm       (m_modrm_q),
+        .has_mem     (m_has_mem_q),
+        .dst_val     (m_op_a_q[63:0]),
+        .src_val     (m_op_b_q[63:0]),
+        .imm8        (m_imm8_q),
+        .dec_is_emms (mmx_dec_emms),
+        .ex_is_mul_q (mmx_ex_mul_q),
+        .ex_wr_mm_q  (mmx_ex_wr_mm_q),
+        .ex_wr_mem_q (mmx_ex_wr_mem_q),
+        .ex_wr_gpr_q (mmx_ex_wr_gpr_q),
+        .ex_sz_64_q  (mmx_ex_sz64_q),
+        .mul_valid_q (mmx_mul_valid_q),
+        .out_res     (mmx_res)
+    );
+
+    // Shared FP Units: Add/Sub, 5-DSP 3-Cycle Mul64, Radix-4 DivSqrt, 3-Stage Round
+    logic         add_req_mux, add_is_sub_mux;
+    logic [79:0]  add_a_mux, add_b_mux;
+    logic [1:0]   add_rc_mux;
+    logic         add_out_valid;
+    fp_preround_t add_out_pre;
+
+    fpu_addsub u_addsub (
+        .clk_cpu   (clk_cpu),
+        .rst       (rst),
+        .flush     (cmd.flush),
+        .req_valid (add_req_mux),
+        .op_a      (add_a_mux),
+        .op_b      (add_b_mux),
+        .is_sub    (add_is_sub_mux),
+        .rc        (add_rc_mux),
+        .out_valid (add_out_valid),
+        .out_pre   (add_out_pre)
+    );
+
+    logic         mul_req_mux;
+    logic         mul_out_valid;
+    logic [127:0] mul_prod_out;
+    logic [63:0]  mul_norm_sig;
+    logic         mul_norm_g, mul_norm_r, mul_norm_s, mul_norm_exp_inc;
+
+    fpu_mul64 u_mul64 (
+        .clk_cpu      (clk_cpu),
+        .rst          (rst),
+        .flush        (cmd.flush),
+        .req_valid    (mul_req_mux),
+        .a_in         (m_op_a_q[63:0]),
+        .b_in         (m_op_b_q[63:0]),
+        .out_valid    (mul_out_valid),
+        .prod_out     (mul_prod_out),
+        .norm_sig     (mul_norm_sig),
+        .norm_g       (mul_norm_g),
+        .norm_r       (mul_norm_r),
+        .norm_s       (mul_norm_s),
+        .norm_exp_inc (mul_norm_exp_inc)
+    );
+
+    logic         div_req_mux, div_is_sqrt_mux, div_do_pop_mux, div_is_int_mux;
+    logic [79:0]  div_a_mux, div_b_mux;
+    logic [1:0]   div_pc_mux, div_rc_mux;
+    logic [2:0]   div_dst_phys_mux;
+    logic         div_busy, div_done_valid, div_done_ack;
+    fp_preround_t div_res_pre;
+    logic [1:0]   div_res_pc, div_res_rc;
+    logic [2:0]   div_res_dst_phys;
+    logic         div_res_do_pop, div_res_is_int;
+
+    fpu_divsqrt u_divsqrt (
+        .clk_cpu         (clk_cpu),
+        .rst             (rst),
+        .flush           (cmd.flush),
+        .req_valid       (div_req_mux),
+        .req_is_sqrt     (div_is_sqrt_mux),
+        .op_a            (div_a_mux),
+        .op_b            (div_b_mux),
+        .pc              (div_pc_mux),
+        .rc              (div_rc_mux),
+        .dst_phys        (div_dst_phys_mux),
+        .do_pop          (div_do_pop_mux),
+        .is_internal     (div_is_int_mux),
+        .busy            (div_busy),
+        .done_valid      (div_done_valid),
+        .done_ack        (div_done_ack),
+        .res_pre         (div_res_pre),
+        .res_pc          (div_res_pc),
+        .res_rc          (div_res_rc),
+        .res_dst_phys    (div_res_dst_phys),
+        .res_do_pop      (div_res_do_pop),
+        .res_is_internal (div_res_is_int)
+    );
+
+    logic         rnd_req_valid;
+    fp_preround_t rnd_in;
+    logic [1:0]   rnd_pc, rnd_rc, rnd_fmt;
+    logic         rnd_om_mask, rnd_um_mask;
+    logic         rnd_out_valid;
+    logic [79:0]  rnd_fp80;
+    logic [63:0]  rnd_fp64;
+    logic [31:0]  rnd_fp32;
+    fp_exc_t      rnd_exc;
+    logic         rnd_c1, rnd_rint_ovf;
+
+    fpu_round u_round (
+        .clk_cpu      (clk_cpu),
+        .rst          (rst),
+        .flush        (cmd.flush),
+        .req_valid    (rnd_req_valid),
+        .in           (rnd_in),
+        .pc           (rnd_pc),
+        .rc           (rnd_rc),
+        .fmt_mode     (rnd_fmt),
+        .om_mask      (rnd_om_mask),
+        .um_mask      (rnd_um_mask),
+        .out_valid    (rnd_out_valid),
+        .res_fp80     (rnd_fp80),
+        .res_fp64     (rnd_fp64),
+        .res_fp32     (rnd_fp32),
+        .exc_out      (rnd_exc),
+        .c1_out       (rnd_c1),
+        .rint_ovf_out (rnd_rint_ovf)
+    );
+
+    logic [7:0]  trom_addr, t_rom_addr, fld_rom_addr;
+    logic [79:0] trom_data;
+    assign trom_addr = (mst_q == M_WAIT_TRANS) ? t_rom_addr : fld_rom_addr;
+    fpu_trans_rom u_trans_rom (.clk_cpu(clk_cpu), .addr(trom_addr), .q(trom_data));
+
+    // Shared 79-bit magnitude subtractor + classifier + NaN propagator on m_op_a_q / m_op_b_q
+    fp_class_e   cls_a, cls_b;
+    logic        nan_ab_ie, pick_nan_b, trans_any_nan, trans_is_bin;
+    logic [79:0] nan_ab_val;
+    logic        tmul_pend_q, tp_done_q;
+    logic        t_add_req, t_add_sub, t_mul_req, t_mul_raw, t_want_tplo, t_div_req;
+    logic        t_opa_nan, t_opa_hdr_we, t_opa_sig_we, t_opb_hdr_we, t_opb_sig_we;
+    logic [79:0] t_wdata;
+    logic        trans_req, trans_busy, trans_done, trans_has_res1, trans_no_write, trans_cc_we;
+    logic [3:0]  trans_op, trans_cc_val;
+    fp_exc_t     trans_exc;
+    logic        t_add_done, t_raw_mul_done, t_mul_hi_done, t_div_done;
+    logic [79:0] fld_const_adj;
+
+    wire [79:0] mag_diff      = {1'b0, m_op_a_q[78:0]} - {1'b0, m_op_b_q[78:0]};
+    wire        mag_b_gt_a    = mag_b_gt_a_q;
+    wire        mag_a_eq_b    = mag_a_eq_b_q;
+    wire        any_nan_a     = (cls_a == CLS_QNAN) || (cls_a == CLS_SNAN) || (cls_a == CLS_UNSUP);
+    wire        any_nan_b     = (cls_b == CLS_QNAN) || (cls_b == CLS_SNAN) || (cls_b == CLS_UNSUP);
+    wire        unary_nan_sel = ((mst_q == M_WAIT_TRANS) && !trans_is_bin && !t_mul_req && !tmul_pend_q) ||
+                                ((mst_q == M_EXEC) && (m_xop_q == XOP_FXTRACT)) ||
+                                (mst_q == M_WAIT_RINT);
+    assign      trans_any_nan = any_nan_a || (trans_is_bin && any_nan_b);
+    wire        fmul_has_den  = ((cls_a == CLS_DENORM) && (cls_b == CLS_NORMAL || cls_b == CLS_DENORM)) ||
+                                ((cls_b == CLS_DENORM) && (cls_a == CLS_NORMAL || cls_a == CLS_DENORM));
+
+    always_comb begin
+        logic a_is_nan, b_is_nan;
+        cls_a      = cls_a_q;
+        cls_b      = cls_b_q;
+        a_is_nan   = (cls_a == CLS_QNAN) || (cls_a == CLS_SNAN);
+        b_is_nan   = !unary_nan_sel && ((cls_b == CLS_QNAN) || (cls_b == CLS_SNAN));
+        nan_ab_ie  = (cls_a == CLS_SNAN) || (cls_a == CLS_UNSUP) ||
+                     (!unary_nan_sel && ((cls_b == CLS_SNAN) || (cls_b == CLS_UNSUP)));
+        pick_nan_b = (!a_is_nan) || (b_is_nan && mag_b_gt_a);
+        if ((cls_a == CLS_UNSUP) || (!unary_nan_sel && (cls_b == CLS_UNSUP)))
+            nan_ab_val = FP80_QNAN_IND;
+        else if (pick_nan_b)
+            nan_ab_val = {m_op_b_q[79:63], 1'b1, m_op_b_q[61:0]};
+        else
+            nan_ab_val = {m_op_a_q[79:63], 1'b1, m_op_a_q[61:0]};
+    end
+
+    fpu_trans u_trans (
+        .clk_cpu         (clk_cpu),
+        .rst             (rst),
+        .flush           (cmd.flush),
+        .req_valid       (trans_req),
+        .req_op          (trans_op),
+        .opa             (m_op_a_q),
+        .opb             (m_op_b_q),
+        .rc              (fcw_q[11:10]),
+        .in_cls_a        (cls_a),
+        .in_cls_b        (cls_b),
+        .in_any_nan      (trans_any_nan),
+        .in_nan_ie       (nan_ab_ie),
+        .in_b_gt_a       (mag_b_gt_a),
+        .in_a_is_one_mag (a_is_one_mag_q),
+        .is_bin_op       (trans_is_bin),
+        .t_opa_nan       (t_opa_nan),
+        .t_opa_hdr_we    (t_opa_hdr_we),
+        .t_opa_sig_we    (t_opa_sig_we),
+        .t_opb_hdr_we    (t_opb_hdr_we),
+        .t_opb_sig_we    (t_opb_sig_we),
+        .t_wdata         (t_wdata),
+        .busy            (trans_busy),
+        .done_valid      (trans_done),
+        .has_res1        (trans_has_res1),
+        .no_write        (trans_no_write),
+        .cc_we           (trans_cc_we),
+        .cc_val          (trans_cc_val),
+        .exc_out         (trans_exc),
+        .rom_addr        (t_rom_addr),
+        .rom_data        (trom_data),
+        .add_req         (t_add_req),
+        .add_sub         (t_add_sub),
+        .mul_req         (t_mul_req),
+        .mul_raw         (t_mul_raw),
+        .want_tplo       (t_want_tplo),
+        .div_req         (t_div_req),
+        .add_done        (t_add_done),
+        .raw_mul_done    (t_raw_mul_done),
+        .mul_hi_done     (t_mul_hi_done),
+        .tp_lo_done      (tp_done_q),
+        .div_done        (t_div_done),
+        .rnd_fp80        (rnd_fp80),
+        .mul_lo_exp      (norm_e_q[14:0]),
+        .mul_raw_res     (mul_prod_out)
+    );
+
+    // x87 Instruction Decoder (driven 100% from registered m_*_q in M_DEC)
+    x87_op_e    dec_xop;
+    x87_src_e   dec_src;
+    logic [2:0] dec_const_sel;
+    logic       dec_dst_sti, dec_is_push, dec_need_st0, dec_need_sti;
+    logic [1:0] dec_pop_cnt;
+    logic [3:0] dec_trans_op;
+
+    wire [2:0] m_reg = m_modrm_q[5:3];
+    wire [2:0] m_rm  = m_modrm_q[2:0];
+
+    always_comb begin
+        dec_xop = XOP_INVALID; dec_src = SRC_REG;
+        dec_dst_sti = 1'b0; dec_pop_cnt = 2'd0; dec_is_push = 1'b0;
+        dec_need_st0 = 1'b0; dec_need_sti = 1'b0; dec_trans_op = 4'd0; dec_const_sel = 3'd0;
+
+        if (m_has_mem_q) begin
+            case (m_esc_op_q)
+                3'd0: begin
+                    dec_src = SRC_M32FP; dec_need_st0 = 1'b1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd1: case (m_reg)
+                    3'd0: begin dec_xop = XOP_FLD;     dec_src = SRC_M32FP; dec_is_push = 1'b1; end
+                    3'd2: begin dec_xop = XOP_FST;     dec_src = SRC_M32FP; dec_need_st0 = 1'b1; end
+                    3'd3: begin dec_xop = XOP_FST;     dec_src = SRC_M32FP; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd4:       dec_xop = XOP_FLDENV;
+                    3'd5:       dec_xop = XOP_FLDCW;
+                    3'd6:       dec_xop = XOP_FNSTENV;
+                    3'd7:       dec_xop = XOP_FNSTCW;
+                    default:    dec_xop = XOP_INVALID;
+                endcase
+                3'd2: begin
+                    dec_src = SRC_M32INT; dec_need_st0 = 1'b1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd3: case (m_reg)
+                    3'd0: begin dec_xop = XOP_FILD; dec_src = SRC_M32INT; dec_is_push = 1'b1; end
+                    3'd2: begin dec_xop = XOP_FIST; dec_src = SRC_M32INT; dec_need_st0 = 1'b1; end
+                    3'd3: begin dec_xop = XOP_FIST; dec_src = SRC_M32INT; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd5: begin dec_xop = XOP_FLD;  dec_src = SRC_M80FP;  dec_is_push = 1'b1; end
+                    3'd7: begin dec_xop = XOP_FST;  dec_src = SRC_M80FP;  dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    default:    dec_xop = XOP_INVALID;
+                endcase
+                3'd4: begin
+                    dec_src = SRC_M64FP; dec_need_st0 = 1'b1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd5: case (m_reg)
+                    3'd0: begin dec_xop = XOP_FLD;      dec_src = SRC_M64FP; dec_is_push = 1'b1; end
+                    3'd2: begin dec_xop = XOP_FST;      dec_src = SRC_M64FP; dec_need_st0 = 1'b1; end
+                    3'd3: begin dec_xop = XOP_FST;      dec_src = SRC_M64FP; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd4:       dec_xop = XOP_FRSTOR;
+                    3'd6:       dec_xop = XOP_FNSAVE;
+                    3'd7:       dec_xop = XOP_FNSTSW_M;
+                    default:    dec_xop = XOP_INVALID;
+                endcase
+                3'd6: begin
+                    dec_src = SRC_M16INT; dec_need_st0 = 1'b1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd7: case (m_reg)
+                    3'd0: begin dec_xop = XOP_FILD;  dec_src = SRC_M16INT; dec_is_push = 1'b1; end
+                    3'd2: begin dec_xop = XOP_FIST;  dec_src = SRC_M16INT; dec_need_st0 = 1'b1; end
+                    3'd3: begin dec_xop = XOP_FIST;  dec_src = SRC_M16INT; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd4: begin dec_xop = XOP_TRANS; dec_src = SRC_M80BCD; dec_is_push = 1'b1; dec_trans_op = 4'd10; end
+                    3'd5: begin dec_xop = XOP_FILD;  dec_src = SRC_M64INT; dec_is_push = 1'b1; end
+                    3'd6: begin dec_xop = XOP_TRANS; dec_src = SRC_M80BCD; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; dec_trans_op = 4'd11; end
+                    3'd7: begin dec_xop = XOP_FIST;  dec_src = SRC_M64INT; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    default:    dec_xop = XOP_INVALID;
+                endcase
+            endcase
         end else begin
-            wb_valid_q <= cmd.valid;
-            if (cmd.valid) begin
-                wb_data_q <= cmd.mem_rdata ^ {48'd0, cmd.gpr_rdata};
+            case (m_esc_op_q)
+                3'd0: begin
+                    dec_need_st0 = 1'b1; dec_need_sti = 1'b1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd1: case (m_reg)
+                    3'd0: begin dec_xop = XOP_FLD;  dec_need_sti = 1'b1; dec_is_push = 1'b1; end
+                    3'd1: begin dec_xop = XOP_FXCH; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                    3'd2: if (m_rm == 3'd0) dec_xop = XOP_NOP;
+                    3'd3: begin dec_xop = XOP_FST; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd4: case (m_rm)
+                        3'd0: begin dec_xop = XOP_FCHS; dec_need_st0 = 1'b1; end
+                        3'd1: begin dec_xop = XOP_FABS; dec_need_st0 = 1'b1; end
+                        3'd4: begin dec_xop = XOP_FTST; dec_need_st0 = 1'b1; end
+                        3'd5:       dec_xop = XOP_FXAM;
+                        default:    dec_xop = XOP_INVALID;
+                    endcase
+                    3'd5: if (m_rm <= 3'd6) begin dec_xop = XOP_FLD_CONST; dec_is_push = 1'b1; dec_const_sel = m_rm; end
+                    3'd6: case (m_rm)
+                        3'd0: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd5; dec_need_st0 = 1'b1; end
+                        3'd1: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd6; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
+                        3'd2: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd3; dec_need_st0 = 1'b1; dec_is_push = 1'b1; end
+                        3'd3: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd4; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
+                        3'd4: begin dec_xop = XOP_FXTRACT; dec_need_st0 = 1'b1; dec_is_push = 1'b1; end
+                        3'd5: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd9; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                        3'd6:       dec_xop = XOP_FDECSTP;
+                        3'd7:       dec_xop = XOP_FINCSTP;
+                    endcase
+                    3'd7: case (m_rm)
+                        3'd0: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd8; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                        3'd1: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd7; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
+                        3'd2: begin dec_xop = XOP_FSQRT;   dec_need_st0 = 1'b1; end
+                        3'd3: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd2; dec_need_st0 = 1'b1; dec_is_push = 1'b1; end
+                        3'd4: begin dec_xop = XOP_FRNDINT; dec_need_st0 = 1'b1; end
+                        3'd5: begin dec_xop = XOP_FSCALE;  dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                        3'd6: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd0; dec_need_st0 = 1'b1; end
+                        3'd7: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd1; dec_need_st0 = 1'b1; end
+                    endcase
+                endcase
+                3'd2: if (m_modrm_q == 8'hE9) begin dec_xop = XOP_FUCOM; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd2; end
+                3'd3: case (m_modrm_q)
+                    8'hE0, 8'hE1, 8'hE4: dec_xop = XOP_NOP;
+                    8'hE2:               dec_xop = XOP_FNCLEX;
+                    8'hE3:               dec_xop = XOP_FNINIT;
+                    default:             dec_xop = XOP_INVALID;
+                endcase
+                3'd4: begin
+                    dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_dst_sti = 1'b1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; end
+                        3'd3: begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; dec_pop_cnt = 2'd1; end
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd5: case (m_reg)
+                    3'd0:       dec_xop = XOP_FFREE;
+                    3'd1: begin dec_xop = XOP_FXCH;  dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                    3'd2: begin dec_xop = XOP_FST;   dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; end
+                    3'd3: begin dec_xop = XOP_FST;   dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd4: begin dec_xop = XOP_FUCOM; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                    3'd5: begin dec_xop = XOP_FUCOM; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
+                    default:    dec_xop = XOP_INVALID;
+                endcase
+                3'd6: begin
+                    dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_dst_sti = 1'b1; dec_pop_cnt = 2'd1;
+                    case (m_reg)
+                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
+                        3'd2: begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; end
+                        3'd3: if (m_rm == 3'd1) begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; dec_pop_cnt = 2'd2; end
+                              else dec_xop = XOP_INVALID;
+                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
+                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
+                    endcase
+                end
+                3'd7: case (m_reg)
+                    3'd0: begin dec_xop = XOP_FFREE; dec_pop_cnt = 2'd1; end
+                    3'd1: begin dec_xop = XOP_FXCH;  dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
+                    3'd2, 3'd3: begin dec_xop = XOP_FST; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
+                    3'd4: if (m_rm == 3'd0) dec_xop = XOP_FNSTSW_AX;
+                    default:    dec_xop = XOP_INVALID;
+                endcase
+            endcase
+        end
+    end
+
+    // FLD constant ROM address (driven in M_DEC by registered m_modrm_q[2:0] -> ready in M_EXEC)
+    always_comb begin
+        case (m_modrm_q[2:0])
+            3'd0:    fld_rom_addr = 8'd129; // +1.0
+            3'd1:    fld_rom_addr = 8'd135; // L2T
+            3'd2:    fld_rom_addr = 8'd136; // L2E
+            3'd3:    fld_rom_addr = 8'd52;  // PI
+            3'd4:    fld_rom_addr = 8'd137; // LG2
+            3'd5:    fld_rom_addr = 8'd53;  // LN2
+            default: fld_rom_addr = 8'd128; // +0.0
+        endcase
+    end
+
+    // Port-split Environment Stream Read Mux:
+    // Port A (rf_rd_a_data) feeds ONLY env_rdata[15:0]; Port B (rf_rd_b_data) feeds ONLY env_rdata[31:16].
+    logic [2:0]  env_rd_st_a, env_rd_st_b, env_lo_sel, env_hi_sel;
+    logic        env_lo_is_reg, env_hi_is_reg;
+    logic [15:0] env_reg_lo16;
+    logic [15:0] env_reg_hi16;
+    logic [31:0] env_hdr_word;
+    logic [31:0] env_rdata_comb;
+    wire  [4:0]  env_last_idx     = cmd.env_mode_32 ? 5'd26 : 5'd23;
+    wire  [4:0]  env_hdr_last_idx = cmd.env_mode_32 ? 5'd6  : 5'd3;
+
+    // Single-LUT6 direct lookup table on 6-bit {cmd.env_mode_32, cmd.env_idx}
+    always_comb begin
+        logic [13:0] row;
+        case ({cmd.env_mode_32, cmd.env_idx})
+            // 32-bit mode: env_idx 7..26 -> {lo_reg, hi_reg, st_a[2:0], lo_sel[2:0], st_b[2:0], hi_sel[2:0]}
+            {1'b1, 5'd7}:  row = {2'b11, 3'd0, 3'd0, 3'd0, 3'd1};
+            {1'b1, 5'd8}:  row = {2'b11, 3'd0, 3'd2, 3'd0, 3'd3};
+            {1'b1, 5'd9}:  row = {2'b11, 3'd0, 3'd4, 3'd1, 3'd0};
+            {1'b1, 5'd10}: row = {2'b11, 3'd1, 3'd1, 3'd1, 3'd2};
+            {1'b1, 5'd11}: row = {2'b11, 3'd1, 3'd3, 3'd1, 3'd4};
+            {1'b1, 5'd12}: row = {2'b11, 3'd2, 3'd0, 3'd2, 3'd1};
+            {1'b1, 5'd13}: row = {2'b11, 3'd2, 3'd2, 3'd2, 3'd3};
+            {1'b1, 5'd14}: row = {2'b11, 3'd2, 3'd4, 3'd3, 3'd0};
+            {1'b1, 5'd15}: row = {2'b11, 3'd3, 3'd1, 3'd3, 3'd2};
+            {1'b1, 5'd16}: row = {2'b11, 3'd3, 3'd3, 3'd3, 3'd4};
+            {1'b1, 5'd17}: row = {2'b11, 3'd4, 3'd0, 3'd4, 3'd1};
+            {1'b1, 5'd18}: row = {2'b11, 3'd4, 3'd2, 3'd4, 3'd3};
+            {1'b1, 5'd19}: row = {2'b11, 3'd4, 3'd4, 3'd5, 3'd0};
+            {1'b1, 5'd20}: row = {2'b11, 3'd5, 3'd1, 3'd5, 3'd2};
+            {1'b1, 5'd21}: row = {2'b11, 3'd5, 3'd3, 3'd5, 3'd4};
+            {1'b1, 5'd22}: row = {2'b11, 3'd6, 3'd0, 3'd6, 3'd1};
+            {1'b1, 5'd23}: row = {2'b11, 3'd6, 3'd2, 3'd6, 3'd3};
+            {1'b1, 5'd24}: row = {2'b11, 3'd6, 3'd4, 3'd7, 3'd0};
+            {1'b1, 5'd25}: row = {2'b11, 3'd7, 3'd1, 3'd7, 3'd2};
+            {1'b1, 5'd26}: row = {2'b11, 3'd7, 3'd3, 3'd7, 3'd4};
+            // 16-bit mode: env_idx 3..23
+            {1'b0, 5'd3}:  row = {2'b01, 3'd0, 3'd0, 3'd0, 3'd0};
+            {1'b0, 5'd4}:  row = {2'b11, 3'd0, 3'd1, 3'd0, 3'd2};
+            {1'b0, 5'd5}:  row = {2'b11, 3'd0, 3'd3, 3'd0, 3'd4};
+            {1'b0, 5'd6}:  row = {2'b11, 3'd1, 3'd0, 3'd1, 3'd1};
+            {1'b0, 5'd7}:  row = {2'b11, 3'd1, 3'd2, 3'd1, 3'd3};
+            {1'b0, 5'd8}:  row = {2'b11, 3'd1, 3'd4, 3'd2, 3'd0};
+            {1'b0, 5'd9}:  row = {2'b11, 3'd2, 3'd1, 3'd2, 3'd2};
+            {1'b0, 5'd10}: row = {2'b11, 3'd2, 3'd3, 3'd2, 3'd4};
+            {1'b0, 5'd11}: row = {2'b11, 3'd3, 3'd0, 3'd3, 3'd1};
+            {1'b0, 5'd12}: row = {2'b11, 3'd3, 3'd2, 3'd3, 3'd3};
+            {1'b0, 5'd13}: row = {2'b11, 3'd3, 3'd4, 3'd4, 3'd0};
+            {1'b0, 5'd14}: row = {2'b11, 3'd4, 3'd1, 3'd4, 3'd2};
+            {1'b0, 5'd15}: row = {2'b11, 3'd4, 3'd3, 3'd4, 3'd4};
+            {1'b0, 5'd16}: row = {2'b11, 3'd5, 3'd0, 3'd5, 3'd1};
+            {1'b0, 5'd17}: row = {2'b11, 3'd5, 3'd2, 3'd5, 3'd3};
+            {1'b0, 5'd18}: row = {2'b11, 3'd5, 3'd4, 3'd6, 3'd0};
+            {1'b0, 5'd19}: row = {2'b11, 3'd6, 3'd1, 3'd6, 3'd2};
+            {1'b0, 5'd20}: row = {2'b11, 3'd6, 3'd3, 3'd6, 3'd4};
+            {1'b0, 5'd21}: row = {2'b11, 3'd7, 3'd0, 3'd7, 3'd1};
+            {1'b0, 5'd22}: row = {2'b11, 3'd7, 3'd2, 3'd7, 3'd3};
+            {1'b0, 5'd23}: row = {2'b10, 3'd7, 3'd4, 3'd0, 3'd0};
+            default:       row = 14'd0;
+        endcase
+        {env_lo_is_reg, env_hi_is_reg, env_rd_st_a, env_lo_sel, env_rd_st_b, env_hi_sel} = row;
+    end
+
+    always_comb begin
+        case (env_lo_sel)
+            3'd0:    env_reg_lo16 = rf_env_a_data[15:0];
+            3'd1:    env_reg_lo16 = rf_env_a_data[31:16];
+            3'd2:    env_reg_lo16 = rf_env_a_data[47:32];
+            3'd3:    env_reg_lo16 = rf_env_a_data[63:48];
+            default: env_reg_lo16 = rf_env_a_data[79:64];
+        endcase
+
+        case (env_hi_sel)
+            3'd0:    env_reg_hi16 = rf_env_b_lo16;
+            3'd1:    env_reg_hi16 = rf_env_a_data[31:16];
+            3'd2:    env_reg_hi16 = rf_env_a_data[47:32];
+            3'd3:    env_reg_hi16 = rf_env_a_data[63:48];
+            default: env_reg_hi16 = rf_env_a_data[79:64];
+        endcase
+
+        env_hdr_word = 32'd0;
+        if (cmd.env_mode_32) begin
+            case (cmd.env_idx[2:0])
+                3'd0: env_hdr_word = {16'd0, fcw_q};
+                3'd1: env_hdr_word = {16'd0, fsw_arch};
+                3'd2: env_hdr_word = {16'd0, ftw_arch};
+                3'd3: env_hdr_word = cmd.env_prot_mode ? fip_q : {16'd0, fip_q[15:0]};
+                3'd4: env_hdr_word = cmd.env_prot_mode ? {5'd0, fop_q, fcs_q} : {4'd0, fip_q[31:16], 1'b0, fop_q};
+                3'd5: env_hdr_word = cmd.env_prot_mode ? fdp_q : {16'd0, fdp_q[15:0]};
+                3'd6: env_hdr_word = cmd.env_prot_mode ? {16'd0, fds_q} : {4'd0, fdp_q[31:16], 12'd0};
+                default: ;
+            endcase
+        end else if (cmd.env_idx <= 5'd3) begin
+            case (cmd.env_idx[1:0])
+                2'd0: env_hdr_word = {fsw_arch, fcw_q};
+                2'd1: env_hdr_word = {fip_q[15:0], ftw_arch};
+                2'd2: env_hdr_word = cmd.env_prot_mode ? {fdp_q[15:0], fcs_q} : {fdp_q[15:0], fip_q[19:16], 1'b0, fop_q};
+                2'd3: env_hdr_word = {16'd0, cmd.env_prot_mode ? fds_q : {fdp_q[19:16], 12'd0}};
+            endcase
+        end
+
+        env_rdata_comb = cmd.env_rd_valid
+                         ? {env_hi_is_reg ? env_reg_hi16 : env_hdr_word[31:16],
+                            env_lo_is_reg ? env_reg_lo16 : env_hdr_word[15:0]}
+                         : 32'd0;
+    end
+
+    // Rounder pipeline tags
+    typedef enum logic [2:0] {
+        RT_NONE      = 3'd0,
+        RT_USER_REG  = 3'd1,
+        RT_USER_FST  = 3'd2,
+        RT_USER_RINT = 3'd3,
+        RT_DIV_USER  = 3'd4,
+        RT_TRANS_ADD = 3'd5,
+        RT_TRANS_MUL = 3'd6,
+        RT_TRANS_DIV = 3'd7
+    } rnd_tag_e;
+
+    rnd_tag_e           rnd_t0_q, rnd_t1_q, rnd_t2_q;
+    logic [2:0]         div_wb_phys0_q, div_wb_phys1_q, div_wb_phys2_q;
+    logic               div_wb_pop0_q, div_wb_pop1_q, div_wb_pop2_q;
+
+    logic               mul_is_raw_q, mul_sign_q;
+    logic [1:0]         mul_spec_q;
+    logic signed [17:0] mul_exp_q;
+    fp_exc_t            mul_exc_q;
+
+    // Architectural -> Physical register indices via pre-rotated st_phys_tbl
+    wire [2:0] c_reg        = cmd.modrm[5:3];
+    wire [2:0] c_rm         = cmd.modrm[2:0];
+    wire [2:0] arch_st0     = top_q;
+    wire [2:0] arch_push    = top_q - 3'd1;
+    wire [2:0] fast_rm_arch = top_q + c_rm;
+    wire [2:0] phys_st0     = st_phys_tbl[0];
+    wire [2:0] phys_push    = st_phys_tbl[7];
+    wire [2:0] phys_fast_rm = st_phys_tbl[c_rm];
+
+    wire [2:0] idle_st_idx   = (!cmd.has_mem && (cmd.esc_op == 3'd1) && (cmd.modrm[5:4] == 2'b11)) ? 3'd1 : c_rm;
+    wire       idle_mmx_rm_d = ((cmd.mmx_op == 8'h7F) && !cmd.has_mem) ||
+                               ((cmd.mmx_op[7:2] == 6'b0111_00) && (cmd.mmx_op[1:0] != 2'b00));
+    wire [2:0] idle_mmx_a    = idle_mmx_rm_d ? c_rm : c_reg;
+    wire [2:0] idle_mmx_b    = (cmd.mmx_op == 8'h7F) ? c_reg : c_rm;
+
+    assign     rf_rd_a_phys  = (mst_q == M_DEC) ? m_rd_a_phys_q : phys_st0;
+    assign     rf_rd_b_phys  = (mst_q == M_DEC) ? m_rd_b_phys_q : phys_fast_rm;
+    assign     rf_env_a_phys = st_phys_tbl[env_rd_st_a];
+    assign     rf_env_b_phys = st_phys_tbl[env_rd_st_b];
+    wire [2:0] phys_sti      = rf_rd_b_phys;
+
+    wire div_user_busy = (div_busy && !div_res_is_int) || (rnd_t0_q == RT_DIV_USER) ||
+                         (rnd_t1_q == RT_DIV_USER) || (rnd_t2_q == RT_DIV_USER);
+    wire main_busy     = (mst_q != M_IDLE);
+    wire div_wb_now    = (rnd_t2_q == RT_DIV_USER);
+
+    // Lightweight raw-bit M_IDLE command pre-check (0 wr_pend_data_q, dec_*, or u_mmx fanout)
+    logic cmd_mmx_valid, cmd_x87_valid, cmd_no_wait, cmd_is_ctrl;
+    logic div_hazard, cmd_fault_ud, cmd_fault_nm, cmd_fault_mf, cmd_ignne_stall, div_retire_req;
+
+    wire fast_st0_ok    = ~st_empty[0];
+    wire fast_rm_ok     = ~st_empty[c_rm];
+    wire is_fast_fxch   = !cmd.is_mmx && !cmd.is_fwait && !cmd.has_mem &&
+                          ((cmd.esc_op == 3'd1) || (cmd.esc_op == 3'd5) || (cmd.esc_op == 3'd7)) &&
+                          (c_reg == 3'd1);
+    wire is_fast_sqrt   = !cmd.is_mmx && !cmd.is_fwait && !cmd.has_mem &&
+                          (cmd.esc_op == 3'd1) && (cmd.modrm == 8'hFA);
+    wire is_fast_div    = !cmd.is_mmx && !cmd.is_fwait && !cmd.has_mem &&
+                          ((cmd.esc_op == 3'd0) || (cmd.esc_op == 3'd4)) &&
+                          (cmd.modrm[5:4] == 2'b11);
+    wire fire_fast_fxch = is_fast_fxch && fast_st0_ok && fast_rm_ok;
+    wire fire_fast_div  = (is_fast_sqrt && fast_st0_ok) || (is_fast_div && fast_st0_ok && fast_rm_ok);
+    wire fast_fxch_go   = (mst_q == M_IDLE) && cmd.valid && !div_wb_now && !cmd.env_wr_valid &&
+                          !cmd.cr0_em && !cmd.cr0_ts && (!fsw_es || (!cmd.cr0_ne && !cmd.ignne_n)) &&
+                          fire_fast_fxch;
+
+    always_comb begin
+        cmd_mmx_valid = 1'b0;
+        case (cmd.mmx_op)
+            8'h60, 8'h61, 8'h62, 8'h63, 8'h64, 8'h65, 8'h66, 8'h67,
+            8'h68, 8'h69, 8'h6A, 8'h6B, 8'h6E, 8'h6F,
+            8'h74, 8'h75, 8'h76, 8'h77, 8'h7E, 8'h7F,
+            8'hD1, 8'hD2, 8'hD3, 8'hD5, 8'hD8, 8'hD9, 8'hDB, 8'hDC, 8'hDD, 8'hDF,
+            8'hE1, 8'hE2, 8'hE5, 8'hE8, 8'hE9, 8'hEB, 8'hEC, 8'hED, 8'hEF,
+            8'hF1, 8'hF2, 8'hF3, 8'hF5, 8'hF8, 8'hF9, 8'hFA, 8'hFC, 8'hFD, 8'hFE:
+                cmd_mmx_valid = 1'b1;
+            8'h71, 8'h72:
+                cmd_mmx_valid = !cmd.has_mem && ((c_reg == 3'd2) || (c_reg == 3'd4) || (c_reg == 3'd6));
+            8'h73:
+                cmd_mmx_valid = !cmd.has_mem && ((c_reg == 3'd2) || (c_reg == 3'd6));
+            default:
+                cmd_mmx_valid = 1'b0;
+        endcase
+
+        cmd_x87_valid = 1'b0;
+        cmd_no_wait   = 1'b0;
+        cmd_is_ctrl   = 1'b0;
+        if (cmd.has_mem) begin
+            case (cmd.esc_op)
+                3'd0, 3'd2, 3'd4, 3'd6: cmd_x87_valid = 1'b1;
+                3'd1: begin
+                    cmd_x87_valid = (c_reg != 3'd1);
+                    cmd_is_ctrl   = (c_reg >= 3'd4);
+                    cmd_no_wait   = (c_reg == 3'd4) || (c_reg >= 3'd6);
+                end
+                3'd3: cmd_x87_valid = (c_reg == 3'd0) || (c_reg == 3'd2) || (c_reg == 3'd3) || (c_reg == 3'd5) || (c_reg == 3'd7);
+                3'd5: begin
+                    cmd_x87_valid = (c_reg != 3'd1) && (c_reg != 3'd5);
+                    cmd_is_ctrl   = (c_reg >= 3'd4);
+                    cmd_no_wait   = (c_reg >= 3'd4);
+                end
+                3'd7: cmd_x87_valid = (c_reg != 3'd1);
+            endcase
+        end else begin
+            case (cmd.esc_op)
+                3'd0, 3'd4: cmd_x87_valid = 1'b1;
+                3'd1: begin
+                    if ((c_reg == 3'd0) || (c_reg == 3'd1) || (c_reg == 3'd3) || (c_reg >= 3'd6))
+                        cmd_x87_valid = 1'b1;
+                    else if (c_reg == 3'd2)
+                        cmd_x87_valid = (c_rm == 3'd0);
+                    else if (c_reg == 3'd4)
+                        cmd_x87_valid = (c_rm == 3'd0) || (c_rm == 3'd1) || (c_rm == 3'd4) || (c_rm == 3'd5);
+                    else
+                        cmd_x87_valid = (c_rm != 3'd7);
+                end
+                3'd2: cmd_x87_valid = (cmd.modrm == 8'hE9);
+                3'd3: begin
+                    cmd_x87_valid = (cmd.modrm >= 8'hE0) && (cmd.modrm <= 8'hE4);
+                    cmd_no_wait   = cmd_x87_valid;
+                    cmd_is_ctrl   = cmd_x87_valid;
+                end
+                3'd5: cmd_x87_valid = (c_reg <= 3'd5);
+                3'd6: cmd_x87_valid = (c_reg != 3'd3) || (c_rm == 3'd1);
+                3'd7: begin
+                    cmd_x87_valid = (c_reg <= 3'd3) || ((c_reg == 3'd4) && (c_rm == 3'd0));
+                    cmd_no_wait   = (c_reg == 3'd4);
+                    cmd_is_ctrl   = (c_reg == 3'd4);
+                end
+            endcase
+        end
+    end
+
+    always_comb begin
+        logic [7:0] div_st_mask;
+        logic       is_fnop_fstcw, is_ovl_alu, is_ovl_un, is_ovl_push;
+        for (int i = 0; i < 8; i = i + 1) begin
+            div_st_mask[i] = (st_phys_tbl[i] == div_active_phys_q);
+        end
+
+        is_fnop_fstcw = (!cmd.has_mem && (cmd.esc_op == 3'd1) && (cmd.modrm == 8'hD0)) ||
+                        (cmd.has_mem  && (cmd.esc_op == 3'd1) && (c_reg == 3'd7));
+        is_ovl_alu    = ((cmd.has_mem && !cmd.esc_op[0]) ||
+                         (!cmd.has_mem && ((cmd.esc_op == 3'd0) || (cmd.esc_op == 3'd4)))) &&
+                        ((c_reg <= 3'd2) || (c_reg == 3'd4) || (c_reg == 3'd5));
+        is_ovl_un     = !cmd.has_mem && (cmd.esc_op == 3'd1) &&
+                        ((cmd.modrm == 8'hE0) || (cmd.modrm == 8'hE1) || (cmd.modrm == 8'hE4));
+        is_ovl_push   = (cmd.has_mem && (((cmd.esc_op == 3'd1 || cmd.esc_op == 3'd5) && c_reg == 3'd0) ||
+                                         (cmd.esc_op == 3'd3 && (c_reg == 3'd0 || c_reg == 3'd5)) ||
+                                         (cmd.esc_op == 3'd7 && (c_reg == 3'd0 || c_reg == 3'd5)))) ||
+                        (!cmd.has_mem && (cmd.esc_op == 3'd1) && ((c_reg == 3'd0) || (c_reg == 3'd5 && c_rm != 3'd7)));
+
+        div_hazard = 1'b0;
+        if (div_user_busy) begin
+            if (cmd.is_fwait || cmd.is_mmx) begin
+                div_hazard = 1'b1;
+            end else if (is_fast_fxch || is_fnop_fstcw) begin
+                div_hazard = 1'b0;
+            end else if (is_ovl_alu) begin
+                div_hazard = div_st_mask[0] || (!cmd.has_mem && div_st_mask[c_rm]);
+            end else if (is_ovl_un) begin
+                div_hazard = div_st_mask[0];
+            end else if (is_ovl_push) begin
+                div_hazard = div_st_mask[7] || (!cmd.has_mem && (c_reg == 3'd0) && div_st_mask[c_rm]);
+            end else begin
+                div_hazard = 1'b1;
             end
         end
     end
 
     always_comb begin
-        rsp          = fpu_rsp_idle();
-        rsp.wb_valid = wb_valid_q;
-        rsp.wb_wdata = wb_data_q;
+        cmd_fault_ud = 1'b0; cmd_fault_nm = 1'b0; cmd_fault_mf = 1'b0; cmd_ignne_stall = 1'b0;
+        if (cmd.valid && (mst_q == M_IDLE)) begin
+            if (cmd.is_fwait) begin
+                if (cmd.cr0_ts && cmd.cr0_mp) cmd_fault_nm = 1'b1;
+                else if (!div_user_busy && fsw_es) begin
+                    if (cmd.cr0_ne) cmd_fault_mf = 1'b1;
+                    else if (cmd.ignne_n) cmd_ignne_stall = 1'b1;
+                end
+            end else if (cmd.is_mmx) begin
+                if (cmd.cr0_em || !cmd_mmx_valid) cmd_fault_ud = 1'b1;
+                else if (cmd.cr0_ts)              cmd_fault_nm = 1'b1;
+                else if (!div_user_busy && fsw_es) begin
+                    if (cmd.cr0_ne) cmd_fault_mf = 1'b1;
+                    else if (cmd.ignne_n) cmd_ignne_stall = 1'b1;
+                end
+            end else begin
+                if (cmd.cr0_em || cmd.cr0_ts) cmd_fault_nm = 1'b1;
+                else if (!cmd_x87_valid)      cmd_fault_ud = 1'b1;
+                else if (!cmd_no_wait && !div_hazard && fsw_es) begin
+                    if (cmd.cr0_ne) cmd_fault_mf = 1'b1;
+                    else if (cmd.ignne_n) cmd_ignne_stall = 1'b1;
+                end
+            end
+        end
+    end
+
+    wire can_accept = !main_busy && !div_hazard && !div_wb_now && !cmd.env_wr_valid && !cmd_ignne_stall;
+    wire issue_now  = cmd.valid && can_accept && !cmd_fault_ud && !cmd_fault_nm && !cmd_fault_mf;
+
+    // Stack overflow/underflow in M_DEC via 1-bit st_empty and rf_rd_*_empty
+    logic stack_ovf, stack_unf;
+    always_comb begin
+        stack_ovf = 1'b0; stack_unf = 1'b0;
+        if ((mst_q == M_DEC) && !m_is_mmx_q) begin
+            if (dec_is_push && (dec_xop != XOP_FXTRACT) &&
+                !(dec_xop == XOP_TRANS && (dec_trans_op == 4'd2 || dec_trans_op == 4'd3))) begin
+                stack_ovf = ~st_empty[7];
+            end
+            if ((dec_xop == XOP_FXTRACT) ||
+                (dec_xop == XOP_TRANS && (dec_trans_op == 4'd2 || dec_trans_op == 4'd3))) begin
+                if (rf_rd_a_empty) stack_unf = 1'b1;
+                else               stack_ovf = ~st_empty[7];
+            end else begin
+                if (dec_need_st0 && rf_rd_a_empty) stack_unf = 1'b1;
+                if (dec_need_sti && rf_rd_b_empty) stack_unf = 1'b1;
+            end
+        end
+    end
+
+    // Single Shared 64-bit Conditional Two's-Complement Negator (FILD, FIST, TwoProd lo)
+    logic [63:0] s64_mem_ext, raw_tail_mul, neg64_in, neg64_out;
+    logic        neg64_en;
+
+    always_comb begin
+        s64_mem_ext  = (dec_src == SRC_M16INT) ? {{48{m_op_b_q[15]}}, m_op_b_q[15:0]} :
+                       (dec_src == SRC_M32INT) ? {{32{m_op_b_q[31]}}, m_op_b_q[31:0]} : m_op_b_q[63:0];
+        raw_tail_mul = mul_prod_out[127] ? mul_prod_out[63:0] : {mul_prod_out[62:0], 1'b0};
+
+        if (mst_q == M_WAIT_RINT) begin
+            neg64_in = rnd_fp80[63:0];
+            neg64_en = rnd_fp80[79];
+        end else if (mst_q == M_WAIT_TRANS) begin
+            neg64_in = raw_tail_mul;
+            neg64_en = rnd_c1;
+        end else begin
+            neg64_in = s64_mem_ext;
+            neg64_en = s64_mem_ext[63];
+        end
+        neg64_out = neg64_en ? (64'd0 - neg64_in) : neg64_in;
+    end
+
+    // Shared Unit Feeds
+    logic u_add_req, u_add_sub, u_mul_req, u_div_req, u_div_sqrt, u_div_pop;
+    logic [2:0] u_div_dst;
+
+    fp_preround_t mul_out_pre;
+    always_comb begin
+        mul_out_pre         = '0;
+        mul_out_pre.sign    = (mul_spec_q == 2'd3) ? m_op_a_q[79] : mul_sign_q;
+        mul_out_pre.exp     = (mul_spec_q == 2'd3) ? {3'd0, m_op_a_q[78:64]} :
+                                                     (mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0));
+        mul_out_pre.sig     = (mul_spec_q == 2'd3) ? m_op_a_q[63:0] : mul_norm_sig;
+        mul_out_pre.g       = (mul_spec_q == 2'd0) && mul_norm_g;
+        mul_out_pre.r       = (mul_spec_q == 2'd0) && mul_norm_r;
+        mul_out_pre.s       = (mul_spec_q == 2'd0) && mul_norm_s;
+        mul_out_pre.is_zero = (mul_spec_q == 2'd1);
+        mul_out_pre.is_inf  = (mul_spec_q == 2'd2);
+        mul_out_pre.is_nan  = (mul_spec_q == 2'd3);
+        mul_out_pre.exc     = mul_exc_q;
+    end
+
+    wire tmul_raw_fire = (mst_q == M_WAIT_TRANS) && t_mul_req && t_mul_raw;
+    wire tmul_fp_fire  = (mst_q == M_WAIT_TRANS) && (((t_mul_req && !t_mul_raw) && !fmul_has_den) ||
+                                                     (tmul_pend_q && m_de_q));
+    wire fmul_fire_now = tmul_raw_fire || tmul_fp_fire || u_mul_req;
+    assign mul_req_mux = fmul_fire_now;
+
+    // Single swap point for FSUBR / FDIVR (m_op_a_q / m_op_b_q shared directly with fpu_trans)
+    wire        is_rev_op    = (mst_q == M_EXEC) && ((m_xop_q == XOP_FSUBR) || (m_xop_q == XOP_FDIVR));
+    wire        fast_div_rev = !cmd.esc_op[0] && cmd.modrm[3];
+    wire [79:0] shared_a     = is_rev_op ? m_op_b_q : m_op_a_q;
+    wire [79:0] shared_b     = is_rev_op ? m_op_a_q : m_op_b_q;
+
+    assign add_req_mux      = (mst_q == M_WAIT_TRANS) ? t_add_req : u_add_req;
+    assign add_a_mux        = shared_a;
+    assign add_b_mux        = shared_b;
+    assign add_is_sub_mux   = (mst_q == M_WAIT_TRANS) ? t_add_sub : u_add_sub;
+    assign add_rc_mux       = (mst_q == M_WAIT_TRANS) ? RC_RN     : fcw_q[11:10];
+
+    assign div_req_mux      = (mst_q == M_WAIT_TRANS) ? t_div_req : u_div_req;
+    assign div_is_sqrt_mux  = (mst_q == M_WAIT_TRANS) ? 1'b0      : u_div_sqrt;
+    assign div_a_mux        = (mst_q == M_IDLE)       ? (fast_div_rev ? rf_rd_b_data : rf_rd_a_data) : shared_a;
+    assign div_b_mux        = (mst_q == M_IDLE)       ? (fast_div_rev ? rf_rd_a_data : rf_rd_b_data) : shared_b;
+    assign div_pc_mux       = (mst_q == M_WAIT_TRANS) ? PC_64     : fcw_q[9:8];
+    assign div_rc_mux       = (mst_q == M_WAIT_TRANS) ? RC_RN     : fcw_q[11:10];
+    assign div_dst_phys_mux = (mst_q == M_WAIT_TRANS) ? 3'd0      : u_div_dst;
+    assign div_do_pop_mux   = (mst_q == M_WAIT_TRANS) ? 1'b0      : u_div_pop;
+    assign div_is_int_mux   = (mst_q == M_WAIT_TRANS);
+
+    wire frnd_fast = any_nan_a || (cls_a == CLS_INF) || (cls_a == CLS_ZERO) ||
+                     ((cls_a == CLS_NORMAL) && (m_op_a_q[78:64] >= 15'd16447));
+
+    // Lightweight exec_pre for FST / RINT / FSCALE
+    fp_preround_t exec_pre;
+    logic         exec_rnd_fire;
+    rnd_tag_e     exec_rnd_tag;
+    logic [1:0]   exec_rnd_fmt, exec_rnd_rc, exec_rnd_pc;
+
+    always_comb begin
+        logic               use_b, a_unsup;
+        fp_class_e          cs;
+        logic signed [17:0] sc_i;
+
+        exec_pre      = '0;
+        exec_rnd_fire = 1'b0;
+        exec_rnd_tag  = RT_NONE;
+        exec_rnd_fmt  = FMT_EXT80;
+        exec_rnd_rc   = fcw_q[11:10];
+        exec_rnd_pc   = fcw_q[9:8];
+
+        use_b   = (m_xop_q == XOP_FSCALE && mst_q == M_EXEC);
+        cs      = use_b ? cls_b : cls_a;
+        a_unsup = (mst_q == M_EXEC) && !use_b && !m_de_q && (cls_a == CLS_UNSUP);
+        sc_i    = 18'sd0;
+
+        exec_pre.sig = use_b   ? m_op_b_q[63:0] :
+                       a_unsup ? 64'hC000_0000_0000_0000 :
+                                 {m_op_a_q[63], ((mst_q == M_EXEC && !m_de_q && any_nan_a) ? 1'b1 : m_op_a_q[62]), m_op_a_q[61:0]};
+
+        if ((mst_q == M_EXEC) && !m_stk_fault_q &&
+            ((m_xop_q == XOP_FST && m_has_mem_q && (m_src_q != SRC_M80FP) && (cs != CLS_DENORM || m_de_q)) ||
+             (m_xop_q == XOP_FIST) ||
+             (m_xop_q == XOP_FRNDINT && !m_de_q && !frnd_fast) ||
+             (m_xop_q == XOP_FSCALE && !(any_nan_a || any_nan_b || cls_a == CLS_INF || cls_b == CLS_INF || cls_a == CLS_ZERO)) ||
+             (m_xop_q == XOP_TRANS && m_is_mem_q))) begin
+            exec_rnd_fire = 1'b1;
+            exec_rnd_tag  = (m_xop_q == XOP_FST) ? RT_USER_FST : RT_USER_RINT;
+            exec_rnd_fmt  = (m_xop_q == XOP_FST) ? m_fmt_q     : FMT_RINT;
+            exec_rnd_pc   = (m_xop_q == XOP_FST) ? fcw_q[9:8]  : PC_64;
+            exec_rnd_rc   = (m_xop_q == XOP_FSCALE) ? RC_RZ    : fcw_q[11:10];
+
+            exec_pre.sign = a_unsup ? 1'b1 : (use_b ? m_op_b_q[79] : m_op_a_q[79]);
+            if (m_de_q && m_xop_q == XOP_FST) begin
+                exec_pre.exp    = m_ea_q;
+                exec_pre.exc.de = 1'b1;
+            end else if (!use_b && any_nan_a) begin
+                exec_pre.is_nan = 1'b1;
+                exec_pre.exp    = 18'sd32767;
+                exec_pre.exc.ie = (cls_a == CLS_SNAN) || (cls_a == CLS_UNSUP);
+            end else if (cs == CLS_INF) begin
+                exec_pre.is_inf = 1'b1;
+            end else if (cs == CLS_ZERO) begin
+                exec_pre.is_zero = 1'b1;
+            end else begin
+                exec_pre.exp    = (cs == CLS_DENORM) ? 18'sd1 : {3'd0, use_b ? m_op_b_q[78:64] : m_op_a_q[78:64]};
+                exec_pre.exc.de = (cs == CLS_DENORM);
+            end
+        end else if (mst_q == M_FSCALE_GO) begin
+            exec_rnd_fire = 1'b1;
+            exec_rnd_tag  = RT_USER_REG;
+            exec_rnd_fmt  = FMT_EXT80;
+            exec_rnd_pc   = PC_64;
+            if (m_fsc_spec_q == 2'd3) begin
+                exec_pre.is_nan = 1'b1;
+                exec_pre.sign   = m_op_a_q[79];
+                exec_pre.exp    = {3'd0, m_op_a_q[78:64]};
+                exec_pre.exc.ie = m_fsc_ie_q;
+            end else if (m_fsc_spec_q == 2'd2) begin
+                exec_pre.is_inf = 1'b1; exec_pre.sign = m_fsc_sgn_q; exec_pre.exc.de = m_de_q;
+            end else if (m_fsc_spec_q == 2'd1) begin
+                exec_pre.is_zero = 1'b1; exec_pre.sign = m_fsc_sgn_q; exec_pre.exc.de = m_de_q;
+            end else begin
+                if (m_rint_ovf_q || (|m_op_b_q[63:17]) || (m_op_b_q[16] && (|m_op_b_q[15:0])))
+                    sc_i = m_rint_sgn_q ? -18'sd65536 : 18'sd65536;
+                else
+                    sc_i = m_rint_sgn_q ? -$signed({1'b0, m_op_b_q[16:0]}) : $signed({1'b0, m_op_b_q[16:0]});
+                exec_pre.sign   = m_op_a_q[79];
+                exec_pre.exp    = m_ea_q + sc_i;
+                exec_pre.exc.de = m_de_q;
+            end
+        end
+    end
+
+    // Pure-state 4:1 rnd_in mux into u_round
+    rnd_tag_e     rnd_req_tag;
+    logic [1:0]   rnd_src_sel;
+    always_comb begin
+        rnd_req_valid  = 1'b0;
+        rnd_req_tag    = RT_NONE;
+        rnd_pc         = fcw_q[9:8];
+        rnd_rc         = fcw_q[11:10];
+        rnd_fmt        = FMT_EXT80;
+        rnd_om_mask    = fcw_q[3];
+        rnd_um_mask    = fcw_q[4];
+        div_retire_req = 1'b0;
+
+        if ((mst_q == M_EXEC) || (mst_q == M_FSCALE_GO)) begin
+            rnd_src_sel = 2'd3;
+            if (exec_rnd_fire) begin
+                rnd_req_valid = 1'b1; rnd_req_tag = exec_rnd_tag;
+                rnd_fmt = exec_rnd_fmt; rnd_rc = exec_rnd_rc; rnd_pc = exec_rnd_pc;
+            end
+        end else if (mst_q == M_WAIT_TRANS) begin
+            rnd_pc = PC_64; rnd_rc = RC_RN; rnd_fmt = FMT_EXT80; rnd_om_mask = 1'b1; rnd_um_mask = 1'b1;
+            if (add_out_valid) begin
+                rnd_req_valid = 1'b1; rnd_req_tag = RT_TRANS_ADD; rnd_src_sel = 2'd0;
+            end else if (div_done_valid && div_res_is_int) begin
+                rnd_req_valid = 1'b1; rnd_req_tag = RT_TRANS_DIV; rnd_src_sel = 2'd2;
+            end else begin
+                rnd_src_sel   = 2'd1;
+                rnd_req_valid = mul_out_valid && !mul_is_raw_q;
+                rnd_req_tag   = RT_TRANS_MUL;
+            end
+        end else if (mst_q == M_WAIT_RND) begin
+            rnd_src_sel   = (m_xop_q == XOP_FMUL) ? 2'd1 : 2'd0;
+            rnd_req_valid = add_out_valid || mul_out_valid;
+            rnd_req_tag   = RT_USER_REG;
+        end else begin
+            rnd_src_sel = 2'd2;
+            rnd_pc      = div_res_pc;
+            rnd_rc      = div_res_rc;
+            if (div_done_valid && !div_res_is_int &&
+                (rnd_t0_q != RT_DIV_USER) && (rnd_t1_q != RT_DIV_USER) && (rnd_t2_q != RT_DIV_USER)) begin
+                rnd_req_valid  = 1'b1; rnd_req_tag = RT_DIV_USER;
+                div_retire_req = 1'b1;
+            end
+        end
+
+        case (rnd_src_sel)
+            2'd0:    rnd_in = add_out_pre;
+            2'd1:    rnd_in = mul_out_pre;
+            2'd2:    rnd_in = div_res_pre;
+            default: rnd_in = exec_pre;
+        endcase
+    end
+
+    assign div_done_ack   = ((mst_q == M_WAIT_TRANS) && div_done_valid && div_res_is_int) || div_retire_req;
+    assign t_add_done     = (rnd_t2_q == RT_TRANS_ADD);
+    assign t_raw_mul_done = (mst_q == M_WAIT_TRANS) && mul_out_valid && mul_is_raw_q;
+    assign t_mul_hi_done  = (mst_q == M_WAIT_TRANS) && (rnd_t2_q == RT_TRANS_MUL);
+    assign t_div_done     = (rnd_t2_q == RT_TRANS_DIV);
+
+    // Compact FRSTOR write decode & 16-bit slice enables for m_op_a_q[63:0]
+    logic       env_wr_is_reg, env_wr_hi32, env_hi16_to_s0, env_lo16_to_s1;
+    logic [2:0] env_wr_reg_idx;
+    logic [3:0] env_we16;
+
+    always_comb begin
+        env_wr_is_reg  = 1'b0; env_wr_hi32 = 1'b0; env_wr_reg_idx = 3'd0;
+        env_we16       = 4'b0000; env_hi16_to_s0 = 1'b0; env_lo16_to_s1 = 1'b0;
+        if (cmd.env_wr_valid) begin
+            if (cmd.env_mode_32) begin
+                case (cmd.env_idx)
+                    5'd7, 5'd12, 5'd17, 5'd22:  env_we16 = 4'b0011;
+                    5'd8, 5'd13, 5'd18, 5'd23:  env_we16 = 4'b1100;
+                    5'd9:  begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd0; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd14: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd2; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd19: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd4; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd24: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd6; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd10, 5'd15, 5'd20, 5'd25: begin env_we16 = 4'b0110; env_lo16_to_s1 = 1'b1; end
+                    5'd11: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd1; env_wr_hi32 = 1'b1; end
+                    5'd16: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd3; env_wr_hi32 = 1'b1; end
+                    5'd21: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd5; env_wr_hi32 = 1'b1; end
+                    5'd26: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd7; env_wr_hi32 = 1'b1; end
+                    default: ;
+                endcase
+            end else begin
+                case (cmd.env_idx)
+                    5'd3:                       begin env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd4, 5'd9, 5'd14, 5'd19:   begin env_we16 = 4'b0110; env_lo16_to_s1 = 1'b1; end
+                    5'd5:  begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd0; env_wr_hi32 = 1'b1; end
+                    5'd10: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd2; env_wr_hi32 = 1'b1; end
+                    5'd15: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd4; env_wr_hi32 = 1'b1; end
+                    5'd20: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd6; env_wr_hi32 = 1'b1; end
+                    5'd6, 5'd11, 5'd16, 5'd21:  env_we16 = 4'b0011;
+                    5'd7, 5'd12, 5'd17, 5'd22:  env_we16 = 4'b1100;
+                    5'd8:  begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd1; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd13: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd3; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd18: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd5; env_we16 = 4'b0001; env_hi16_to_s0 = 1'b1; end
+                    5'd23: begin env_wr_is_reg = 1'b1; env_wr_reg_idx = 3'd7; end
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    // FLD_CONST 4-bit RC adjustment on M10K trom_data (active only outside M_WAIT_TRANS)
+    always_comb begin
+        logic dn, up;
+        dn = (fcw_q[11:10] == RC_RD) || (fcw_q[11:10] == RC_RZ);
+        up = (fcw_q[11:10] == RC_RU);
+        fld_const_adj = trom_data;
+        if (mst_q != M_WAIT_TRANS) begin
+            if (m_const_q == 3'd1 && up)
+                fld_const_adj[3:0] = trom_data[3:0] + 4'd1;
+            else if ((m_const_q >= 3'd2 && m_const_q <= 3'd5) && dn)
+                fld_const_adj[3:0] = trom_data[3:0] - 4'd1;
+        end
+    end
+
+    // Combinational Regfile & Unit Control
+    logic        wb_valid_q, wb_mem_we_q, wb_gpr_we_q, wb_cc_we_q;
+    fpu_mem_sz_e wb_mem_sz_q;
+    logic [3:0]  wb_cc_q;
+    logic        fault_ud_q, fault_nm_q, fault_mf_q;
+
+    wire stk_is_masked_mem = (m_xop_q == XOP_FST && m_has_mem_q) ||
+                             (m_xop_q == XOP_FIST) ||
+                             (m_xop_q == XOP_TRANS && m_is_mem_q);
+
+    always_comb begin
+        mmx_req        = 1'b0;
+        u_add_req      = 1'b0;
+        u_add_sub      = 1'b0;
+        u_mul_req      = 1'b0;
+        u_div_req      = 1'b0;
+        u_div_sqrt     = 1'b0;
+        u_div_pop      = 1'b0;
+        u_div_dst      = m_dst_phys_q;
+        trans_req      = 1'b0;
+        trans_op       = m_trans_op_q;
+
+        rf_fninit      = cmd.fninit_rst;
+        rf_data_we     = 1'b0;
+        rf_data_phys   = m_dst_phys_q;
+        rf_empty_we    = 1'b0;
+        rf_empty_phys  = m_st0_phys_q;
+        rf_wr_indef    = 1'b0;
+        rf_wsel        = 2'd0;
+        rf_a_wsgn      = m_op_a_q[79];
+        rf_a_qbit      = 1'b0;
+        rf_wr_keep_tag = 1'b0;
+        rf_fxch_en     = 1'b0;
+        rf_fxch_a      = arch_st0;
+        rf_fxch_b      = (mst_q == M_IDLE) ? fast_rm_arch : m_rd_b_arch_q;
+        rf_fxch_st_b   = (mst_q == M_IDLE) ? c_rm         : m_rd_b_st_q;
+        rf_mmx_touch   = 1'b0;
+        rf_emms        = 1'b0;
+        rf_top_we      = 1'b0;
+        rf_top_wdata   = top_q;
+        rf_ftw_we      = 1'b0;
+        rf_ftw_wdata   = 16'hFFFF;
+        rf_rename_rst  = 1'b0;
+
+        if (cmd.env_wr_valid) begin
+            if (cmd.env_mode_32 && cmd.env_idx == 5'd1) begin
+                rf_top_we = 1'b1; rf_top_wdata = cmd.env_wdata[13:11]; rf_rename_rst = 1'b1;
+            end else if (cmd.env_mode_32 && cmd.env_idx == 5'd2) begin
+                rf_ftw_we = 1'b1; rf_ftw_wdata = cmd.env_wdata[15:0];  rf_rename_rst = 1'b1;
+            end else if (!cmd.env_mode_32 && cmd.env_idx == 5'd0) begin
+                rf_top_we = 1'b1; rf_top_wdata = cmd.env_wdata[29:27]; rf_rename_rst = 1'b1;
+            end else if (!cmd.env_mode_32 && cmd.env_idx == 5'd1) begin
+                rf_ftw_we = 1'b1; rf_ftw_wdata = cmd.env_wdata[15:0];  rf_rename_rst = 1'b1;
+            end else if (env_wr_is_reg) begin
+                rf_data_we = 1'b1; rf_wr_keep_tag = 1'b1; rf_data_phys = top_q + env_wr_reg_idx; rf_wsel = 2'd3;
+            end
+        end else if (cmd.env_rd_valid && fsave_pend_q && (cmd.env_idx == env_last_idx)) begin
+            rf_fninit = 1'b1;
+        end else if ((mst_q == M_WAIT_RND) && (rnd_t2_q == RT_USER_REG)) begin
+            rf_wsel = 2'd0;
+            if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q)) begin
+                rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+            end else begin
+                rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
+                if (m_pop_cnt_q == 2'd1) begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+            end
+        end else if ((mst_q == M_WAIT_RND) && (rnd_t2_q == RT_USER_FST)) begin
+            if (m_pop_cnt_q == 2'd1) begin
+                rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+            end
+        end else if ((mst_q == M_WAIT_RINT) && (rnd_t2_q == RT_USER_RINT)) begin
+            if (m_xop_q == XOP_FIST) begin
+                if (m_pop_cnt_q == 2'd1) begin
+                    rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                    rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                end
+            end else if ((m_xop_q == XOP_FRNDINT) && rnd_rint_ovf) begin
+                rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd0;
+            end else if (m_xop_q == XOP_TRANS) begin
+                trans_req = 1'b1; trans_op = 4'd11;
+            end
+        end else if (div_wb_now) begin
+            if (div_wb_pop2_q) begin
+                rf_empty_we = 1'b1; rf_empty_phys = div_wb_phys2_q;
+            end else begin
+                rf_data_we = 1'b1; rf_data_phys = div_wb_phys2_q; rf_wsel = 2'd0;
+            end
+        end else if (mst_q == M_DEC) begin
+            if (m_is_mmx_q) begin
+                if (mmx_dec_emms) rf_emms = 1'b1;
+            end else begin
+                case (dec_xop)
+                    XOP_FDECSTP: begin rf_top_we = 1'b1; rf_top_wdata = top_q - 3'd1; end
+                    XOP_FINCSTP: begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                    XOP_FFREE:   begin
+                        rf_empty_we = 1'b1; rf_empty_phys = phys_sti;
+                        if (dec_pop_cnt == 2'd1) begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                    end
+                    XOP_FNINIT:  rf_fninit = 1'b1;
+                    XOP_FNSAVE:  if (env_rd_saw_end_q) rf_fninit = 1'b1;
+                    default: ;
+                endcase
+            end
+        end else if (mst_q == M_EXEC) begin
+            if (m_stk_fault_q) begin
+                if (fcw_q[0]) begin
+                    rf_wr_indef = 1'b1;
+                    if (m_stk_ovf_q) begin
+                        rf_data_we = 1'b1; rf_data_phys = phys_push;
+                        rf_top_we  = 1'b1; rf_top_wdata = arch_push;
+                    end else if (m_xop_q == XOP_FXCH) begin
+                        rf_data_we   = 1'b1;
+                        rf_data_phys = m_stk_a_emp_q ? m_st0_phys_q : m_sti_phys_q;
+                        if (!(m_stk_a_emp_q && m_stk_b_emp_q)) begin
+                            rf_fxch_en = 1'b1;
+                        end
+                    end else if ((m_xop_q == XOP_FCOM) || (m_xop_q == XOP_FUCOM) || (m_xop_q == XOP_FTST)) begin
+                        if (m_pop_cnt_q != 2'd0) begin
+                            rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + {1'b0, m_pop_cnt_q};
+                        end
+                    end else if (m_xop_q == XOP_FST && m_has_mem_q && m_src_q == SRC_M80FP) begin
+                        rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                        rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                    end else if (!stk_is_masked_mem) begin
+                        if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q)) begin
+                            rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                        end else begin
+                            rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
+                            if (m_pop_cnt_q != 2'd0) begin
+                                rf_top_we = 1'b1; rf_top_wdata = top_q + {1'b0, m_pop_cnt_q};
+                            end
+                        end
+                    end
+                end
+            end else begin
+                case (m_xop_q)
+                    XOP_FXCH: begin
+                        rf_fxch_en = 1'b1;
+                    end
+                    XOP_FLD, XOP_FILD: begin
+                        rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd1;
+                        rf_top_we  = 1'b1; rf_top_wdata = top_q - 3'd1;
+                    end
+                    XOP_FLD_CONST: begin
+                        rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
+                        rf_top_we  = 1'b1; rf_top_wdata = top_q - 3'd1;
+                    end
+                    XOP_FCHS: begin
+                        rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3; rf_a_wsgn = ~m_op_a_q[79];
+                    end
+                    XOP_FABS: begin
+                        rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3; rf_a_wsgn = 1'b0;
+                    end
+                    XOP_FST: begin
+                        if (!m_has_mem_q) begin
+                            if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q)) begin
+                                rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                            end else begin
+                                rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
+                                if (m_pop_cnt_q == 2'd1) begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                            end
+                        end else if (m_src_q == SRC_M80FP) begin
+                            rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                        end
+                    end
+                    XOP_FRNDINT: begin
+                        if (m_de_q) begin
+                            rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd1;
+                        end else if (frnd_fast) begin
+                            rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
+                            rf_wr_indef = (cls_a == CLS_UNSUP); rf_wsel = 2'd3; rf_a_qbit = any_nan_a;
+                        end
+                    end
+                    XOP_FXTRACT: begin
+                        if (m_de_q) begin
+                            rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd1;
+                        end else if (any_nan_a) begin
+                            rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
+                            rf_wr_indef = (cls_a == CLS_UNSUP); rf_wsel = 2'd3; rf_a_qbit = 1'b1;
+                        end
+                    end
+                    XOP_FCOM, XOP_FUCOM: begin
+                        if (m_pop_cnt_q != 2'd0) begin
+                            rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + {1'b0, m_pop_cnt_q};
+                        end
+                    end
+                    XOP_FADD, XOP_FSUB, XOP_FSUBR: begin
+                        u_add_req = 1'b1; u_add_sub = (m_xop_q != XOP_FADD);
+                    end
+                    XOP_FMUL: if (m_de_q || !fmul_has_den) u_mul_req = 1'b1;
+                    XOP_FDIV, XOP_FDIVR, XOP_FSQRT: begin
+                        u_div_req  = 1'b1;
+                        u_div_sqrt = (m_xop_q == XOP_FSQRT);
+                        u_div_pop  = (m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q);
+                        if (m_pop_cnt_q == 2'd1) begin
+                            rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1;
+                            if (m_dst_phys_q != m_st0_phys_q) begin
+                                rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                            end
+                        end
+                    end
+                    XOP_TRANS: if (!m_is_mem_q) trans_req = 1'b1;
+                    default: ;
+                endcase
+            end
+        end else if ((mst_q == M_WAIT_TRANS) && trans_done) begin
+            if (!trans_no_write && !m_is_mem_q) begin
+                rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
+                if (m_is_push_q && (m_trans_op_q == 4'd10)) begin rf_top_we = 1'b1; rf_top_wdata = top_q - 3'd1; end
+                else if (m_pop_cnt_q == 2'd1)               begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+            end else if (m_is_mem_q && (m_pop_cnt_q == 2'd1)) begin
+                rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+            end
+        end else if (mst_q == M_PUSH2) begin
+            if (m_pop_on_done_q) begin
+                rf_empty_we = 1'b1; rf_empty_phys = m_dst_phys_q;
+            end else begin
+                rf_data_we  = 1'b1; rf_data_phys = phys_push;
+                rf_wsel     = (m_xop_q == XOP_FXTRACT) ? 2'd3 : 2'd1;
+                rf_top_we   = 1'b1; rf_top_wdata = arch_push;
+            end
+        end else if (mst_q == M_MMX_EXEC) begin
+            mmx_req = 1'b1;
+        end else if ((mst_q == M_MMX_MUL) && mmx_mul_valid_q) begin
+            rf_mmx_touch = 1'b1;
+            if (mmx_ex_wr_mm_q) begin
+                rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd2;
+            end
+        end else if (fast_fxch_go) begin
+            rf_fxch_en = 1'b1;
+        end else if ((mst_q == M_IDLE) && issue_now && fire_fast_div) begin
+            u_div_req  = 1'b1;
+            u_div_sqrt = is_fast_sqrt;
+            u_div_dst  = (is_fast_div && cmd.esc_op[2]) ? phys_fast_rm : phys_st0;
+            u_div_pop  = 1'b0;
+        end
+
+        case (rf_wsel)
+            2'd0:    rf_wr_data = rnd_fp80;
+            2'd1:    rf_wr_data = m_op_b_q;
+            2'd2:    rf_wr_data = {16'hFFFF, mmx_res};
+            default: rf_wr_data = cmd.env_wr_valid
+                                  ? (env_wr_hi32 ? {cmd.env_wdata, m_op_a_q[47:0]} : {cmd.env_wdata[15:0], m_op_a_q[63:0]})
+                                  : {rf_a_wsgn, m_op_a_q[78:63], rf_a_qbit ? 1'b1 : m_op_a_q[62], m_op_a_q[61:0]};
+        endcase
+    end
+
+    // Memory FP32 / FP64 unpack helpers (denormals unpack into 80-bit exp=0 format)
+    wire [7:0]  mem_e32   = m_op_b_q[30:23];
+    wire [22:0] mem_m32   = m_op_b_q[22:0];
+    wire        mem_den32 = (mem_e32 == 8'h00) && (mem_m32 != 23'd0);
+    wire [79:0] mem_cv32  = (mem_e32 == 8'h00) ? {m_op_b_q[31], 15'd0,    1'b0, mem_m32, 40'd0} :
+                            (mem_e32 == 8'hFF) ? {m_op_b_q[31], 15'h7FFF, 1'b1, mem_m32, 40'd0} :
+                                                 {m_op_b_q[31], {7'd0, mem_e32} + 15'd16256, 1'b1, mem_m32, 40'd0};
+
+    wire [10:0] mem_e64   = m_op_b_q[62:52];
+    wire [51:0] mem_m64   = m_op_b_q[51:0];
+    wire        mem_den64 = (mem_e64 == 11'h000) && (mem_m64 != 52'd0);
+    wire [79:0] mem_cv64  = (mem_e64 == 11'h000) ? {m_op_b_q[63], 15'd0,    1'b0, mem_m64, 11'd0} :
+                            (mem_e64 == 11'h7FF) ? {m_op_b_q[63], 15'h7FFF, 1'b1, mem_m64, 11'd0} :
+                                                   {m_op_b_q[63], {4'd0, mem_e64} + 15'd15360, 1'b1, mem_m64, 11'd0};
+
+    wire        dec_has_mem_conv = m_has_mem_q && (dec_xop == XOP_FILD ||
+                                   (dec_xop == XOP_FLD && dec_src != SRC_M80FP) ||
+                                   dec_xop == XOP_FADD || dec_xop == XOP_FSUB || dec_xop == XOP_FSUBR ||
+                                   dec_xop == XOP_FMUL || dec_xop == XOP_FDIV || dec_xop == XOP_FDIVR ||
+                                   dec_xop == XOP_FCOM);
+
+    wire signed [17:0] fxt_ue_w    = ((mst_q == M_NORM) ? norm_e_q : {3'd0, m_op_a_q[78:64]}) - 18'sd16383;
+    wire [17:0]        fxt_ue_mag18 = fxt_ue_w[17] ? (18'd0 - fxt_ue_w) : fxt_ue_w;
+
+    // In-place normalizer control on m_op_a_q[63:0] and m_op_b_q[63:0]
+    wire norm_on_a  = (nret_q == N_FMUL_A) || (nret_q == N_TMUL_A) ||
+                      (nret_q == N_FST_A)  || (nret_q == N_FSC_A)  || (nret_q == N_FXT_A);
+    wire norm_msb   = norm_on_a ? m_op_a_q[63] : m_op_b_q[63];
+    wire norm_tplo_u = (nret_q == N_TPLO) && (norm_e_q <= 18'sd1) && !m_op_b_q[63];
+    wire norm_done  = norm_msb || (norm_cnt_q == 6'd0) || norm_tplo_u;
+
+    // FIST range check on rnd_fp80 / neg64_out
+    logic        fist_oor;
+    logic [79:0] fist_wdata;
+    always_comb begin
+        case (m_mem_sz_q)
+            FPU_MEM_16: begin
+                fist_oor   = rnd_rint_ovf || (|rnd_fp80[63:16]) || (rnd_fp80[15] && (!rnd_fp80[79] || (|rnd_fp80[14:0])));
+                fist_wdata = fist_oor ? 80'h0000_0000_0000_0000_8000 : {64'd0, neg64_out[15:0]};
+            end
+            FPU_MEM_32: begin
+                fist_oor   = rnd_rint_ovf || (|rnd_fp80[63:32]) || (rnd_fp80[31] && (!rnd_fp80[79] || (|rnd_fp80[30:0])));
+                fist_wdata = fist_oor ? 80'h0000_0000_0000_8000_0000 : {48'd0, neg64_out[31:0]};
+            end
+            default: begin
+                fist_oor   = rnd_rint_ovf || (rnd_fp80[63] && (!rnd_fp80[79] || (|rnd_fp80[62:0])));
+                fist_wdata = fist_oor ? 80'h0000_8000_0000_0000_0000 : {16'd0, neg64_out};
+            end
+        endcase
+    end
+
+    // Factored 2-stage datapath muxes for m_op_a_q and m_op_b_q
+    logic        opa_hdr_we, opa_sig_we, opa_use_wb, opa_nan_indef, norm_exp_3fff;
+    logic [1:0]  opa_asel, opa_bsel;
+    logic        opb_hdr_we, opb_sig_we, opb_use_alt;
+    logic [1:0]  opb_asel, opb_bsel;
+    logic [79:0] opa_grp_a;
+    logic [79:0] opa_grp_b;
+    logic [79:0] opb_grp_a;
+    logic [79:0] opb_grp_b;
+    logic [79:0] opa_mux_d, opb_mux_d;
+
+    // Pure 1-LUT one-hot decode of opa_asel (zero cls_a_q or case-override fanout)
+    always_comb begin
+        if (mst_q == M_DEC)
+            opa_asel = 2'd1;
+        else if ((mst_q == M_NORM) && !norm_done)
+            opa_asel = 2'd2;
+        else if ((mst_q == M_EXEC) || (mst_q == M_NORM) || t_opa_nan)
+            opa_asel = 2'd3;
+        else
+            opa_asel = 2'd0;
+    end
+
+    always_comb begin
+        opa_hdr_we    = 1'b0;
+        opa_sig_we    = 1'b0;
+        opa_use_wb    = 1'b0;
+        opa_bsel      = 2'd0; // 0=dec_fbld_or_cwsw, 1=fist_wdata, 2=fst_32_64, 3=mmx_comb
+        opa_nan_indef = 1'b0;
+        norm_exp_3fff = 1'b0;
+
+        opb_hdr_we    = 1'b0;
+        opb_sig_we    = 1'b0;
+        opb_use_alt   = 1'b0;
+        opb_asel      = 2'd0; // 0=t_opb_wdata, 1=idle_cmd, 2=rf_rd_b, 3=shl1_or_norm_hdr
+        opb_bsel      = 2'd0; // 0=mem_cv32_64, 1=neg64_or_tplo, 2=fxt_ue_or_spec, 3=rint_res
+
+        if (mst_q == M_IDLE && !cmd.env_wr_valid) begin
+            opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_asel = 2'd1;
+        end
+
+        case (mst_q)
+            M_DEC: begin
+                if (m_is_mmx_q) begin
+                    if (!mmx_dec_emms) begin
+                        opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+                        if (!m_has_mem_q && (m_mmx_op_q != 8'h6E)) begin
+                            opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_asel = 2'd2;
+                        end
+                    end
+                end else if (|m_st_cwsw_q) begin
+                    opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_use_wb = 1'b1; opa_bsel = 2'd0;
+                end else begin
+                    opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+
+                    if (dec_has_mem_conv) begin
+                        opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1;
+                        opb_bsel   = ((dec_src == SRC_M32FP) || (dec_src == SRC_M64FP)) ? 2'd0 : 2'd1;
+                    end else if (!m_has_mem_q) begin
+                        opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_asel = 2'd2;
+                    end
+                end
+            end
+
+            M_NORM: begin
+                if (!norm_done) begin
+                    if (norm_on_a) opa_sig_we = 1'b1;
+                    else           begin opb_sig_we = 1'b1; opb_asel = 2'd3; end
+                end else begin
+                    case (nret_q)
+                        N_MEM_B, N_FXT_E, N_FRND: begin
+                            opb_hdr_we = 1'b1; opb_asel = 2'd3;
+                        end
+                        N_FXT_A: begin
+                            opa_hdr_we = 1'b1; norm_exp_3fff = 1'b1;
+                            opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1; opb_bsel = 2'd2;
+                        end
+                        default: ;
+                    endcase
+                end
+            end
+
+            M_PREP: begin
+                if (m_xop_q == XOP_FLD_CONST) begin
+                    opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+                end else if ((m_xop_q == XOP_TRANS) && (m_trans_op_q == 4'd10)) begin
+                    opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_use_wb = 1'b1; opa_bsel = 2'd0;
+                end
+            end
+
+            M_EXEC: begin
+                if (m_stk_fault_q) begin
+                    if (fcw_q[0] && stk_is_masked_mem) begin
+                        opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_nan_indef = 1'b1;
+                    end
+                end else begin
+                    case (m_xop_q)
+                        XOP_FMUL: if (!m_de_q) begin
+                            if (any_nan_a || any_nan_b) begin
+                                opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+                            end else if (((cls_a == CLS_ZERO) && (cls_b == CLS_INF)) ||
+                                         ((cls_a == CLS_INF)  && (cls_b == CLS_ZERO))) begin
+                                opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_nan_indef = 1'b1;
+                            end
+                        end
+                        XOP_FSCALE: begin
+                            if (any_nan_a || any_nan_b) begin
+                                opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+                            end else if (((cls_a == CLS_INF) && (cls_b == CLS_INF) && m_op_b_q[79]) ||
+                                         ((cls_a == CLS_ZERO) && (cls_b == CLS_INF) && !m_op_b_q[79])) begin
+                                opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_nan_indef = 1'b1;
+                            end
+                        end
+                        XOP_FXTRACT: if (!m_de_q) begin
+                            if (any_nan_a) begin
+                                opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+                            end else if (cls_a == CLS_ZERO || cls_a == CLS_INF) begin
+                                opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1; opb_bsel = 2'd2;
+                            end else if (cls_a != CLS_DENORM) begin
+                                opa_hdr_we = 1'b1; norm_exp_3fff = 1'b1;
+                                opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1; opb_bsel = 2'd2;
+                            end
+                        end
+                        default: ;
+                    endcase
+                end
+            end
+
+            M_WAIT_RINT: if (rnd_t2_q == RT_USER_RINT) begin
+                if (m_xop_q == XOP_FIST) begin
+                    opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_use_wb = 1'b1; opa_bsel = 2'd1;
+                end else if (m_xop_q == XOP_FSCALE) begin
+                    opb_sig_we = 1'b1; opb_use_alt = 1'b1; opb_bsel = 2'd3;
+                end else begin
+                    opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1; opb_bsel = 2'd3;
+                end
+            end
+
+            M_WAIT_RND: if (rnd_t2_q == RT_USER_FST) begin
+                opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_use_wb = 1'b1; opa_bsel = 2'd2;
+            end
+
+            M_WAIT_TRANS: begin
+                if (t_opa_nan) begin
+                    opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
+                end else begin
+                    opa_hdr_we = t_opa_hdr_we;
+                    opa_sig_we = t_opa_sig_we;
+                end
+
+                if (t_mul_hi_done && t_want_tplo) begin
+                    opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1; opb_bsel = 2'd1;
+                end else begin
+                    opb_hdr_we = t_opb_hdr_we;
+                    opb_sig_we = t_opb_sig_we;
+                    opb_asel   = 2'd0;
+                end
+            end
+
+            M_MMX_MUL: if (mmx_mul_valid_q && (mmx_ex_wr_mem_q || mmx_ex_wr_gpr_q)) begin
+                opa_hdr_we = 1'b1; opa_sig_we = 1'b1; opa_use_wb = 1'b1; opa_bsel = 2'd3;
+            end
+
+            default: ;
+        endcase
+
+        case (opa_asel)
+            2'd0:    opa_grp_a = (mst_q == M_PREP) ? fld_const_adj : t_wdata;
+            2'd1:    opa_grp_a = rf_rd_a_data;
+            2'd2:    opa_grp_a = {m_op_a_q[79:64], m_op_a_q[62:0], 1'b0};
+            default: opa_grp_a = {norm_exp_3fff ? {m_op_a_q[79], 15'h3FFF}
+                                                : (opa_nan_indef ? 16'hFFFF : nan_ab_val[79:64]),
+                                  opa_nan_indef ? 64'hC000_0000_0000_0000 : nan_ab_val[63:0]};
+        endcase
+
+        case (opa_bsel)
+            2'd0:    opa_grp_b = (mst_q == M_PREP) ? m_op_b_q :
+                                 {64'd0, m_st_cwsw_q[0] ? fcw_q : fsw_arch};
+            2'd1:    opa_grp_b = fist_wdata;
+            2'd2:    opa_grp_b = (m_fmt_q == FMT_SGL32) ? {48'd0, rnd_fp32} : {16'd0, rnd_fp64};
+            default: opa_grp_b = {16'd0, mmx_res};
+        endcase
+
+        opa_mux_d = opa_use_wb ? opa_grp_b : opa_grp_a;
+
+        case (opb_asel)
+            2'd0:    opb_grp_a = t_wdata;
+            2'd1:    opb_grp_a = (cmd.is_mmx && !cmd.has_mem) ? {48'd0, cmd.gpr_rdata} : cmd.mem_rdata;
+            2'd2:    opb_grp_a = rf_rd_b_data;
+            default: opb_grp_a = {m_op_b_q[79], m_op_b_q[63] ? norm_e_q[14:0] : 15'd0, m_op_b_q[62:0], 1'b0};
+        endcase
+
+        begin
+            logic signed [17:0] tplo_e;
+            logic               tplo_z;
+            tplo_e = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
+            tplo_z = (mst_q == M_WAIT_TRANS) && ((mul_spec_q != 2'd0) || (tplo_e <= 18'sd64));
+
+            case (opb_bsel)
+                2'd0: opb_grp_b = (dec_src == SRC_M32FP) ? mem_cv32 : mem_cv64;
+                2'd1: opb_grp_b = tplo_z ? FP80_POS_ZERO :
+                                  {(mst_q == M_WAIT_TRANS) ? (rnd_c1 ? ~mul_sign_q : mul_sign_q) : s64_mem_ext[63],
+                                   15'd0, neg64_out};
+                2'd2: begin
+                    if ((mst_q == M_EXEC) && (cls_a == CLS_ZERO || cls_a == CLS_INF))
+                        opb_grp_b = {(cls_a == CLS_ZERO), 15'h7FFF, 64'h8000_0000_0000_0000};
+                    else
+                        opb_grp_b = {fxt_ue_w[17], 15'd0, fxt_ue_mag18, 46'd0};
+                end
+                default: begin
+                    opb_grp_b = {rnd_fp80[79], 12'd0, rnd_fp80[79], rnd_rint_ovf, rnd_exc.pe, rnd_fp80[63:0]};
+                end
+            endcase
+        end
+
+        opb_mux_d = opb_use_alt ? opb_grp_b : opb_grp_a;
+    end
+
+    // Block 1: Reset-free datapath & decoded-metadata registers
+    always_ff @(posedge clk_cpu) begin
+        if (opa_hdr_we) m_op_a_q[79:64] <= opa_mux_d[79:64];
+        if (opa_sig_we) begin
+            m_op_a_q[63:0] <= opa_mux_d[63:0];
+        end else begin
+            if (env_we16[0]) m_op_a_q[15:0]  <= env_hi16_to_s0 ? cmd.env_wdata[31:16] : cmd.env_wdata[15:0];
+            if (env_we16[1]) m_op_a_q[31:16] <= env_lo16_to_s1 ? cmd.env_wdata[15:0]  : cmd.env_wdata[31:16];
+            if (env_we16[2]) m_op_a_q[47:32] <= env_lo16_to_s1 ? cmd.env_wdata[31:16] : cmd.env_wdata[15:0];
+            if (env_we16[3]) m_op_a_q[63:48] <= cmd.env_wdata[31:16];
+        end
+
+        if (opb_hdr_we) m_op_b_q[79:64] <= opb_mux_d[79:64];
+        if (opb_sig_we) m_op_b_q[63:0]  <= opb_mux_d[63:0];
+
+        cls_a_q        <= fp80_classify(m_op_a_q);
+        cls_b_q        <= fp80_classify(m_op_b_q);
+        mag_b_gt_a_q   <= mag_diff[79];
+        mag_a_eq_b_q   <= (m_op_a_q[78:0] == m_op_b_q[78:0]);
+        a_is_one_mag_q <= (m_op_a_q[78:0] == 79'h3FFF_8000000000000000);
+
+        div_wb_phys0_q <= div_res_dst_phys;
+        div_wb_phys1_q <= div_wb_phys0_q;
+        div_wb_phys2_q <= div_wb_phys1_q;
+        div_wb_pop0_q  <= div_res_do_pop;
+        div_wb_pop1_q  <= div_wb_pop0_q;
+        div_wb_pop2_q  <= div_wb_pop1_q;
+
+        if (fmul_fire_now) begin
+            mul_is_raw_q <= tmul_raw_fire;
+            mul_spec_q   <= 2'd0;
+            mul_exc_q    <= '0;
+            if (!tmul_raw_fire) begin
+                mul_exc_q.de <= (mst_q != M_WAIT_TRANS) && m_mem_de_q;
+                if (m_de_q) begin
+                    mul_sign_q   <= m_op_a_q[79] ^ m_op_b_q[79];
+                    mul_exp_q    <= m_ea_q + norm_e_q - 18'sd16383;
+                    mul_exc_q.de <= 1'b1;
+                end else if (any_nan_a || any_nan_b) begin
+                    mul_spec_q   <= 2'd3;
+                    mul_exc_q.ie <= nan_ab_ie;
+                end else if (((cls_a == CLS_ZERO) && (cls_b == CLS_INF)) || ((cls_a == CLS_INF) && (cls_b == CLS_ZERO))) begin
+                    mul_spec_q   <= 2'd3;
+                    mul_exc_q.ie <= 1'b1;
+                end else if ((cls_a == CLS_INF) || (cls_b == CLS_INF)) begin
+                    mul_spec_q   <= 2'd2;
+                    mul_sign_q   <= m_op_a_q[79] ^ m_op_b_q[79];
+                    mul_exc_q.de <= ((mst_q != M_WAIT_TRANS) && m_mem_de_q) || (cls_a == CLS_DENORM) || (cls_b == CLS_DENORM);
+                end else if ((cls_a == CLS_ZERO) || (cls_b == CLS_ZERO)) begin
+                    mul_spec_q   <= 2'd1;
+                    mul_sign_q   <= m_op_a_q[79] ^ m_op_b_q[79];
+                    mul_exc_q.de <= ((mst_q != M_WAIT_TRANS) && m_mem_de_q) || (cls_a == CLS_DENORM) || (cls_b == CLS_DENORM);
+                end else begin
+                    mul_sign_q <= m_op_a_q[79] ^ m_op_b_q[79];
+                    mul_exp_q  <= {3'd0, m_op_a_q[78:64]} + {3'd0, m_op_b_q[78:64]} - 18'sd16383;
+                end
+            end
+        end
+
+        pend_fip_q <= cmd.fip;
+        pend_fcs_q <= cmd.fcs;
+        pend_fdp_q <= cmd.fdp;
+        pend_fds_q <= cmd.fds;
+        pend_fop_q <= {cmd.esc_op, cmd.modrm};
+
+        if (u_div_req) div_active_phys_q <= u_div_dst;
+
+        if (mst_q == M_IDLE) begin
+            m_is_mmx_q     <= cmd.is_mmx;
+            m_has_mem_q    <= cmd.has_mem;
+            m_esc_op_q     <= cmd.esc_op;
+            m_modrm_q      <= cmd.modrm;
+            m_mmx_op_q     <= cmd.mmx_op;
+            m_mem_sz_q     <= cmd.mem_sz;
+            m_imm8_q       <= cmd.imm8;
+            m_rd_a_phys_q  <= cmd.is_mmx ? rename_tbl[idle_mmx_a] : phys_st0;
+            m_rd_b_phys_q  <= cmd.is_mmx ? rename_tbl[idle_mmx_b] : st_phys_tbl[idle_st_idx];
+            m_rd_b_arch_q  <= top_q + idle_st_idx;
+            m_rd_b_st_q    <= idle_st_idx;
+            m_st_cwsw_q[0] <= !cmd.is_mmx && cmd.has_mem && (cmd.esc_op == 3'd1) && (c_reg == 3'd7);
+            m_st_cwsw_q[1] <= !cmd.is_mmx && ((cmd.has_mem && (cmd.esc_op == 3'd5) && (c_reg == 3'd7)) ||
+                                              (!cmd.has_mem && (cmd.esc_op == 3'd7) && (cmd.modrm == 8'hE0)));
+        end
+
+        if (mst_q == M_DEC) begin
+            norm_cnt_q <= 6'd63;
+            if (m_is_mmx_q) begin
+                m_dst_phys_q <= rf_rd_a_phys;
+            end else begin
+                m_xop_q       <= dec_xop;
+                m_src_q       <= dec_src;
+                m_trans_op_q  <= dec_trans_op;
+                m_const_q     <= dec_const_sel;
+                m_st0_empty_q <= rf_rd_a_empty;
+                m_dst_phys_q  <= (dec_xop == XOP_TRANS && dec_trans_op == 4'd10) ? phys_push :
+                                 (dec_is_push && dec_xop != XOP_FXTRACT &&
+                                  !(dec_xop == XOP_TRANS && (dec_trans_op == 4'd2 || dec_trans_op == 4'd3)))
+                                 ? phys_push : (dec_dst_sti ? phys_sti : phys_st0);
+                m_st0_phys_q  <= phys_st0;
+                m_sti_phys_q  <= phys_sti;
+                m_pop_cnt_q   <= dec_pop_cnt;
+                m_is_push_q   <= dec_is_push;
+                m_is_mem_q    <= (dec_xop == XOP_TRANS && dec_trans_op == 4'd11);
+                m_stk_ovf_q   <= stack_ovf;
+                m_stk_a_emp_q <= rf_rd_a_empty;
+                m_stk_b_emp_q <= rf_rd_b_empty;
+
+                if (dec_xop == XOP_FST && m_has_mem_q && dec_src != SRC_M80FP) begin
+                    m_fmt_q    <= (dec_src == SRC_M32FP) ? FMT_SGL32 : FMT_DBL64;
+                    m_mem_sz_q <= (dec_src == SRC_M32FP) ? FPU_MEM_32 : FPU_MEM_64;
+                end else if (dec_xop == XOP_FIST) begin
+                    m_mem_sz_q <= (dec_src == SRC_M16INT) ? FPU_MEM_16 :
+                                  (dec_src == SRC_M32INT) ? FPU_MEM_32 : FPU_MEM_64;
+                end
+
+                if (dec_has_mem_conv) begin
+                    nret_q <= N_MEM_B;
+                    case (dec_src)
+                        SRC_M32FP: norm_e_q <= 18'sd16257;
+                        SRC_M64FP: norm_e_q <= 18'sd15361;
+                        default:   norm_e_q <= 18'sd16446;
+                    endcase
+                end
+            end
+        end else if (mst_q == M_NORM) begin
+            if (!norm_done) begin
+                norm_e_q   <= norm_e_q   - 18'sd1;
+                norm_cnt_q <= norm_cnt_q - 6'd1;
+            end else begin
+                norm_cnt_q <= 6'd63;
+                case (nret_q)
+                    N_FMUL_A, N_TMUL_A: begin
+                        m_ea_q <= norm_e_q;
+                        if (cls_b == CLS_DENORM) begin
+                            norm_e_q <= 18'sd1;
+                            nret_q   <= (nret_q == N_TMUL_A) ? N_TMUL_B : N_FMUL_B;
+                        end else begin
+                            norm_e_q <= {3'd0, m_op_b_q[78:64]};
+                        end
+                    end
+                    N_FST_A, N_FSC_A: m_ea_q <= norm_e_q;
+                    N_FXT_A: begin
+                        norm_e_q <= 18'sd16400;
+                        nret_q   <= N_FXT_E;
+                    end
+                    default: ;
+                endcase
+            end
+        end else if (mst_q == M_EXEC) begin
+            norm_cnt_q <= 6'd63;
+            if (m_stk_fault_q) begin
+                if (fcw_q[0]) begin
+                    if (m_xop_q == XOP_FXCH && m_stk_a_emp_q && m_stk_b_emp_q) begin
+                        m_stk_a_emp_q <= 1'b0;
+                    end else if (((m_xop_q == XOP_FCOM || m_xop_q == XOP_FUCOM) && m_pop_cnt_q == 2'd2) ||
+                                 (!m_stk_ovf_q && m_xop_q != XOP_FXCH && m_xop_q != XOP_FCOM && m_xop_q != XOP_FUCOM &&
+                                  m_xop_q != XOP_FTST && !stk_is_masked_mem && m_pop_cnt_q == 2'd1 && m_dst_phys_q != m_st0_phys_q)) begin
+                        m_dst_phys_q    <= (m_pop_cnt_q == 2'd2) ? m_sti_phys_q : m_st0_phys_q;
+                        m_pop_on_done_q <= 1'b1;
+                    end
+                end
+            end else begin
+                case (m_xop_q)
+                    XOP_FLD_CONST: m_pop_on_done_q <= 1'b0;
+                    XOP_FCOM, XOP_FUCOM: if (m_pop_cnt_q == 2'd2) begin
+                        m_dst_phys_q <= m_sti_phys_q; m_pop_on_done_q <= 1'b1;
+                    end
+                    XOP_FMUL: if (!m_de_q && fmul_has_den) begin
+                        norm_e_q <= 18'sd1;
+                        if (cls_a == CLS_DENORM) begin
+                            nret_q <= N_FMUL_A;
+                        end else begin
+                            m_ea_q <= {3'd0, m_op_a_q[78:64]};
+                            nret_q <= N_FMUL_B;
+                        end
+                    end
+                    XOP_FST: if (m_has_mem_q && (m_src_q != SRC_M80FP) && !m_de_q && (cls_a == CLS_DENORM)) begin
+                        norm_e_q <= 18'sd1; nret_q <= N_FST_A;
+                    end
+                    XOP_FSCALE: begin
+                        m_fsc_spec_q <= 2'd0; m_fsc_ie_q <= 1'b0; m_fsc_sgn_q <= m_op_a_q[79];
+                        if (any_nan_a || any_nan_b) begin
+                            m_fsc_spec_q <= 2'd3; m_fsc_ie_q <= nan_ab_ie;
+                        end else if (((cls_a == CLS_INF) && (cls_b == CLS_INF) && m_op_b_q[79]) ||
+                                     ((cls_a == CLS_ZERO) && (cls_b == CLS_INF) && !m_op_b_q[79])) begin
+                            m_fsc_spec_q <= 2'd3; m_fsc_ie_q <= 1'b1;
+                        end else if ((cls_a == CLS_ZERO) || ((cls_b == CLS_INF) && m_op_b_q[79])) begin
+                            m_fsc_spec_q <= 2'd1;
+                        end else if ((cls_a == CLS_INF) || ((cls_b == CLS_INF) && !m_op_b_q[79])) begin
+                            m_fsc_spec_q <= 2'd2;
+                        end else begin
+                            m_ea_q <= {3'd0, m_op_a_q[78:64]};
+                        end
+                    end
+                    XOP_FXTRACT: begin
+                        if (m_de_q || any_nan_a) begin
+                            m_pop_on_done_q <= 1'b0;
+                        end else if (cls_a == CLS_DENORM) begin
+                            norm_e_q <= 18'sd1; nret_q <= N_FXT_A;
+                        end else if (cls_a != CLS_ZERO && cls_a != CLS_INF) begin
+                            norm_e_q <= 18'sd16400; nret_q <= N_FXT_E;
+                        end
+                    end
+                    default: ;
+                endcase
+            end
+        end else if ((mst_q == M_WAIT_RINT) && (rnd_t2_q == RT_USER_RINT)) begin
+            norm_cnt_q   <= 6'd63;
+            m_rint_sgn_q <= rnd_fp80[79];
+            m_rint_ovf_q <= rnd_rint_ovf;
+            if ((m_xop_q == XOP_FRNDINT) && !rnd_rint_ovf) begin
+                norm_e_q <= 18'sd16446; nret_q <= N_FRND;
+            end else if ((m_xop_q == XOP_FSCALE) && (cls_a == CLS_DENORM)) begin
+                norm_e_q <= 18'sd1; nret_q <= N_FSC_A;
+            end
+        end else if ((mst_q == M_WAIT_RND) && (rnd_t2_q == RT_USER_REG)) begin
+            if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) begin
+                m_dst_phys_q <= m_st0_phys_q; m_pop_on_done_q <= 1'b1;
+            end
+        end else if (mst_q == M_WAIT_TRANS) begin
+            norm_cnt_q <= 6'd63;
+            if ((t_mul_req && !t_mul_raw) && fmul_has_den) begin
+                norm_e_q <= 18'sd1;
+                if (cls_a == CLS_DENORM) begin
+                    nret_q <= N_TMUL_A;
+                end else begin
+                    m_ea_q <= {3'd0, m_op_a_q[78:64]};
+                    nret_q <= N_TMUL_B;
+                end
+            end else if (t_mul_hi_done && t_want_tplo) begin
+                logic signed [17:0] e_eff;
+                e_eff    = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
+                norm_e_q <= e_eff - 18'sd64;
+                nret_q   <= N_TPLO;
+            end else if (trans_done && !m_is_mem_q) begin
+                if (trans_has_res1 && !trans_no_write) begin
+                    m_pop_on_done_q <= 1'b0;
+                end else if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q) && !trans_no_write) begin
+                    m_dst_phys_q <= m_st0_phys_q; m_pop_on_done_q <= 1'b1;
+                end
+            end
+        end else if (mst_q == M_PUSH2) begin
+            m_pop_on_done_q <= 1'b0;
+        end
+    end
+
+    // Shared FCOM / FUCOM / FTST / FXAM condition code computation (reuses mag_b_gt_a & mag_a_eq_b)
+    logic [3:0] fxam_cc, fcom_cc;
+    logic       fcom_ie, fcom_de;
+    always_comb begin
+        if (m_st0_empty_q) fxam_cc = {1'b1, 1'b0, m_op_a_q[79], 1'b1};
+        else case (cls_a)
+            CLS_QNAN, CLS_SNAN: fxam_cc = {1'b0, 1'b0, m_op_a_q[79], 1'b1};
+            CLS_NORMAL:         fxam_cc = {1'b0, 1'b1, m_op_a_q[79], 1'b0};
+            CLS_INF:            fxam_cc = {1'b0, 1'b1, m_op_a_q[79], 1'b1};
+            CLS_ZERO:           fxam_cc = {1'b1, 1'b0, m_op_a_q[79], 1'b0};
+            CLS_DENORM:         fxam_cc = {1'b1, 1'b1, m_op_a_q[79], 1'b0};
+            default:            fxam_cc = {1'b0, 1'b0, m_op_a_q[79], 1'b0};
+        endcase
+
+        fcom_ie = 1'b0; fcom_de = 1'b0;
+        if (m_xop_q == XOP_FTST) begin
+            if (any_nan_a) begin
+                fcom_cc = 4'b1101; fcom_ie = 1'b1;
+            end else if (cls_a == CLS_ZERO) begin
+                fcom_cc = 4'b1000;
+            end else begin
+                fcom_de = (cls_a == CLS_DENORM);
+                fcom_cc = m_op_a_q[79] ? 4'b0001 : 4'b0000;
+            end
+        end else if (any_nan_a || any_nan_b) begin
+            fcom_cc = 4'b1101;
+            fcom_ie = (m_xop_q != XOP_FUCOM) || (cls_a == CLS_SNAN) || (cls_b == CLS_SNAN) ||
+                      (cls_a == CLS_UNSUP) || (cls_b == CLS_UNSUP);
+        end else begin
+            fcom_de = (cls_a == CLS_DENORM) || (cls_b == CLS_DENORM);
+            if ((cls_a == CLS_ZERO) && (cls_b == CLS_ZERO)) fcom_cc = 4'b1000;
+            else if (m_op_a_q[79] != m_op_b_q[79])          fcom_cc = m_op_a_q[79] ? 4'b0001 : 4'b0000;
+            else if (mag_a_eq_b)                            fcom_cc = 4'b1000;
+            else                                            fcom_cc = (mag_b_gt_a ^ m_op_a_q[79]) ? 4'b0001 : 4'b0000;
+        end
+    end
+
+    // Block 2: Single SCLR Architectural x87 State (rst || rf_fninit)
+    wire arch_rst = rst || rf_fninit;
+    always_ff @(posedge clk_cpu) begin
+        if (arch_rst) begin
+            fcw_q            <= 16'h037F;
+            fsw_exc_q        <= 7'd0;
+            fsw_cc_q         <= 4'd0;
+            fip_q            <= 32'd0;
+            fcs_q            <= 16'd0;
+            fdp_q            <= 32'd0;
+            fds_q            <= 16'd0;
+            fop_q            <= 11'd0;
+            fsave_pend_q     <= 1'b0;
+            fstenv_pend_q    <= 1'b0;
+            env_rd_saw_end_q <= 1'b0;
+            env_rd_saw_env_q <= 1'b0;
+        end else begin
+            if (cmd.env_rd_valid) begin
+                if (cmd.env_idx == env_last_idx)    env_rd_saw_end_q <= 1'b1;
+                if (cmd.env_idx == env_hdr_last_idx) begin
+                    if (fstenv_pend_q) begin fcw_q[5:0] <= 6'h3F; fstenv_pend_q <= 1'b0; env_rd_saw_env_q <= 1'b0; end
+                    else env_rd_saw_env_q <= 1'b1;
+                end
+            end
+
+            if (cmd.env_wr_valid) begin
+                if (cmd.env_mode_32) begin
+                    case (cmd.env_idx)
+                        5'd0: fcw_q <= {3'b000, cmd.env_wdata[12:8], 2'b01, cmd.env_wdata[5:0]};
+                        5'd1: begin fsw_exc_q <= cmd.env_wdata[6:0]; fsw_cc_q <= {cmd.env_wdata[14], cmd.env_wdata[10:8]}; end
+                        5'd3: if (cmd.env_prot_mode) fip_q <= cmd.env_wdata; else fip_q[15:0] <= cmd.env_wdata[15:0];
+                        5'd4: if (cmd.env_prot_mode) begin fcs_q <= cmd.env_wdata[15:0]; fop_q <= cmd.env_wdata[26:16]; end
+                              else begin fop_q <= cmd.env_wdata[10:0]; fip_q[31:16] <= cmd.env_wdata[27:12]; end
+                        5'd5: if (cmd.env_prot_mode) fdp_q <= cmd.env_wdata; else fdp_q[15:0] <= cmd.env_wdata[15:0];
+                        5'd6: if (cmd.env_prot_mode) fds_q <= cmd.env_wdata[15:0]; else fdp_q[31:16] <= cmd.env_wdata[27:12];
+                        default: ;
+                    endcase
+                end else begin
+                    case (cmd.env_idx)
+                        5'd0: begin
+                            fcw_q     <= {3'b000, cmd.env_wdata[12:8], 2'b01, cmd.env_wdata[5:0]};
+                            fsw_exc_q <= cmd.env_wdata[22:16]; fsw_cc_q <= {cmd.env_wdata[30], cmd.env_wdata[26:24]};
+                        end
+                        5'd1: fip_q[15:0] <= cmd.env_wdata[31:16];
+                        5'd2: begin
+                            fdp_q[15:0] <= cmd.env_wdata[31:16];
+                            if (cmd.env_prot_mode) fcs_q <= cmd.env_wdata[15:0];
+                            else begin fop_q <= cmd.env_wdata[10:0]; fip_q[19:16] <= cmd.env_wdata[15:12]; end
+                        end
+                        5'd3: if (cmd.env_prot_mode) fds_q <= cmd.env_wdata[15:0]; else fdp_q[19:16] <= cmd.env_wdata[15:12];
+                        default: ;
+                    endcase
+                end
+            end
+
+            if (!cmd.flush) begin
+                if (!cmd.env_wr_valid && pend_ptr_we_q) begin
+                    fip_q <= pend_fip_q; fcs_q <= pend_fcs_q;
+                    fdp_q <= pend_fdp_q; fds_q <= pend_fds_q;
+                    fop_q <= pend_fop_q;
+                end
+
+                if (div_wb_now) begin
+                    fsw_exc_q[5:0] <= fsw_exc_q[5:0] | rnd_exc;
+                    fsw_cc_q[1]    <= rnd_c1;
+                end
+
+                case (mst_q)
+                    M_IDLE: if (issue_now && !cmd.is_fwait && fire_fast_fxch) begin
+                        fsw_cc_q[1] <= 1'b0;
+                    end
+
+                    M_DEC: if (!m_is_mmx_q && !(stack_ovf || stack_unf)) begin
+                        case (dec_xop)
+                            XOP_FDECSTP, XOP_FINCSTP: fsw_cc_q[1] <= 1'b0;
+                            XOP_FLDCW:   fcw_q <= {3'b000, m_op_b_q[12:8], 2'b01, m_op_b_q[5:0]};
+                            XOP_FNCLEX:  fsw_exc_q <= 7'd0;
+                            XOP_FNSTENV: if (env_rd_saw_env_q) begin fcw_q[5:0] <= 6'h3F; env_rd_saw_env_q <= 1'b0; end
+                                         else fstenv_pend_q <= 1'b1;
+                            XOP_FNSAVE:  fsave_pend_q <= 1'b1;
+                            default: ;
+                        endcase
+                    end
+
+                    M_EXEC: begin
+                        if (m_stk_fault_q) begin
+                            fsw_exc_q[0] <= 1'b1; fsw_exc_q[6] <= 1'b1; fsw_cc_q[1] <= m_stk_ovf_q;
+                            if ((m_xop_q == XOP_FCOM) || (m_xop_q == XOP_FUCOM) || (m_xop_q == XOP_FTST)) begin
+                                fsw_cc_q <= 4'b1101;
+                            end
+                        end else begin
+                            case (m_xop_q)
+                                XOP_FXCH, XOP_FLD_CONST, XOP_FCHS, XOP_FABS: fsw_cc_q[1] <= 1'b0;
+                                XOP_FLD, XOP_FILD: begin
+                                    if (m_mem_de_q) fsw_exc_q[1] <= 1'b1;
+                                    if ((m_xop_q == XOP_FLD) && (m_src_q != SRC_REG) && (m_src_q != SRC_M80FP) && (cls_b == CLS_SNAN))
+                                        fsw_exc_q[0] <= 1'b1;
+                                    fsw_cc_q[1] <= 1'b0;
+                                end
+                                XOP_FST: if (!m_has_mem_q || (m_src_q == SRC_M80FP)) fsw_cc_q[1] <= 1'b0;
+                                XOP_FXAM: fsw_cc_q <= fxam_cc;
+                                XOP_FCOM, XOP_FUCOM, XOP_FTST: begin
+                                    fsw_cc_q     <= fcom_cc;
+                                    fsw_exc_q[0] <= fsw_exc_q[0] | fcom_ie;
+                                    fsw_exc_q[1] <= fsw_exc_q[1] | fcom_de | m_mem_de_q;
+                                end
+                                XOP_FADD, XOP_FSUB, XOP_FSUBR,
+                                XOP_FDIV, XOP_FDIVR, XOP_FSQRT: if (m_mem_de_q) fsw_exc_q[1] <= 1'b1;
+                                XOP_FMUL: if (m_de_q || m_mem_de_q) fsw_exc_q[1] <= 1'b1;
+                                XOP_FRNDINT: if (!m_de_q && frnd_fast) begin
+                                    fsw_cc_q[1] <= 1'b0;
+                                    if ((cls_a == CLS_SNAN) || (cls_a == CLS_UNSUP)) fsw_exc_q[0] <= 1'b1;
+                                end
+                                XOP_FXTRACT: if (!m_de_q) begin
+                                    fsw_cc_q[1] <= 1'b0;
+                                    if (any_nan_a && ((cls_a == CLS_SNAN) || (cls_a == CLS_UNSUP))) fsw_exc_q[0] <= 1'b1;
+                                    else if (cls_a == CLS_ZERO)   fsw_exc_q[2] <= 1'b1;
+                                    else if (cls_a == CLS_DENORM) fsw_exc_q[1] <= 1'b1;
+                                end
+                                default: ;
+                            endcase
+                        end
+                    end
+
+                    M_WAIT_RINT: if (rnd_t2_q == RT_USER_RINT) begin
+                        if (m_xop_q == XOP_FIST) begin
+                            if (fist_oor) begin fsw_exc_q[0] <= 1'b1; fsw_cc_q[1] <= 1'b0; end
+                            else          begin fsw_exc_q[5] <= fsw_exc_q[5] | rnd_exc.pe; fsw_cc_q[1] <= rnd_c1; end
+                        end else if (m_xop_q == XOP_FRNDINT) begin
+                            if (cls_a == CLS_DENORM) fsw_exc_q[1] <= 1'b1;
+                            fsw_exc_q[5] <= fsw_exc_q[5] | rnd_exc.pe;
+                            fsw_cc_q[1]  <= rnd_c1;
+                        end
+                    end
+
+                    M_WAIT_RND: if ((rnd_t2_q == RT_USER_REG) || (rnd_t2_q == RT_USER_FST)) begin
+                        fsw_exc_q[5:0] <= fsw_exc_q[5:0] | rnd_exc;
+                        fsw_cc_q[1]    <= rnd_c1;
+                    end
+
+                    M_WAIT_TRANS: if (trans_done) begin
+                        fsw_exc_q[5:0] <= fsw_exc_q[5:0] | trans_exc;
+                        if (trans_cc_we) fsw_cc_q <= trans_cc_val;
+                    end
+
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    // Block 3: Single SCLR Pipeline FSM & Handshake Control (rst || cmd.fninit_rst || cmd.flush)
+    wire pipe_rst = rst || cmd.fninit_rst || cmd.flush;
+    always_ff @(posedge clk_cpu) begin
+        if (pipe_rst) begin
+            mst_q         <= M_IDLE;
+            rnd_t0_q      <= RT_NONE;
+            rnd_t1_q      <= RT_NONE;
+            rnd_t2_q      <= RT_NONE;
+            tmul_pend_q   <= 1'b0;
+            tp_done_q     <= 1'b0;
+            m_stk_fault_q <= 1'b0;
+            m_de_q        <= 1'b0;
+            m_mem_de_q    <= 1'b0;
+            wb_valid_q    <= 1'b0;
+            wb_mem_we_q   <= 1'b0;
+            wb_gpr_we_q   <= 1'b0;
+            wb_cc_we_q    <= 1'b0;
+            wb_mem_sz_q   <= FPU_MEM_32;
+            wb_cc_q       <= 4'd0;
+            fault_ud_q    <= 1'b0;
+            fault_nm_q    <= 1'b0;
+            fault_mf_q    <= 1'b0;
+            pend_ptr_we_q <= 1'b0;
+        end else begin
+            wb_valid_q    <= 1'b0;
+            wb_mem_we_q   <= 1'b0;
+            wb_gpr_we_q   <= 1'b0;
+            wb_cc_we_q    <= 1'b0;
+            fault_ud_q    <= 1'b0;
+            fault_nm_q    <= 1'b0;
+            fault_mf_q    <= 1'b0;
+            tp_done_q     <= 1'b0;
+            pend_ptr_we_q <= (mst_q == M_IDLE) && issue_now && !cmd.is_fwait && !cmd.is_mmx && !cmd_is_ctrl;
+
+            rnd_t0_q <= rnd_req_valid ? rnd_req_tag : RT_NONE;
+            rnd_t1_q <= rnd_t0_q;
+            rnd_t2_q <= rnd_t1_q;
+
+            if ((mst_q == M_IDLE) && cmd.valid && (cmd_fault_ud || cmd_fault_nm || cmd_fault_mf)) begin
+                fault_ud_q <= cmd_fault_ud;
+                fault_nm_q <= cmd_fault_nm;
+                fault_mf_q <= cmd_fault_mf;
+            end
+
+            if (div_wb_now && (mst_q == M_IDLE) && !(issue_now && !cmd.is_fwait && !fire_fast_fxch)) wb_valid_q <= 1'b1;
+
+            case (mst_q)
+                M_IDLE: if (issue_now) begin
+                    if (cmd.is_fwait || fire_fast_fxch) wb_valid_q <= 1'b1;
+                    else if (!fire_fast_div)            mst_q      <= M_DEC;
+                end
+
+                M_DEC: begin
+                    m_de_q     <= 1'b0;
+                    m_mem_de_q <= 1'b0;
+                    if (m_is_mmx_q) begin
+                        if (mmx_dec_emms) begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                        else                    mst_q      <= M_MMX_EXEC;
+                    end else if (stack_ovf || stack_unf) begin
+                        m_stk_fault_q <= 1'b1;
+                        mst_q         <= M_EXEC;
+                    end else begin
+                        m_stk_fault_q <= 1'b0;
+                        if (dec_has_mem_conv) begin
+                            case (dec_src)
+                                SRC_M32FP: if (mem_den32) begin m_mem_de_q <= 1'b1; mst_q <= M_NORM; end else mst_q <= M_PREP;
+                                SRC_M64FP: if (mem_den64) begin m_mem_de_q <= 1'b1; mst_q <= M_NORM; end else mst_q <= M_PREP;
+                                default:   mst_q <= M_NORM;
+                            endcase
+                        end else begin
+                            case (dec_xop)
+                                XOP_NOP, XOP_FFREE, XOP_FLDENV, XOP_FRSTOR,
+                                XOP_FDECSTP, XOP_FINCSTP, XOP_FLDCW, XOP_FNCLEX,
+                                XOP_FNINIT, XOP_FNSTENV, XOP_FNSAVE: begin
+                                    wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                end
+                                XOP_FNSTCW, XOP_FNSTSW_M: begin
+                                    wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_16; mst_q <= M_IDLE;
+                                end
+                                XOP_FNSTSW_AX: begin
+                                    wb_valid_q <= 1'b1; wb_gpr_we_q <= 1'b1; mst_q <= M_IDLE;
+                                end
+                                default: mst_q <= M_PREP;
+                            endcase
+                        end
+                    end
+                end
+
+                M_PREP: mst_q <= M_EXEC;
+
+                M_NORM: if (norm_done) begin
+                    case (nret_q)
+                        N_MEM_B: mst_q <= M_PREP;
+                        N_FMUL_A, N_TMUL_A: if (cls_b != CLS_DENORM) begin
+                            m_de_q <= 1'b1; mst_q <= (nret_q == N_TMUL_A) ? M_WAIT_TRANS : M_EXEC;
+                        end
+                        N_FMUL_B, N_TMUL_B: begin
+                            m_de_q <= 1'b1; mst_q <= (nret_q == N_TMUL_B) ? M_WAIT_TRANS : M_EXEC;
+                        end
+                        N_FST_A, N_FXT_E, N_FRND: begin m_de_q <= 1'b1; mst_q <= M_PREP; end
+                        N_FSC_A: begin m_de_q <= 1'b1; mst_q <= M_FSCALE_GO; end
+                        N_FXT_A: ;
+                        N_TPLO:  begin tp_done_q <= 1'b1; mst_q <= M_WAIT_TRANS; end
+                        default: mst_q <= M_IDLE;
+                    endcase
+                end
+
+                M_EXEC: begin
+                    if (m_stk_fault_q) begin
+                        m_stk_fault_q <= 1'b0;
+                        if ((m_xop_q == XOP_FCOM) || (m_xop_q == XOP_FUCOM) || (m_xop_q == XOP_FTST)) begin
+                            wb_cc_we_q <= 1'b1; wb_cc_q <= 4'b1101;
+                            if (fcw_q[0] && (m_pop_cnt_q == 2'd2)) mst_q <= M_PUSH2;
+                            else begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                        end else if (fcw_q[0]) begin
+                            if (m_xop_q == XOP_FXCH && m_stk_a_emp_q && m_stk_b_emp_q) begin
+                                m_stk_fault_q <= 1'b1;
+                            end else if (stk_is_masked_mem) begin
+                                if (m_xop_q == XOP_FST && m_src_q == SRC_M80FP) begin
+                                    wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_80; mst_q <= M_IDLE;
+                                end
+                            end else if (!m_stk_ovf_q && (m_xop_q != XOP_FXCH) &&
+                                         (m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) begin
+                                mst_q <= M_PUSH2;
+                            end else begin
+                                wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                            end
+                        end else begin
+                            wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                        end
+                    end else begin
+                        case (m_xop_q)
+                            XOP_FXCH, XOP_FLD, XOP_FILD, XOP_FLD_CONST, XOP_FCHS, XOP_FABS: begin
+                                wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                            end
+                            XOP_FXAM: begin
+                                wb_cc_we_q <= 1'b1; wb_cc_q <= fxam_cc; wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                            end
+                            XOP_FCOM, XOP_FUCOM, XOP_FTST: begin
+                                wb_cc_we_q <= 1'b1; wb_cc_q <= fcom_cc;
+                                if (m_pop_cnt_q == 2'd2) mst_q <= M_PUSH2;
+                                else begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                            end
+                            XOP_FADD, XOP_FSUB, XOP_FSUBR: mst_q <= M_WAIT_RND;
+                            XOP_FMUL: mst_q <= (!m_de_q && fmul_has_den) ? M_NORM : M_WAIT_RND;
+                            XOP_FDIV, XOP_FDIVR, XOP_FSQRT: mst_q <= M_IDLE;
+                            XOP_FST: begin
+                                if (!m_has_mem_q) begin
+                                    wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                end else if (m_src_q == SRC_M80FP) begin
+                                    wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_80; mst_q <= M_IDLE;
+                                end else begin
+                                    mst_q <= (!m_de_q && (cls_a == CLS_DENORM)) ? M_NORM : M_WAIT_RND;
+                                end
+                            end
+                            XOP_FSCALE: begin
+                                if (any_nan_a || any_nan_b || cls_a == CLS_INF || cls_b == CLS_INF || cls_a == CLS_ZERO) begin
+                                    if (!(any_nan_a || any_nan_b) &&
+                                        !(((cls_a == CLS_INF) && (cls_b == CLS_INF) && m_op_b_q[79]) ||
+                                          ((cls_a == CLS_ZERO) && (cls_b == CLS_INF) && !m_op_b_q[79]))) begin
+                                        m_de_q <= (cls_b == CLS_DENORM);
+                                    end
+                                    mst_q <= M_FSCALE_GO;
+                                end else begin
+                                    m_de_q <= (cls_b == CLS_DENORM);
+                                    mst_q  <= M_WAIT_RINT;
+                                end
+                            end
+                            XOP_FIST:  mst_q <= M_WAIT_RINT;
+                            XOP_TRANS: begin m_de_q <= 1'b0; mst_q <= m_is_mem_q ? M_WAIT_RINT : M_WAIT_TRANS; end
+                            XOP_FRNDINT: begin
+                                if (m_de_q || frnd_fast) begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                                else                           mst_q      <= M_WAIT_RINT;
+                            end
+                            XOP_FXTRACT: begin
+                                if (m_de_q || any_nan_a)                mst_q  <= M_PUSH2;
+                                else if (cls_a == CLS_ZERO || cls_a == CLS_INF) m_de_q <= 1'b1;
+                                else                                    mst_q  <= M_NORM;
+                            end
+                            default: begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                        endcase
+                    end
+                end
+
+                M_WAIT_RINT: if (rnd_t2_q == RT_USER_RINT) begin
+                    if (m_xop_q == XOP_FIST) begin
+                        wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= m_mem_sz_q; mst_q <= M_IDLE;
+                    end else if (m_xop_q == XOP_FRNDINT) begin
+                        if (rnd_rint_ovf) begin
+                            wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                        end else begin
+                            mst_q <= M_NORM;
+                        end
+                    end else if (m_xop_q == XOP_FSCALE) begin
+                        mst_q <= (cls_a == CLS_DENORM) ? M_NORM : M_FSCALE_GO;
+                    end else begin
+                        m_de_q <= 1'b0; mst_q <= M_WAIT_TRANS;
+                    end
+                end
+
+                M_FSCALE_GO: mst_q <= M_WAIT_RND;
+
+                M_WAIT_RND: begin
+                    if (rnd_t2_q == RT_USER_REG) begin
+                        if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) mst_q <= M_PUSH2;
+                        else begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                    end else if (rnd_t2_q == RT_USER_FST) begin
+                        wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= m_mem_sz_q; mst_q <= M_IDLE;
+                    end
+                end
+
+                M_WAIT_TRANS: begin
+                    if ((t_mul_req && !t_mul_raw) && fmul_has_den) begin
+                        tmul_pend_q <= 1'b1; mst_q <= M_NORM;
+                    end else if (tmul_pend_q && m_de_q) begin
+                        tmul_pend_q <= 1'b0; m_de_q <= 1'b0;
+                    end
+
+                    if (t_mul_hi_done && t_want_tplo) begin
+                        logic signed [17:0] e_eff;
+                        e_eff = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
+                        if ((mul_spec_q != 2'd0) || (e_eff <= 18'sd64) || neg64_out[63])
+                            tp_done_q <= 1'b1;
+                        else
+                            mst_q <= M_NORM;
+                    end
+
+                    if (trans_done) begin
+                        if (trans_cc_we) begin wb_cc_we_q <= 1'b1; wb_cc_q <= trans_cc_val; end
+                        if (m_is_mem_q) begin
+                            wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_80; mst_q <= M_IDLE;
+                        end else if (trans_has_res1 && !trans_no_write) begin
+                            mst_q <= M_PUSH2;
+                        end else if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q) && !trans_no_write) begin
+                            mst_q <= M_PUSH2;
+                        end else begin
+                            wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                        end
+                    end
+                end
+
+                M_PUSH2: begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+
+                M_MMX_EXEC: mst_q <= M_MMX_MUL;
+
+                M_MMX_MUL: if (mmx_mul_valid_q) begin
+                    wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                    if (mmx_ex_wr_mem_q) begin
+                        wb_mem_we_q <= 1'b1; wb_mem_sz_q <= mmx_ex_sz64_q ? FPU_MEM_64 : FPU_MEM_32;
+                    end else if (mmx_ex_wr_gpr_q) begin
+                        wb_gpr_we_q <= 1'b1;
+                    end
+                end
+
+                default: mst_q <= M_IDLE;
+            endcase
+        end
+    end
+
+    // Output Response Struct
+    always_comb begin
+        rsp              = fpu_rsp_idle();
+        rsp.ready        = can_accept;
+        rsp.busy         = main_busy || div_user_busy || trans_busy;
+        rsp.fwait_stall  = ((mst_q == M_IDLE) && cmd.valid && cmd.is_fwait && div_user_busy) ||
+                           (main_busy && cmd.valid && cmd.is_fwait) || cmd_ignne_stall;
+        rsp.wb_valid     = wb_valid_q;
+        rsp.wb_mem_we    = wb_mem_we_q;
+        rsp.wb_mem_sz    = wb_mem_sz_q;
+        rsp.wb_wdata     = m_op_a_q;
+        rsp.wb_gpr_we    = wb_gpr_we_q;
+        rsp.wb_gpr_wdata = m_op_a_q[31:0];
+        rsp.wb_cc_we     = wb_cc_we_q;
+        rsp.wb_c3c2c1c0  = wb_cc_q;
+        rsp.env_rdata    = env_rdata_comb;
+        rsp.ferr_n       = ~fsw_es;
+        rsp.fault_ud     = fault_ud_q;
+        rsp.fault_nm     = fault_nm_q;
+        rsp.fault_mf     = fault_mf_q;
     end
 
 endmodule

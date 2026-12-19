@@ -43,6 +43,8 @@ localparam CONF_STR = {
     "O[2:1],Audio Card,AWE32,GUS,Both,Off;",
     "O[6:4],Memory,256MB,128MB,64MB,32MB,16MB;",
     "O[3],Chipset ID,430TX (7100),440FX (1237);",
+    "O[7],PCI Ratio,2:1 (40 MHz),3:1 (26.7 MHz);",
+    "O[12:10],Ethernet Link,Shared (eth0),Off,Dedicated (eth1),MACVLAN,TAP;",
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
     "-;",
@@ -67,8 +69,8 @@ pll_sys pll_sys_inst (
 );
 
 pll_aud pll_aud_inst (
-    .refclk   (CLK_50M),
-    .rst      (1'b0),
+    .refclk   (clk_cpu),
+    .rst      (~pll_sys_locked),
     .outclk_0 (clk_aud),
     .outclk_1 (clk_sdram),
     .outclk_2 (sdram_clk_pin),
@@ -255,7 +257,7 @@ pentium_pc_top u_pentium_pc (
     .clk_sdram     (clk_sdram),
     .clk_vga       (clk_vga),
     .rst           (sys_rst),
-    .cfg_pci_div3  (1'b0),
+    .cfg_pci_div3  (status[7]),
     .cfg_id_440fx  (status[3]),
     .cfg_ram_sz    (status[6:4]),
     .aud_mode      (aud_mode_e'(status[2:1])),
@@ -321,17 +323,18 @@ pentium_pc_top u_pentium_pc (
 
 assign SDRAM_DQ = sdram_dq_oe ? sdram_dq_o : 16'hZZZZ;
 
-logic [15:0] aud_l_meta1, aud_l_meta2;
-logic [15:0] aud_r_meta1, aud_r_meta2;
-wire signed [15:0] spkr_s16 = pc_spkr_out ? 16'sd2048 : -16'sd2048;
-always_ff @(posedge CLK_AUDIO) begin
-    aud_l_meta1 <= soc_pcm.left[23:8]  + aux_pcm_l + (pc_spkr_out ? spkr_s16 : 16'sd0);
-    aud_l_meta2 <= aud_l_meta1;
-    aud_r_meta1 <= soc_pcm.right[23:8] + aux_pcm_r + (pc_spkr_out ? spkr_s16 : 16'sd0);
-    aud_r_meta2 <= aud_r_meta1;
-end
-assign AUDIO_L  = aud_l_meta2;
-assign AUDIO_R  = aud_r_meta2;
+audio_out_resampler u_audio_out_resampler (
+    .clk_aud     (clk_aud),
+    .clk_cpu     (clk_cpu),
+    .clk_audio   (CLK_AUDIO),
+    .rst         (sys_rst),
+    .soc_pcm     (soc_pcm),
+    .pc_spkr_out (pc_spkr_out),
+    .aux_pcm_l   (aux_pcm_l),
+    .aux_pcm_r   (aux_pcm_r),
+    .audio_l     (AUDIO_L),
+    .audio_r     (AUDIO_R)
+);
 assign LED_USER = port80_post[0];
 
 endmodule

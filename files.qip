@@ -1,4 +1,5 @@
 set_global_assignment -name SDC_FILE PentiumPC.sdc
+set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
 
 # Frozen SystemVerilog interface contract packages (PLLs included via sys/pll_q17.qip -> rtl/pll.qip)
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/ddr3_map_pkg.sv
@@ -16,18 +17,44 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/cache/l2_cache.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/p55c_fpu_mmx.sv
 
 # Track P1C: Intel 430TX Northbridge & PIIX4 Southbridge
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/chipset_bios_flash.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_pic_pit.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_dma_8237.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_rtc_spd.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_acpi_smb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_ide_bm.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/chipset_430tx_piix4.sv
 
 # Track P1D: Winbond W83977TF Super I/O & legacy ISA peripherals
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/sio_fifo_m10k.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/fdc_82077aa.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/lpt_ieee1284.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/uart_16550a.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/kbc_8042.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/mpu401_game_lm78.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/superio_w83977tf.sv
 
 # Track P1E: Matrox Millennium MGA-2064W & TI TVP3026 RAMDAC
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_00_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_vga_dac.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_scanout.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_storm.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_top.sv
 
 # Track P1F: AWE32 + GUS GF1 audio subsystem & GPIO SDRAM controller
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/aud_sdram_ctrl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/sb16_awe_pnp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/sb16_dsp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/ymf262_opl3.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/emu8000_lut.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/emu8000.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/gus_gf1_lut.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/gus_gf1.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/audio_subsys.sv
 
-# Track P2B: Realtek RTL8029AS PCI NIC & top-level SoC
+# Track P2B: Realtek RTL8029AS PCI NIC, DDR3 arbiter, audio resampler & top-level SoC
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/rtl8029_pci.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/ddr3_burst_arb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/audio_out_resampler.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pentium_pc_top.sv
 set_global_assignment -name SYSTEMVERILOG_FILE PentiumPC.sv

@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 bender
+#
+# Track P2B full-motherboard integrated Verilator simulation rules.
+
+P2B_BUILD := build/p2b
+P2B_BIN   := $(P2B_BUILD)/Vtb_motherboard_wrap
+
+P2B_SV := \
+	$(ROOT)/rtl/pkg/ddr3_map_pkg.sv \
+	$(ROOT)/rtl/pkg/p55c_fpu_mmx_pkg.sv \
+	$(ROOT)/rtl/pkg/host_bus_pkg.sv \
+	$(ROOT)/rtl/pkg/pci_pkg.sv \
+	$(ROOT)/rtl/pkg/isa_pkg.sv \
+	$(ROOT)/rtl/pkg/aud_sdram_pkg.sv \
+	$(ROOT)/rtl/cpu/p55c_core.sv \
+	$(ROOT)/rtl/cache/l2_cache.sv \
+	$(ROOT)/rtl/fpu/p55c_fpu_mmx.sv \
+	$(ROOT)/rtl/chipset/chipset_bios_flash.sv \
+	$(ROOT)/rtl/chipset/piix4_pic_pit.sv \
+	$(ROOT)/rtl/chipset/piix4_dma_8237.sv \
+	$(ROOT)/rtl/chipset/piix4_rtc_spd.sv \
+	$(ROOT)/rtl/chipset/piix4_acpi_smb.sv \
+	$(ROOT)/rtl/chipset/piix4_ide_bm.sv \
+	$(ROOT)/rtl/chipset/chipset_430tx_piix4.sv \
+	$(ROOT)/rtl/isa/sio_fifo_m10k.sv \
+	$(ROOT)/rtl/isa/fdc_82077aa.sv \
+	$(ROOT)/rtl/isa/lpt_ieee1284.sv \
+	$(ROOT)/rtl/isa/uart_16550a.sv \
+	$(ROOT)/rtl/isa/kbc_8042.sv \
+	$(ROOT)/rtl/isa/mpu401_game_lm78.sv \
+	$(ROOT)/rtl/isa/superio_w83977tf.sv \
+	$(ROOT)/rtl/video/mga2064w_00_pkg.sv \
+	$(ROOT)/rtl/video/mga2064w_vga_dac.sv \
+	$(ROOT)/rtl/video/mga2064w_scanout.sv \
+	$(ROOT)/rtl/video/mga2064w_storm.sv \
+	$(ROOT)/rtl/video/mga2064w_top.sv \
+	$(ROOT)/rtl/audio/aud_sdram_ctrl.sv \
+	$(ROOT)/rtl/audio/sb16_awe_pnp.sv \
+	$(ROOT)/rtl/audio/sb16_dsp.sv \
+	$(ROOT)/rtl/audio/ymf262_opl3.sv \
+	$(ROOT)/rtl/audio/emu8000_lut.sv \
+	$(ROOT)/rtl/audio/emu8000.sv \
+	$(ROOT)/rtl/audio/gus_gf1_lut.sv \
+	$(ROOT)/rtl/audio/gus_gf1.sv \
+	$(ROOT)/rtl/audio/audio_subsys.sv \
+	$(ROOT)/rtl/net/rtl8029_pci.sv \
+	$(ROOT)/rtl/net/ddr3_burst_arb.sv \
+	$(ROOT)/rtl/net/audio_out_resampler.sv \
+	$(ROOT)/rtl/pentium_pc_top.sv \
+	p2b/tb_motherboard_wrap.sv
+
+.PHONY: test-p2b
+
+$(P2B_BIN): $(P2B_SV) p2b/tb_motherboard_soc.cpp
+	@mkdir -p $(P2B_BUILD) /tmp/pentium_shots
+	$(VERILATOR) --cc --exe --build -j 0 -O3 \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		--x-assign 0 --x-initial 0 \
+		--Mdir $(P2B_BUILD) --top-module tb_motherboard_wrap \
+		$(P2B_SV) p2b/tb_motherboard_soc.cpp
+
+test-p2b: $(P2B_BIN)
+	@mkdir -p /tmp/pentium_shots
+	./$(P2B_BIN)

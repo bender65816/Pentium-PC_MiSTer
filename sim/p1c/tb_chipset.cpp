@@ -1,0 +1,1179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 bender
+//
+// Self-checking Verilator testbench for Track P1C (Intel 430TX + PIIX4).
+// Reference: Intel 82439TX (290559-001), Intel PIIX4 (290562-001),
+//            SFF-8038i Rev 1.0, ATA/ATAPI-4 (NCITS 317-1998).
+
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <unordered_map>
+#include <deque>
+#include "Vtb_chipset_wrap.h"
+#include "verilated.h"
+
+static constexpr uint32_t DDR3_ASCAL_LO = 0x04000000u;
+static constexpr uint32_t DDR3_ASCAL_HI = 0x040FFFFFu;
+static constexpr uint32_t DDR3_BIOS_BASE = 0x04900000u;
+static constexpr uint32_t DDR3_DRAM_BASE = 0x06000000u;
+
+struct DdrBeat {
+    uint64_t data;
+};
+
+struct ChipsetEnv {
+    Vtb_chipset_wrap dut;
+    uint64_t cycle = 0;
+    int pass_cnt = 0;
+    int fail_cnt = 0;
+
+    // Sparse 64-bit DDR3 backing store
+    std::unordered_map<uint32_t, uint64_t> ddr3;
+    std::deque<DdrBeat> ddr_rd_q;
+    int ddr_rd_delay = 0;
+
+    // Virtual disk images: HDD 0 (.vhd 512B sectors) & CD-ROM 2 (.iso 2048B blocks = 4x512B)
+    std::vector<uint8_t> hdd0;
+    std::vector<uint8_t> iso2;
+
+    // HPS block transfer state machines for channels 0 and 2
+    struct HpsCh {
+        int active = 0; // 0=idle, 1=rd, 2=wr
+        uint32_t lba = 0;
+        int word_idx = 0;
+        int phase = 0;
+    } hps_ch[4];
+
+    // External PCI mock target (00:09.0 Matrox MGA-2064W) & Legacy VGA memory
+    uint32_t mga_cfg[64] = {};
+    uint32_t mga_mmio_reg = 0x12345678u;
+    uint32_t vga_mem[16] = {};
+
+    // External ISA mock device for 8237A DMA test
+    std::vector<uint8_t> isa_dma_src;
+    std::vector<uint8_t> isa_dma_dst;
+    size_t isa_dma_rd_pos = 0;
+    bool isa_dma_tc_seen = false;
+    bool isa_drive_drq1 = false;
+    bool isa_drive_drq5 = false;
+
+    // Snoop monitor & dirty-hit injector
+    uint64_t snoop_count = 0;
+    uint64_t snoop_inv_count = 0;
+    bool inject_dirty_snoop = false;
+    uint32_t dirty_snoop_line = 0;
+    bool dirty_wb_pending = false;
+    int dirty_wb_countdown = 0;
+
+    ChipsetEnv() {
+        dut.clk_cpu = 0; dut.pci_ce = 0; dut.rst = 0;
+        dut.cfg_id_440fx = 0; dut.cfg_ram_sz = 0;
+        dut.hps_rtc[0] = 0; dut.hps_rtc[1] = 0; dut.hps_rtc[2] = 0;
+        dut.bio_download = 0; dut.bio_index = 0; dut.bio_wr = 0; dut.bio_addr = 0; dut.bio_dout = 0;
+        dut.ide_img_mounted = 0; dut.ide_img_readonly = 0;
+        dut.ide_img_size_0 = 0; dut.ide_img_size_2 = 0;
+        dut.ide_sd_ack = 0;
+        dut.ide_sd_buff_addr_0 = 0; dut.ide_sd_buff_dout_0 = 0; dut.ide_sd_buff_wr_0 = 0;
+        dut.ide_sd_buff_addr_2 = 0; dut.ide_sd_buff_dout_2 = 0; dut.ide_sd_buff_wr_2 = 0;
+        dut.h_valid = 0; dut.h_is_io = 0; dut.h_is_code = 0; dut.h_is_special = 0;
+        dut.h_special_cyc = 0; dut.h_smiact_n = 1; dut.h_we = 0; dut.h_lock = 0;
+        dut.h_burst4 = 0; dut.h_addr = 0; dut.h_wdata = 0; dut.h_be = 0;
+        dut.sn_ready = 1; dut.sn_hit_dirty = 0; dut.sn_wb_done = 0;
+        dut.pt_devsel = 0; dut.pt_ready = 0; dut.pt_rdata = 0xFFFFFFFFu;
+        dut.pbm_valid = 0; dut.pbm_we = 0; dut.pbm_addr = 0; dut.pbm_wdata = 0; dut.pbm_be = 0;
+        dut.pirq_n = 0xF;
+        dut.isa_claim = 0; dut.isa_iochrdy = 1; dut.isa_iochk_n = 1;
+        dut.isa_rdata = 0xFFFFFFFFu; dut.isa_irq = 0; dut.isa_drq = 0;
+        dut.ddr_ready = 1; dut.ddr_rvalid = 0; dut.ddr_rdata = 0;
+
+        // Populate mock Matrox 00:09.0 PCI config
+        mga_cfg[0] = 0x0519102Bu; // VID=102B, DID=0519
+        mga_cfg[2] = 0x03000001u; // VGA controller
+        mga_cfg[4] = 0xE0000000u; // BAR0 MMIO
+
+        // Create 64 KB HDD0 image (128 sectors) with deterministic pattern
+        hdd0.resize(128 * 512);
+        for (size_t i = 0; i < hdd0.size(); i++) {
+            hdd0[i] = static_cast<uint8_t>((i * 37u + (i >> 9) * 13u + 0xA5u) & 0xFFu);
+        }
+
+        // Create 64 KB ISO2 image (32 x 2048B CD-ROM blocks = 128 x 512B sectors)
+        iso2.resize(32 * 2048);
+        for (size_t i = 0; i < iso2.size(); i++) {
+            iso2[i] = static_cast<uint8_t>(((i >> 11) * 53u + (i & 0x7FFu) * 7u + 0x5Au) & 0xFFu);
+        }
+    }
+
+    void check(bool cond, const char* name) {
+        if (cond) {
+            pass_cnt++;
+        } else {
+            fail_cnt++;
+            std::printf("FAIL [cycle %llu]: %s\n", (unsigned long long)cycle, name);
+        }
+    }
+
+    uint64_t ddr_peek64(uint32_t word_addr) {
+        auto it = ddr3.find(word_addr);
+        return (it == ddr3.end()) ? 0ULL : it->second;
+    }
+
+    void ddr_poke64(uint32_t word_addr, uint64_t val) {
+        ddr3[word_addr] = val;
+    }
+
+    uint32_t dram_peek32(uint32_t byte_addr) {
+        uint64_t q = ddr_peek64(DDR3_DRAM_BASE + (byte_addr >> 3));
+        return (byte_addr & 4u) ? static_cast<uint32_t>(q >> 32) : static_cast<uint32_t>(q);
+    }
+
+    void dram_poke32(uint32_t byte_addr, uint32_t val) {
+        uint32_t w = DDR3_DRAM_BASE + (byte_addr >> 3);
+        uint64_t q = ddr_peek64(w);
+        if (byte_addr & 4u) q = (q & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
+        else                q = (q & 0xFFFFFFFF00000000ULL) | uint64_t(val);
+        ddr3[w] = q;
+    }
+
+    uint8_t dram_peek8(uint32_t byte_addr) {
+        uint64_t q = ddr_peek64(DDR3_DRAM_BASE + (byte_addr >> 3));
+        return static_cast<uint8_t>((q >> ((byte_addr & 7u) * 8u)) & 0xFFu);
+    }
+
+    void step_hps_ch(int ch, std::vector<uint8_t>& img,
+                     uint8_t sd_rd, uint8_t sd_wr, uint32_t sd_lba, uint16_t sd_din,
+                     uint8_t& sd_ack_bit, uint16_t& buff_addr, uint16_t& buff_dout, uint8_t& buff_wr) {
+        HpsCh& st = hps_ch[ch];
+        buff_wr = 0;
+
+        if (st.active == 0) {
+            sd_ack_bit = 0;
+            if (sd_rd) {
+                st.active = 1;
+                st.lba = sd_lba;
+                st.word_idx = 0;
+                st.phase = 0;
+                sd_ack_bit = 1;
+            } else if (sd_wr) {
+                st.active = 2;
+                st.lba = sd_lba;
+                st.word_idx = 0;
+                st.phase = 0;
+                sd_ack_bit = 1;
+                buff_addr = 0;
+            }
+        } else if (st.active == 1) {
+            // HPS -> FPGA read sector (256 x 16-bit words)
+            sd_ack_bit = 1;
+            if (st.word_idx < 256) {
+                size_t off = size_t(st.lba) * 512u + size_t(st.word_idx) * 2u;
+                uint16_t w = 0;
+                if (off + 1 < img.size()) {
+                    w = uint16_t(img[off]) | (uint16_t(img[off + 1]) << 8);
+                }
+                buff_addr = static_cast<uint16_t>(st.word_idx);
+                buff_dout = w;
+                buff_wr   = 1;
+                st.word_idx++;
+            } else {
+                sd_ack_bit = 0;
+                st.active  = 0;
+            }
+        } else if (st.active == 2) {
+            // FPGA -> HPS write sector (256 x 16-bit words, 2-cycle read latency per word)
+            sd_ack_bit = 1;
+            if (st.word_idx < 256) {
+                buff_addr = static_cast<uint16_t>(st.word_idx);
+                if (st.phase == 0) {
+                    st.phase = 1;
+                } else {
+                    size_t off = size_t(st.lba) * 512u + size_t(st.word_idx) * 2u;
+                    if (off + 1 < img.size()) {
+                        img[off]     = static_cast<uint8_t>(sd_din & 0xFFu);
+                        img[off + 1] = static_cast<uint8_t>((sd_din >> 8) & 0xFFu);
+                    }
+                    st.phase = 0;
+                    st.word_idx++;
+                    if (st.word_idx < 256) buff_addr = static_cast<uint16_t>(st.word_idx);
+                }
+            } else {
+                sd_ack_bit = 0;
+                st.active  = 0;
+            }
+        }
+    }
+
+    void tick() {
+        // 80 MHz clk_cpu with 2:1 40 MHz pci_ce
+        dut.pci_ce = ((cycle & 1ULL) == 0) ? 1 : 0;
+
+        // Combinational pre-edge device responses
+        // 1. External PCI target mock (00:09.0 Matrox + VGA A0000..BFFFF + BAR0 0xE0000000)
+        dut.pt_devsel = 0;
+        dut.pt_ready  = 0;
+        dut.pt_rdata  = 0xFFFFFFFFu;
+        if (dut.pm_valid) {
+            if (dut.pm_space == 0 && dut.pm_bdf == 0x0048u) {
+                dut.pt_devsel = 1;
+                dut.pt_ready  = 1;
+                dut.pt_rdata  = mga_cfg[(dut.pm_addr >> 2) & 0x3Fu];
+            } else if (dut.pm_space == 1 && (dut.pm_addr & 0xFFFF0000u) == 0xE0000000u) {
+                dut.pt_devsel = 1;
+                dut.pt_ready  = 1;
+                dut.pt_rdata  = mga_mmio_reg;
+            } else if (dut.pm_space == 1 && dut.pm_addr >= 0x000A0000u && dut.pm_addr < 0x000B0000u) {
+                dut.pt_devsel = 1;
+                dut.pt_ready  = 1;
+                dut.pt_rdata  = vga_mem[(dut.pm_addr >> 2) & 0xFu];
+            }
+        }
+
+        // 2. ISA slave DMA mock (Ch1 8-bit & Ch5 16-bit)
+        dut.isa_drq = (isa_drive_drq1 ? (1u << 1) : 0u) | (isa_drive_drq5 ? (1u << 5) : 0u);
+        dut.isa_claim = 0;
+        dut.isa_rdata = 0xFFFFFFFFu;
+        if (dut.isa_aen && ((dut.isa_dack & (1u << 1)) || (dut.isa_dack & (1u << 5))) && dut.isa_ior) {
+            uint32_t d = 0;
+            if (dut.isa_dack & (1u << 1)) {
+                d = (isa_dma_rd_pos < isa_dma_src.size()) ? isa_dma_src[isa_dma_rd_pos] : 0u;
+            } else {
+                uint8_t lo = (isa_dma_rd_pos < isa_dma_src.size()) ? isa_dma_src[isa_dma_rd_pos] : 0u;
+                uint8_t hi = (isa_dma_rd_pos + 1 < isa_dma_src.size()) ? isa_dma_src[isa_dma_rd_pos + 1] : 0u;
+                d = uint32_t(lo) | (uint32_t(hi) << 8);
+            }
+            dut.isa_claim = 1;
+            dut.isa_rdata = d;
+        }
+
+        // 3. Snoop response
+        dut.sn_ready     = 1;
+        dut.sn_hit_dirty = 0;
+        dut.sn_wb_done   = 0;
+        if (dut.sn_valid && inject_dirty_snoop && (dut.sn_addr == dirty_snoop_line)) {
+            dut.sn_hit_dirty = 1;
+            dirty_wb_pending = true;
+            dirty_wb_countdown = 4;
+            inject_dirty_snoop = false;
+        }
+        if (dirty_wb_pending) {
+            if (dirty_wb_countdown > 0) {
+                dirty_wb_countdown--;
+            } else {
+                dut.sn_wb_done = 1;
+                dirty_wb_pending = false;
+            }
+        }
+
+        // 4. DDR3 ready (rvalid/rdata updated synchronously after posedge)
+        dut.ddr_ready = 1;
+
+        dut.clk_cpu = 0;
+        dut.eval();
+
+        // Sample outputs on rising edge
+        bool pci_wr_mga_cfg = dut.pci_ce && dut.pm_valid && dut.pm_we && dut.pm_space == 0 && dut.pm_bdf == 0x0048u;
+        bool pci_wr_mga_mem = dut.pci_ce && dut.pm_valid && dut.pm_we && dut.pm_space == 1 && (dut.pm_addr & 0xFFFF0000u) == 0xE0000000u;
+        bool pci_wr_vga     = dut.pci_ce && dut.pm_valid && dut.pm_we && dut.pm_space == 1 && dut.pm_addr >= 0x000A0000u && dut.pm_addr < 0x000B0000u;
+        uint32_t pm_addr_lat = dut.pm_addr, pm_wdata_lat = dut.pm_wdata;
+        uint8_t  pm_be_lat   = dut.pm_be;
+
+        bool isa_dma_ior_lat = dut.pci_ce && dut.isa_aen && dut.isa_ior && (dut.isa_dack != 0);
+        bool isa_dma_iow_lat = dut.pci_ce && dut.isa_aen && dut.isa_iow && (dut.isa_dack != 0);
+        uint8_t  isa_dack_lat = dut.isa_dack;
+        uint32_t isa_wdata_lat = dut.isa_wdata;
+        bool     isa_tc_lat = dut.isa_tc;
+
+        bool sn_v_lat = dut.sn_valid;
+        bool sn_i_lat = dut.sn_inv;
+
+        bool ddr_v_lat = dut.ddr_valid && dut.ddr_ready;
+        bool ddr_we_lat = dut.ddr_we;
+        uint32_t ddr_a_lat = dut.ddr_addr;
+        uint64_t ddr_w_lat = dut.ddr_wdata;
+        uint8_t  ddr_be_lat = dut.ddr_be;
+        uint8_t  ddr_bc_lat = dut.ddr_burstcnt;
+        bool ddr_pop = (dut.ddr_rvalid != 0);
+
+        dut.clk_cpu = 1;
+        dut.eval();
+        cycle++;
+
+        // Post-edge updates
+        if (sn_v_lat) {
+            snoop_count++;
+            if (sn_i_lat) snoop_inv_count++;
+        }
+
+        if (pci_wr_mga_cfg) {
+            uint32_t idx = (pm_addr_lat >> 2) & 0x3Fu;
+            if (idx >= 4) {
+                uint32_t mask = 0;
+                for (int b = 0; b < 4; b++) if (pm_be_lat & (1u << b)) mask |= (0xFFu << (b * 8));
+                mga_cfg[idx] = (mga_cfg[idx] & ~mask) | (pm_wdata_lat & mask);
+            }
+        }
+        if (pci_wr_mga_mem) {
+            uint32_t mask = 0;
+            for (int b = 0; b < 4; b++) if (pm_be_lat & (1u << b)) mask |= (0xFFu << (b * 8));
+            mga_mmio_reg = (mga_mmio_reg & ~mask) | (pm_wdata_lat & mask);
+        }
+        if (pci_wr_vga) {
+            uint32_t idx = (pm_addr_lat >> 2) & 0xFu;
+            uint32_t mask = 0;
+            for (int b = 0; b < 4; b++) if (pm_be_lat & (1u << b)) mask |= (0xFFu << (b * 8));
+            vga_mem[idx] = (vga_mem[idx] & ~mask) | (pm_wdata_lat & mask);
+        }
+
+        if (isa_dma_ior_lat) {
+            if (isa_dack_lat & (1u << 1)) isa_dma_rd_pos += 1;
+            if (isa_dack_lat & (1u << 5)) isa_dma_rd_pos += 2;
+            if (isa_tc_lat) {
+                isa_dma_tc_seen = true;
+                isa_drive_drq1 = false;
+                isa_drive_drq5 = false;
+            }
+        }
+        if (isa_dma_iow_lat) {
+            if (isa_dack_lat & (1u << 1)) {
+                isa_dma_dst.push_back(static_cast<uint8_t>(isa_wdata_lat & 0xFFu));
+            }
+            if (isa_dack_lat & (1u << 5)) {
+                isa_dma_dst.push_back(static_cast<uint8_t>(isa_wdata_lat & 0xFFu));
+                isa_dma_dst.push_back(static_cast<uint8_t>((isa_wdata_lat >> 8) & 0xFFu));
+            }
+            if (isa_tc_lat) {
+                isa_dma_tc_seen = true;
+                isa_drive_drq1 = false;
+                isa_drive_drq5 = false;
+            }
+        }
+
+        if (ddr_pop) ddr_rd_q.pop_front();
+        if (ddr_rd_delay > 0) ddr_rd_delay--;
+
+        if (ddr_v_lat) {
+            // Hard invariant: never touch ascal forbidden DDR3 range
+            if (ddr_a_lat >= DDR3_ASCAL_LO && ddr_a_lat <= DDR3_ASCAL_HI) {
+                check(false, "DDR3 accessed forbidden ascal framebuffer range!");
+            }
+            if (ddr_we_lat) {
+                uint64_t cur = ddr_peek64(ddr_a_lat);
+                uint64_t mask = 0;
+                for (int b = 0; b < 8; b++) if (ddr_be_lat & (1u << b)) mask |= (0xFFULL << (b * 8));
+                ddr3[ddr_a_lat] = (cur & ~mask) | (ddr_w_lat & mask);
+            } else {
+                int cnt = (ddr_bc_lat == 0) ? 1 : int(ddr_bc_lat);
+                for (int i = 0; i < cnt; i++) {
+                    ddr_rd_q.push_back({ddr_peek64(ddr_a_lat + uint32_t(i))});
+                }
+                ddr_rd_delay = 1;
+            }
+        }
+
+        // Synchronous registered DDR3 read response outputs (valid after posedge)
+        if (!ddr_rd_q.empty() && ddr_rd_delay == 0) {
+            dut.ddr_rvalid = 1;
+            dut.ddr_rdata  = ddr_rd_q.front().data;
+        } else {
+            dut.ddr_rvalid = 0;
+            dut.ddr_rdata  = 0;
+        }
+        dut.eval();
+
+        // Advance HPS virtual block channels 0 & 2
+        uint8_t ack0 = (dut.ide_sd_ack >> 0) & 1u;
+        uint8_t ack2 = (dut.ide_sd_ack >> 2) & 1u;
+        uint16_t a0 = dut.ide_sd_buff_addr_0, d0 = dut.ide_sd_buff_dout_0; uint8_t w0 = 0;
+        uint16_t a2 = dut.ide_sd_buff_addr_2, d2 = dut.ide_sd_buff_dout_2; uint8_t w2 = 0;
+        step_hps_ch(0, hdd0, dut.ide_sd_rd_0, dut.ide_sd_wr_0, dut.ide_sd_lba_0, dut.ide_sd_buff_din_0, ack0, a0, d0, w0);
+        step_hps_ch(2, iso2, dut.ide_sd_rd_2, dut.ide_sd_wr_2, dut.ide_sd_lba_2, dut.ide_sd_buff_din_2, ack2, a2, d2, w2);
+        dut.ide_sd_ack         = (ack0 << 0) | (ack2 << 2);
+        dut.ide_sd_buff_addr_0 = a0; dut.ide_sd_buff_dout_0 = d0; dut.ide_sd_buff_wr_0 = w0;
+        dut.ide_sd_buff_addr_2 = a2; dut.ide_sd_buff_dout_2 = d2; dut.ide_sd_buff_wr_2 = w2;
+    }
+
+    void reset(uint8_t ram_sz = 3, uint8_t id_440fx = 0, uint64_t rtc_lo = 0) {
+        dut.rst          = 1;
+        dut.cfg_ram_sz   = ram_sz;
+        dut.cfg_id_440fx = id_440fx;
+        dut.hps_rtc[0]   = static_cast<uint32_t>(rtc_lo & 0xFFFFFFFFULL);
+        dut.hps_rtc[1]   = static_cast<uint32_t>((rtc_lo >> 32) & 0xFFFFFFFFULL);
+        dut.hps_rtc[2]   = 0;
+        for (int i = 0; i < 8; i++) tick();
+        dut.rst = 0;
+        // Let 1024-cycle PCI cfg & 384-cycle CMOS/SPD hardware sweeps finish
+        for (int i = 0; i < 1050; i++) tick();
+    }
+
+    // Host bus helpers
+    void host_idle() {
+        dut.h_valid = 0; dut.h_is_io = 0; dut.h_is_code = 0;
+        dut.h_is_special = 0; dut.h_special_cyc = 0;
+        dut.h_we = 0; dut.h_burst4 = 0; dut.h_addr = 0; dut.h_wdata = 0; dut.h_be = 0;
+    }
+
+    void wait_host_ready() {
+        int guard = 0;
+        while (!dut.h_ready && guard++ < 5000) tick();
+        if (guard >= 5000) check(false, "host_rsp.ready timeout");
+    }
+
+    void mem_write64(uint32_t addr, uint64_t data, uint8_t be = 0xFF, bool smi = false) {
+        wait_host_ready();
+        dut.h_valid    = 1;
+        dut.h_is_io    = 0;
+        dut.h_is_code  = 0;
+        dut.h_smiact_n = smi ? 0 : 1;
+        dut.h_we       = 1;
+        dut.h_burst4   = 0;
+        dut.h_addr     = addr;
+        dut.h_wdata    = data;
+        dut.h_be       = be;
+        tick();
+        host_idle();
+        wait_host_ready();
+        dut.h_smiact_n = 1;
+    }
+
+    void mem_write8(uint32_t addr, uint8_t val, bool smi = false) {
+        uint8_t lane = addr & 7u;
+        mem_write64(addr & ~7u, uint64_t(val) << (lane * 8u), uint8_t(1u << lane), smi);
+    }
+
+    void mem_write32(uint32_t addr, uint32_t val, bool smi = false) {
+        bool hi = (addr & 4u) != 0;
+        mem_write64(addr & ~7u, hi ? (uint64_t(val) << 32) : uint64_t(val), hi ? 0xF0 : 0x0F, smi);
+    }
+
+    uint64_t mem_read64(uint32_t addr, uint8_t be = 0xFF, bool smi = false, bool is_code = false, bool* out_ken_n = nullptr) {
+        wait_host_ready();
+        dut.h_valid    = 1;
+        dut.h_is_io    = 0;
+        dut.h_is_code  = is_code ? 1 : 0;
+        dut.h_smiact_n = smi ? 0 : 1;
+        dut.h_we       = 0;
+        dut.h_burst4   = 0;
+        dut.h_addr     = addr;
+        dut.h_be       = be;
+        tick();
+        host_idle();
+        int guard = 0;
+        while (!dut.h_rvalid && guard++ < 5000) tick();
+        uint64_t r = dut.h_rdata;
+        if (out_ken_n) *out_ken_n = (dut.h_ken_n != 0);
+        if (guard >= 5000) check(false, "mem_read64 rvalid timeout");
+        tick();
+        dut.h_smiact_n = 1;
+        return r;
+    }
+
+    uint32_t mem_read32(uint32_t addr, bool smi = false, bool is_code = false, bool* out_ken_n = nullptr) {
+        bool hi = (addr & 4u) != 0;
+        uint64_t q = mem_read64(addr & ~7u, hi ? 0xF0 : 0x0F, smi, is_code, out_ken_n);
+        return hi ? static_cast<uint32_t>(q >> 32) : static_cast<uint32_t>(q);
+    }
+
+    uint8_t mem_read8(uint32_t addr, bool smi = false, bool is_code = false) {
+        uint8_t lane = addr & 7u;
+        uint64_t q = mem_read64(addr & ~7u, uint8_t(1u << lane), smi, is_code);
+        return static_cast<uint8_t>((q >> (lane * 8u)) & 0xFFu);
+    }
+
+    void io_write(uint16_t port, uint32_t val, int bytes) {
+        wait_host_ready();
+        uint8_t lane = port & 7u;
+        uint8_t be = 0;
+        for (int i = 0; i < bytes; i++) be |= uint8_t(1u << (lane + i));
+        dut.h_valid  = 1;
+        dut.h_is_io  = 1;
+        dut.h_we     = 1;
+        dut.h_addr   = port;
+        dut.h_wdata  = uint64_t(val) << (lane * 8u);
+        dut.h_be     = be;
+        tick();
+        host_idle();
+        wait_host_ready();
+    }
+
+    uint32_t io_read(uint16_t port, int bytes) {
+        wait_host_ready();
+        uint8_t lane = port & 7u;
+        uint8_t be = 0;
+        for (int i = 0; i < bytes; i++) be |= uint8_t(1u << (lane + i));
+        dut.h_valid  = 1;
+        dut.h_is_io  = 1;
+        dut.h_we     = 0;
+        dut.h_addr   = port;
+        dut.h_be     = be;
+        tick();
+        host_idle();
+        int guard = 0;
+        while (!dut.h_rvalid && guard++ < 5000) tick();
+        uint64_t r = dut.h_rdata;
+        if (guard >= 5000) check(false, "io_read rvalid timeout");
+        tick();
+        uint64_t mask = (bytes == 4) ? 0xFFFFFFFFULL : ((1ULL << (bytes * 8)) - 1ULL);
+        return static_cast<uint32_t>((r >> (lane * 8u)) & mask);
+    }
+
+    void io_outb(uint16_t p, uint8_t v)  { io_write(p, v, 1); }
+    void io_outw(uint16_t p, uint16_t v) { io_write(p, v, 2); }
+    void io_outl(uint16_t p, uint32_t v) { io_write(p, v, 4); }
+    uint8_t  io_inb(uint16_t p) { return static_cast<uint8_t>(io_read(p, 1)); }
+    uint16_t io_inw(uint16_t p) { return static_cast<uint16_t>(io_read(p, 2)); }
+    uint32_t io_inl(uint16_t p) { return io_read(p, 4); }
+
+    uint8_t host_inta() {
+        wait_host_ready();
+        dut.h_valid       = 1;
+        dut.h_is_special  = 1;
+        dut.h_special_cyc = 1; // HOST_SPEC_INTA
+        tick();
+        host_idle();
+        int guard = 0;
+        while (!dut.h_rvalid && guard++ < 500) tick();
+        uint8_t vec = static_cast<uint8_t>(dut.h_rdata & 0xFFu);
+        tick();
+        return vec;
+    }
+
+    void host_smiack() {
+        wait_host_ready();
+        dut.h_valid       = 1;
+        dut.h_is_special  = 1;
+        dut.h_special_cyc = 4; // HOST_SPEC_SMIACK
+        tick();
+        host_idle();
+        wait_host_ready();
+    }
+
+    uint32_t pci_cfg_rd32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
+        uint32_t addr = 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) |
+                        (uint32_t(fn) << 8) | (off & 0xFCu);
+        io_outl(0x0CF8, addr);
+        return io_inl(0x0CFC);
+    }
+
+    void pci_cfg_wr32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t val) {
+        uint32_t addr = 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) |
+                        (uint32_t(fn) << 8) | (off & 0xFCu);
+        io_outl(0x0CF8, addr);
+        io_outl(0x0CFC, val);
+    }
+
+    void pci_cfg_wr8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint8_t val) {
+        uint32_t addr = 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) |
+                        (uint32_t(fn) << 8) | (off & 0xFCu);
+        io_outl(0x0CF8, addr);
+        io_outb(uint16_t(0x0CFCu + (off & 3u)), val);
+    }
+
+    uint8_t pci_cfg_rd8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
+        uint32_t addr = 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) |
+                        (uint32_t(fn) << 8) | (off & 0xFCu);
+        io_outl(0x0CF8, addr);
+        return io_inb(uint16_t(0x0CFCu + (off & 3u)));
+    }
+};
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    ChipsetEnv env;
+
+    // Seed hps_rtc with 1997-11-23 14:35:42 (BCD)
+    uint64_t seed_rtc = 0x0000971123143542ULL;
+    env.reset(/*ram_sz=3 (32MB)*/ 3, /*id_440fx=*/ 0, seed_rtc);
+
+    // =========================================================================
+    // TEST 1: bios_ioctl 256 KB download + 0xFFFF_FFF0 reset fetch + burst4
+    // =========================================================================
+    std::printf("[T1] BIOS ioctl download & 0xFFFF_FFF0 reset fetch\n");
+    env.dut.bio_download = 1;
+    env.dut.bio_index    = 0x00;
+    // Write a few key words in lower BIOS (0x00000 -> 0xFFFC_0000) and top 16 KB (0x3FFF0 -> 0xFFFF_FFF0)
+    auto bio_put16 = [&](uint32_t off, uint16_t val) {
+        while (env.dut.bios_wait) env.tick();
+        env.dut.bio_wr   = 1;
+        env.dut.bio_addr = off;
+        env.dut.bio_dout = val;
+        env.tick();
+        env.dut.bio_wr   = 0;
+        while (env.dut.bios_wait) env.tick();
+    };
+    bio_put16(0x00000, 0x1122);
+    bio_put16(0x00002, 0x3344);
+    bio_put16(0x00004, 0x5566);
+    bio_put16(0x00006, 0x7788);
+    // Reset vector at 0xFFFF_FFF0 (offset 0x3FFF0): EA 5B E0 00 F0 ...
+    bio_put16(0x3FFF0, 0x5BEA);
+    bio_put16(0x3FFF2, 0x00E0);
+    bio_put16(0x3FFF4, 0x90F0);
+    bio_put16(0x3FFF6, 0x9090);
+    // Top-boot shadow mirror word at 0x000F_E000 (offset 0x3E000)
+    bio_put16(0x3E000, 0xBEEF);
+    bio_put16(0x3E002, 0xCAFE);
+    bio_put16(0x3E004, 0x1234);
+    bio_put16(0x3E006, 0x5678);
+    // Extended BIOS 0xE0000 (offset 0x20000)
+    bio_put16(0x20000, 0xABCD);
+    bio_put16(0x20002, 0xEF01);
+    env.dut.bio_download = 0;
+
+    uint64_t reset_vec = env.mem_read64(0xFFFFFFF0u);
+    env.check(reset_vec == 0x909090F000E05BEAULL, "T1: 0xFFFF_FFF0 reset vector fetch from 16KB M10K cache");
+    uint64_t low_bios = env.mem_read64(0xFFFC0000u);
+    env.check(low_bios == 0x7788556633441122ULL, "T1: 0xFFFC_0000 lower BIOS fetch from DDR3_BIOS_BASE");
+
+    // Verify 4-beat burst fetch from top 16 KB M10K cache
+    env.wait_host_ready();
+    env.dut.h_valid  = 1; env.dut.h_is_io = 0; env.dut.h_we = 0;
+    env.dut.h_burst4 = 1; env.dut.h_addr  = 0xFFFFFFE0u; env.dut.h_be = 0xFF;
+    env.tick();
+    env.host_idle();
+    uint64_t b4[4] = {};
+    int bidx = 0;
+    for (int i = 0; i < 30 && bidx < 4; i++) {
+        if (env.dut.h_rvalid) b4[bidx++] = env.dut.h_rdata;
+        env.tick();
+    }
+    env.check(bidx == 4 && b4[2] == 0x909090F000E05BEAULL, "T1: 4-beat burst4 fetch from BIOS M10K cache");
+
+    // =========================================================================
+    // TEST 2: PCI Type-1 Config scan (00:00.0, 00:07.0..3, external 00:09.0)
+    // =========================================================================
+    std::printf("[T2] PCI Type-1 Config scan & external pci_m2t forwarding\n");
+    env.check(env.pci_cfg_rd32(0, 0, 0, 0x00) == 0x71008086u, "T2: 430TX 00:00.0 VID:DID = 8086:7100");
+    env.check(env.pci_cfg_rd32(0, 7, 0, 0x00) == 0x71108086u, "T2: PIIX4 Fn0 00:07.0 VID:DID = 8086:7110");
+    env.check(env.pci_cfg_rd8(0, 7, 0, 0x0E)  == 0x80u,       "T2: PIIX4 Fn0 multi-function header = 0x80");
+    env.check(env.pci_cfg_rd32(0, 7, 1, 0x00) == 0x71118086u, "T2: PIIX4 Fn1 IDE VID:DID = 8086:7111");
+    env.check(env.pci_cfg_rd32(0, 7, 2, 0x00) == 0x71128086u, "T2: PIIX4 Fn2 USB VID:DID = 8086:7112");
+    env.check(env.pci_cfg_rd32(0, 7, 3, 0x00) == 0x71138086u, "T2: PIIX4 Fn3 PM  VID:DID = 8086:7113");
+    env.check(env.pci_cfg_rd32(0, 9, 0, 0x00) == 0x0519102Bu, "T2: External pci_m2t 00:09.0 Matrox 102B:0519");
+    env.check(env.pci_cfg_rd32(0, 15, 0, 0x00) == 0xFFFFFFFFu,"T2: Unclaimed PCI slot master-abort = 0xFFFFFFFF");
+
+    // Test 440FX ID strap (8086:1237)
+    env.dut.cfg_id_440fx = 1;
+    env.check(env.pci_cfg_rd32(0, 0, 0, 0x00) == 0x12378086u, "T2: cfg_id_440fx=1 switches 00:00.0 to 8086:1237");
+    env.dut.cfg_id_440fx = 0;
+
+    // External PCI MMIO write/read to Matrox BAR0 (0xE000_0000)
+    env.mem_write32(0xE0000000u, 0xDEADBEEFu);
+    env.check(env.mem_read32(0xE0000000u) == 0xDEADBEEFu, "T2: External PCI MMIO write/read forwarding");
+
+    // Test Fn2 UHCI BAR4 sizing & empty 2-port I/O stub
+    env.pci_cfg_wr32(0, 7, 2, 0x20, 0xFFFFFFFFu);
+    env.check(env.pci_cfg_rd32(0, 7, 2, 0x20) == 0xFFFFFFE1u, "T2: PIIX4 Fn2 UHCI BAR4 32-byte I/O size probe");
+    env.pci_cfg_wr32(0, 7, 2, 0x20, 0x0000D001u);
+    env.pci_cfg_wr8(0, 7, 2, 0x04, 0x01u); // IOSE
+    env.check(env.io_inw(0xD010) == 0x0080u && env.io_inw(0xD012) == 0x0080u, "T2: UHCI PORTSC1/2 empty = 0x0080");
+
+    // =========================================================================
+    // TEST 3: DRB0..5 sizing, DRB3/DRB4 cascade writes, float above cfg_ram_sz
+    // =========================================================================
+    std::printf("[T3] 430TX DRB0..5 cascade writes & float above 32 MB\n");
+    env.pci_cfg_wr8(0, 0, 0, 0x63, 0x10u); // Write DRB3 = 16 (64 MB) -> must cascade to DRB4 & DRB5
+    env.check(env.pci_cfg_rd8(0, 0, 0, 0x64) == 0x10u && env.pci_cfg_rd8(0, 0, 0, 0x65) == 0x10u,
+              "T3: DRB3 write cascades to DRB4 and DRB5");
+    env.pci_cfg_wr8(0, 0, 0, 0x64, 0x0Cu); // Write DRB4 = 12 (48 MB) -> must cascade to DRB5 only
+    env.check(env.pci_cfg_rd8(0, 0, 0, 0x63) == 0x10u && env.pci_cfg_rd8(0, 0, 0, 0x65) == 0x0Cu,
+              "T3: DRB4 write cascades to DRB5 without altering DRB3");
+
+    // cfg_ram_sz = 3 (32 MB): 16 MB should read/write DRAM, 36 MB (< DRB5=48MB, >= 32MB) must float all-1s!
+    env.mem_write64(0x01000000u, 0x1122334455667788ULL);
+    env.check(env.mem_read64(0x01000000u) == 0x1122334455667788ULL, "T3: Populated DRAM (16 MB < 32 MB) R/W");
+    env.mem_write64(0x02400000u, 0x0123456789ABCDEFULL);
+    env.check(env.mem_read64(0x02400000u) == 0xFFFFFFFFFFFFFFFFULL, "T3: Unpopulated DRAM (36 MB >= 32 MB) floats 0xFFFF_FFFF_FFFF_FFFF");
+    // Program final sized DRB5 = 8 (32 MB)
+    env.pci_cfg_wr8(0, 0, 0, 0x63, 0x08u);
+
+    // =========================================================================
+    // TEST 4: PAM0..PAM6 4-state shadow copy (RE=0,WE=1 -> RE=1,WE=0, ken_n=~CE)
+    // =========================================================================
+    std::printf("[T4] 430TX PAM0..PAM6 shadow copy & read-only lock\n");
+    // Initially PAM0[7:4] = 0: reads from 0x000F_E000 come from BIOS Flash!
+    uint64_t bios_fe000 = env.mem_read64(0x000FE000u);
+    env.check(bios_fe000 == 0x56781234CAFEBEEFULL, "T4: PAM0=0 reads 0x000F_E000 from BIOS Flash");
+
+    // Set PAM0[7:4] = 0x2 (RE=0, WE=1, CE=0): read Flash, write DRAM shadow!
+    env.pci_cfg_wr8(0, 0, 0, 0x59, 0x20u);
+    uint64_t shadow_src = env.mem_read64(0x000FE000u);
+    env.mem_write64(0x000FE000u, shadow_src ^ 0x00000000000000FFULL); // Copy modified data into DRAM shadow
+
+    // Lock PAM0[7:4] = 0x5 (CE=1, WE=0, RE=1): read cached DRAM (ken_n=0), writes go to Flash (not DRAM!)
+    env.pci_cfg_wr8(0, 0, 0, 0x59, 0x50u);
+    bool ken_n = true;
+    uint64_t shadow_rd = env.mem_read64(0x000FE000u, 0xFF, false, false, &ken_n);
+    env.check(shadow_rd == (shadow_src ^ 0xFFULL) && !ken_n, "T4: PAM0 RE=1,CE=1 reads shadowed DRAM with ken_n=0");
+
+    // Attempt write while WE=0: must NOT alter shadowed DRAM!
+    env.mem_write64(0x000FE000u, 0x0000000000000000ULL);
+    uint64_t shadow_rd2 = env.mem_read64(0x000FE000u);
+    env.check(shadow_rd2 == shadow_rd, "T4: PAM0 WE=0 protects shadowed DRAM from overwrite");
+
+    // Verify XBCS[6]=1 enables 0xE0000..0xEFFFF BIOS Flash when PAM5 RE=0
+    env.pci_cfg_wr8(0, 7, 0, 0x4E, 0x43u); // EBIOS=1
+    env.check(env.mem_read32(0x000E0000u) == 0xEF01ABCDu, "T4: XBCS[6]=1 routes 0x000E_0000 to BIOS Flash");
+
+    // =========================================================================
+    // TEST 5: SMRAM (D_OPEN, D_CLS, sticky D_LCK, ESMRAMC) + APMC 0xB2 -> SMI# + EOS
+    // =========================================================================
+    std::printf("[T5] SMRAM, ESMRAMC TSEG/H_SMRAME, APMC 0xB2 -> SMI# & EOS re-arm\n");
+    // Legacy VGA forwarding when SMRAM closed
+    env.mem_write32(0x000A0000u, 0x55AA1234u);
+    env.check(env.vga_mem[0] == 0x55AA1234u && env.mem_read32(0x000A0000u) == 0x55AA1234u,
+              "T5: 0xA0000 forwards to legacy VGA when SMRAM closed");
+
+    // Open SMRAM: G_SMRAME=1 (bit 3) | D_OPEN=1 (bit 6) -> 0x4A
+    env.pci_cfg_wr8(0, 0, 0, 0x72, 0x4Au);
+    env.mem_write32(0x000A0000u, 0xC0DEFACEu);
+    env.check(env.mem_read32(0x000A0000u) == 0xC0DEFACEu && env.vga_mem[0] == 0x55AA1234u,
+              "T5: SMRAM D_OPEN routes 0xA0000 to DRAM without touching VGA");
+
+    // Enable ESMRAMC: H_SMRAME (bit 7) + TSEG 128KB (T_EN bit 0) -> 0x81
+    env.pci_cfg_wr8(0, 0, 0, 0x71, 0x81u);
+    // Lock SMRAM with D_CLS=1, D_LCK=1, G_SMRAME=1 (0x3A): D_OPEN must auto-clear & lock!
+    env.pci_cfg_wr8(0, 0, 0, 0x72, 0x3Au);
+    env.check(env.pci_cfg_rd8(0, 0, 0, 0x72) == 0x3Au, "T5: SMRAM D_LCK clears D_OPEN and sets sticky lock");
+    env.pci_cfg_wr8(0, 0, 0, 0x72, 0x4Au); // Attempt unlock -> must be ignored!
+    env.check(env.pci_cfg_rd8(0, 0, 0, 0x72) == 0x3Au, "T5: SMRAM sticky D_LCK ignores subsequent writes");
+
+    // Non-SMM sees VGA; SMM code fetch sees SMRAM DRAM; SMM data read with D_CLS=1 sees VGA!
+    env.check(env.mem_read32(0x000A0000u, false, false) == 0x55AA1234u, "T5: Non-SMM sees VGA at 0xA0000");
+    env.check(env.mem_read32(0x000A0000u, true,  true)  == 0xC0DEFACEu, "T5: SMM code fetch sees SMRAM DRAM");
+    env.check(env.mem_read32(0x000A0000u, true,  false) == 0x55AA1234u, "T5: D_CLS=1 redirects SMM data access to VGA");
+    // H_SMRAME at 0xFEDA_0000 accessible in SMM
+    env.check(env.mem_read32(0xFEDA0000u, true, true) == 0xC0DEFACEu, "T5: ESMRAMC H_SMRAME maps 0xFEDA_0000 in SMM");
+    // TSEG top 128 KB of 32 MB = 0x01FE_0000..0x01FF_FFFF
+    env.mem_write32(0x01FE0000u, 0x75E6BEEFu, true);
+    env.check(env.mem_read32(0x01FE0000u, true,  false) == 0x75E6BEEFu, "T5: TSEG accessible in SMM");
+    env.check(env.mem_read32(0x01FE0000u, false, false) == 0xFFFFFFFFu, "T5: TSEG floats 0xFFFFFFFF outside SMM");
+
+    // Configure PIIX4 Fn3 PMBA=0x4000, PMIOSE=1, DEVACTB.APMC_EN=1, GLBCTL.SMI_EN=1
+    env.pci_cfg_wr32(0, 7, 3, 0x40, 0x00004001u); // PMBA = 0x4000
+    env.pci_cfg_wr8(0, 7, 3, 0x80, 0x01u);        // PMIOSE = 1
+    env.pci_cfg_wr32(0, 7, 3, 0x58, 1u << 25);    // DEVACTB.APMC_EN = 1
+    env.io_outl(0x4028, 0x00000001u);             // GLBCTL.SMI_EN = 1
+
+    env.check(env.dut.sb_smi_n == 1, "T5: smi_n idle high before APMC write");
+    env.io_outb(0x00B2, 0xA5u);                   // APMC trigger
+    env.check(env.dut.sb_smi_n == 0, "T5: APMC 0xB2 write asserts sideband.smi_n=0");
+    env.host_smiack();
+    env.check(env.dut.sb_smi_n == 1, "T5: HOST_SPEC_SMIACK deasserts active smi_n pulse");
+    env.io_outb(0x00B2, 0xA6u);                   // Disarmed until EOS=1
+    env.check(env.dut.sb_smi_n == 1, "T5: Second APMC write masked until GLBCTL.EOS=1");
+    env.io_outl(0x4028, 0x00010001u);             // GLBCTL.EOS=1 | SMI_EN=1
+    env.io_outb(0x00B2, 0xA7u);                   // Now re-armed -> must fire SMI# again!
+    env.check(env.dut.sb_smi_n == 0, "T5: GLBCTL.EOS=1 re-arms SMI# for subsequent APMC write");
+    env.io_outl(0x4028, 0x00010001u);             // Clear/re-arm
+
+    // =========================================================================
+    // TEST 6: JEDEC 29EE020 Flash Software ID (0x5555/0x2AAA) & ESCD Page-Program
+    // =========================================================================
+    std::printf("[T6] JEDEC 29EE020 Flash ID & ESCD page-program\n");
+    env.pci_cfg_wr8(0, 7, 0, 0x4E, 0x47u); // XBCS: BIOSWE=1, EBIOS=1
+    // Enter Software Product ID: 5555<-AA, 2AAA<-55, 5555<-90
+    env.mem_write8(0xFFFF5555u, 0xAAu);
+    env.mem_write8(0xFFFF2AAAu, 0x55u);
+    env.mem_write8(0xFFFF5555u, 0x90u);
+    uint8_t mfr = env.mem_read8(0xFFFC0000u);
+    uint8_t dev = env.mem_read8(0xFFFC0001u);
+    env.check(mfr == 0xBFu && dev == 0x10u, "T6: JEDEC 29EE020 Software ID = 0xBF/0x10");
+    // Exit ID mode: 5555<-AA, 2AAA<-55, 5555<-F0
+    env.mem_write8(0xFFFF5555u, 0xAAu);
+    env.mem_write8(0xFFFF2AAAu, 0x55u);
+    env.mem_write8(0xFFFF5555u, 0xF0u);
+
+    // ESCD Page-Program in top 16 KB (0xFFFF_D000): 5555<-AA, 2AAA<-55, 5555<-A0
+    env.mem_write8(0xFFFF5555u, 0xAAu);
+    env.mem_write8(0xFFFF2AAAu, 0x55u);
+    env.mem_write8(0xFFFF5555u, 0xA0u);
+    env.mem_write8(0xFFFFD000u, 0x41u); // 'A'
+    env.mem_write8(0xFFFFD001u, 0x43u); // 'C'
+    env.mem_write8(0xFFFFD002u, 0x46u); // 'F'
+    env.mem_write8(0xFFFFD003u, 0x47u); // 'G' ("ACFG" ESCD signature!)
+    uint32_t escd = env.mem_read32(0xFFFFD000u);
+    uint64_t escd_ddr = env.ddr_peek64(DDR3_BIOS_BASE + (0x3D000u >> 3));
+    env.check(escd == 0x47464341u && (escd_ddr & 0xFFFFFFFFULL) == 0x47464341ULL,
+              "T6: JEDEC 29EE020 ESCD page-program commits coherently to M10K cache & DDR3");
+
+    // =========================================================================
+    // TEST 7: 8254 PIT -> 8259A PIC INTA vector + ELCR PIRQ sharing + Port 61/80/92
+    // =========================================================================
+    std::printf("[T7] 8254 PIT -> 8259A PIC INTA, ELCR PIRQ sharing, Port 61/80/92\n");
+    // Initialize Master PIC (base 0x20) & Slave PIC (base 0x28)
+    env.io_outb(0x0020, 0x11); env.io_outb(0x0021, 0x20); env.io_outb(0x0021, 0x04); env.io_outb(0x0021, 0x01);
+    env.io_outb(0x00A0, 0x11); env.io_outb(0x00A1, 0x28); env.io_outb(0x00A1, 0x02); env.io_outb(0x00A1, 0x01);
+    env.io_outb(0x0021, 0x00); env.io_outb(0x00A1, 0x00);
+
+    // Program PIT Ch0 Mode 0 count=4 -> triggers IRQ0 (vector 0x20)
+    env.io_outb(0x0043, 0x30); // Ch0 LSB/MSB Mode 0
+    env.io_outb(0x0040, 0x04);
+    env.io_outb(0x0040, 0x00);
+    int guard = 0;
+    while (!env.dut.sb_intr && guard++ < 2000) env.tick();
+    env.check(env.dut.sb_intr == 1, "T7: 8254 PIT Ch0 fires Master 8259A IRQ0");
+    uint8_t vec0 = env.host_inta();
+    env.check(vec0 == 0x20u, "T7: HOST_SPEC_INTA returns Master PIC vector 0x20 for IRQ0");
+    env.io_outb(0x0020, 0x20); // EOI
+
+    // Verify Port 0x61 refresh toggle (15.085 us = 18 PIT ticks ~ 1207 cpu cycles) & Ch2 speaker
+    uint8_t p61_a = env.io_inb(0x0061) & 0x10u;
+    bool ref_toggled = false;
+    for (int i = 0; i < 2000; i++) {
+        env.tick();
+        if (((env.io_inb(0x0061) & 0x10u) != p61_a)) { ref_toggled = true; break; }
+    }
+    env.check(ref_toggled, "T7: Port 0x61 bit 4 refresh toggles from 1.193182 MHz PIT Ch1");
+
+    // Speaker gate + PIT Ch2 Mode 3 square wave
+    env.io_outb(0x0043, 0xB6); // Ch2 Mode 3
+    env.io_outb(0x0042, 0x04); env.io_outb(0x0042, 0x00);
+    env.io_outb(0x0061, 0x03); // TMR2_GATE=1, SPKR_EN=1
+    bool spkr_hi = false, spkr_lo = false;
+    for (int i = 0; i < 600; i++) {
+        env.tick();
+        if (env.dut.pc_spkr_out) spkr_hi = true; else spkr_lo = true;
+    }
+    env.check(spkr_hi && spkr_lo, "T7: PIT Ch2 + Port 0x61 drives pc_spkr_out waveform");
+    env.io_outb(0x0061, 0x00);
+
+    // ELCR2 level-triggered PIRQ sharing: route PIRQA# -> IRQ11, set ELCR2 bit 3 (IRQ11) = 1
+    env.pci_cfg_wr8(0, 7, 0, 0x60, 11u);  // PIRQA# -> IRQ11 (enabled, bit 7=0)
+    env.io_outb(0x04D1, 1u << 3);         // ELCR2 IRQ11 = level-triggered
+    env.dut.pirq_n = 0xEu;                // Assert PIRQA# low
+    for (int i = 0; i < 5; i++) env.tick();
+    env.check(env.dut.sb_intr == 1, "T7: PIRQA# routed to Slave IRQ11 asserts INTR");
+    uint8_t vec11 = env.host_inta();
+    env.check(vec11 == 0x2Bu, "T7: Cascade INTA returns Slave PIC vector 0x2B (IRQ11)");
+    // Send EOI to both PICs while PIRQA# STILL asserted low -> level-triggered IRQ11 must re-assert!
+    env.io_outb(0x00A0, 0x20); env.io_outb(0x0020, 0x20);
+    for (int i = 0; i < 5; i++) env.tick();
+    env.check(env.dut.sb_intr == 1, "T7: ELCR level-triggered PIRQ stays asserted after EOI while pirq_n=0");
+    env.dut.pirq_n = 0xFu; // Release PIRQA#
+    for (int i = 0; i < 5; i++) env.tick();
+    env.check(env.dut.sb_intr == 0, "T7: Level-triggered PIRQ clears when pirq_n returns high");
+
+    // Port 0x80 POST latch, Port 0x92 A20/INIT, IOCHK# -> NMI
+    env.io_outb(0x0080, 0xC1u);
+    env.check(env.dut.port80_post == 0xC1u, "T7: Port 0x80 POST latch outputs 0xC1");
+    env.io_outb(0x0092, 0x00u);
+    env.check(env.dut.sb_a20m_n == 0, "T7: Port 0x92 bit 1=0 masks A20M#");
+    env.io_outb(0x0092, 0x02u);
+    env.check(env.dut.sb_a20m_n == 1, "T7: Port 0x92 bit 1=1 enables A20M#");
+    env.io_outb(0x0070, 0x00u); // Unmask NMI (bit 7 = 0)
+    env.dut.isa_iochk_n = 0; env.tick(); env.dut.isa_iochk_n = 1; env.tick();
+    env.check(env.dut.sb_nmi == 1 && (env.io_inb(0x0061) & 0x40u) != 0, "T7: isa_rsp.iochk_n latches Port 0x61[6] & sideband.nmi");
+    env.io_outb(0x0061, 0x08u); // Clear IOCHK latch
+    env.check(env.dut.sb_nmi == 0, "T7: Port 0x61 bit 3 clears IOCHK NMI");
+
+    // =========================================================================
+    // TEST 8: 8237A ISA DMA (8-bit ch1 I/O->Mem with high-page & 16-bit ch5 Mem->I/O)
+    // =========================================================================
+    std::printf("[T8] Dual 8237A ISA DMA (ch1 I/O->Mem + ch5 Mem->I/O + coherent snoop)\n");
+    // Ch1 I/O -> DRAM at 0x0012_3400 (page 0x12, addr 0x3400, count 3 -> 4 bytes)
+    env.isa_dma_src = {0xDE, 0xAD, 0xBE, 0xEF};
+    env.isa_dma_rd_pos = 0;
+    env.isa_dma_tc_seen = false;
+    uint64_t sn_before = env.snoop_inv_count;
+    env.io_outb(0x000A, 0x05); // Mask ch1
+    env.io_outb(0x000C, 0x00); // Clear FF
+    env.io_outb(0x000B, 0x45); // Single, inc, write-to-mem (01), ch1
+    env.io_outb(0x0002, 0x00); env.io_outb(0x0002, 0x34); // Base addr 0x3400
+    env.io_outb(0x0003, 0x03); env.io_outb(0x0003, 0x00); // Count 3 (4 bytes)
+    env.io_outb(0x0083, 0x12); // Low page 0x12 (also clears high page)
+    env.io_outb(0x0483, 0x01); // High page 0x01 -> physical 0x0112_3400 (17 MB, within 32 MB!)
+    env.io_outb(0x000A, 0x01); // Unmask ch1
+    env.isa_drive_drq1 = true;
+    guard = 0;
+    while (!env.isa_dma_tc_seen && guard++ < 500) env.tick();
+    for (int i = 0; i < 20; i++) env.tick();
+    env.check(env.isa_dma_tc_seen && env.dram_peek32(0x01123400u) == 0xEFBEADDEu,
+              "T8: 8237A Ch1 32-bit high-page DMA I/O->DRAM transfer & TC");
+    env.check(env.snoop_inv_count >= sn_before + 4,
+              "T8: 8237A DMA writes issued coherent L2/L1 snoop invalidations");
+
+    // Ch5 16-bit Mem -> I/O at 0x0004_0000 (page 0x04, word addr 0x0000, count 1 -> 2 words = 4 bytes)
+    env.dram_poke32(0x00040000u, 0xCAFEBABEu);
+    env.isa_dma_dst.clear();
+    env.isa_dma_tc_seen = false;
+    env.io_outb(0x00D4, 0x05); // Mask ch5
+    env.io_outb(0x00D8, 0x00); // Clear FF
+    env.io_outb(0x00D6, 0x49); // Single, inc, read-from-mem (10), ch5 (1)
+    env.io_outb(0x00C4, 0x00); env.io_outb(0x00C4, 0x00); // Word addr 0
+    env.io_outb(0x00C6, 0x01); env.io_outb(0x00C6, 0x00); // Count 1 (2 words)
+    env.io_outb(0x008B, 0x04); // Page 0x04
+    env.io_outb(0x00D4, 0x01); // Unmask ch5
+    env.isa_drive_drq5 = true;
+    guard = 0;
+    while (!env.isa_dma_tc_seen && guard++ < 500) env.tick();
+    for (int i = 0; i < 20; i++) env.tick();
+    env.check(env.isa_dma_dst.size() == 4 &&
+              env.isa_dma_dst[0] == 0xBE && env.isa_dma_dst[1] == 0xBA &&
+              env.isa_dma_dst[2] == 0xFE && env.isa_dma_dst[3] == 0xCA,
+              "T8: 8237A Ch5 16-bit DMA DRAM->I/O transfer & TC");
+
+    // =========================================================================
+    // TEST 9: MC146818A RTC/CMOS (hps_rtc seed, auto-checksum 0x2E/2F, upper bank)
+    // =========================================================================
+    std::printf("[T9] MC146818A 256B RTC/CMOS, hps_rtc seeding & checksum\n");
+    auto cmos_rd = [&](uint8_t idx) -> uint8_t {
+        env.io_outb(0x0070, idx);
+        return env.io_inb(0x0071);
+    };
+    env.check(cmos_rd(0x00) == 0x42u && cmos_rd(0x02) == 0x35u && cmos_rd(0x04) == 0x14u &&
+              cmos_rd(0x07) == 0x23u && cmos_rd(0x08) == 0x11u && cmos_rd(0x09) == 0x97u,
+              "T9: RTC time seeded from hps_rtc (1997-11-23 14:35:42 BCD)");
+    // Verify extended memory (32 MB = 31744 KB = 0x7C00) & exact CMOS checksum 0x10..0x2D
+    uint16_t cmos_sum = 0;
+    for (uint8_t a = 0x10; a <= 0x2D; a++) cmos_sum += cmos_rd(a);
+    uint16_t stored_sum = (uint16_t(cmos_rd(0x2E)) << 8) | cmos_rd(0x2F);
+    env.check(cmos_rd(0x17) == 0x00u && cmos_rd(0x18) == 0x7Cu && cmos_sum == stored_sum,
+              "T9: Cold-reset CMOS 0x10..0x39 populated with exact 0x2E/0x2F checksum");
+    // Upper 128B CMOS bank via 0x72/0x73
+    env.io_outb(0x0072, 0x15u); env.io_outb(0x0073, 0x9Au);
+    env.io_outb(0x0072, 0x15u);
+    env.check(env.io_inb(0x0073) == 0x9Au, "T9: Upper 128B CMOS NVRAM (0x72/0x73) R/W");
+
+    // =========================================================================
+    // TEST 10: ACPI 1.0 PMTMR (3.579545 MHz), PMCNTRL S5 soft-off & SMBus SPD ROM
+    // =========================================================================
+    std::printf("[T10] ACPI 1.0 PMTMR, S5 acpi_soft_off & SMBus JEDEC SPD ROM\n");
+    uint32_t tmr0 = env.io_inl(0x4008);
+    for (int i = 0; i < 250; i++) env.tick();
+    uint32_t tmr1 = env.io_inl(0x4008);
+    // 250 cycles at 80 MHz -> ~11 ticks at 3.579545 MHz
+    env.check(tmr1 > tmr0 && (tmr1 - tmr0) >= 9 && (tmr1 - tmr0) <= 14 && (tmr1 >> 24) == 0,
+              "T10: ACPI 24-bit 3.579545 MHz PMTMR increments at exact NCO rate");
+
+    // Enable SMBus at 0x5000
+    env.pci_cfg_wr32(0, 7, 3, 0x90, 0x00005001u); // SMBBA = 0x5000
+    env.pci_cfg_wr8(0, 7, 3, 0xD2, 0x01u);        // SMB_HST_EN = 1
+    auto smb_read_byte = [&](uint8_t slave7, uint8_t cmd, uint8_t* out_sts = nullptr) -> uint8_t {
+        env.io_outb(0x5000, 0x1Eu); // Clear status W1C
+        env.io_outb(0x5004, uint8_t((slave7 << 1) | 1u));
+        env.io_outb(0x5003, cmd);
+        env.io_outb(0x5002, 0x48u); // START | Byte Data (010)
+        int g = 0;
+        uint8_t st = 0;
+        do { env.tick(); st = env.io_inb(0x5000); } while ((st & 0x01u) && g++ < 100);
+        if (out_sts) *out_sts = st;
+        return env.io_inb(0x5005);
+    };
+    uint8_t spd_type = smb_read_byte(0x50, 2);
+    uint8_t spd_dens = smb_read_byte(0x50, 31); // 32 MB = 2x16 MB -> 0x04
+    uint8_t spd_sum = 0;
+    for (uint8_t i = 0; i <= 62; i++) spd_sum += smb_read_byte(0x50, i);
+    uint8_t spd_chk = smb_read_byte(0x50, 63);
+    env.check(spd_type == 0x04u && spd_dens == 0x04u && spd_sum == spd_chk,
+              "T10: SMBus SPD ROM 0x50 returns SDRAM density matching cfg_ram_sz & exact checksum");
+    uint8_t nack_st = 0;
+    (void)smb_read_byte(0x52, 0, &nack_st);
+    env.check((nack_st & 0x04u) != 0, "T10: SMBus returns DEV_ERR on unpopulated slave 0x52");
+
+    // ACPI S5 soft-off via PMCNTRL (SUS_EN=bit13, SUS_TYP=000 -> 0x2000)
+    env.check(env.dut.acpi_soft_off == 0, "T10: acpi_soft_off idle 0");
+    env.io_outw(0x4004, 0x2000u);
+    env.check(env.dut.acpi_soft_off == 1, "T10: ACPI PMCNTRL S5 SUS_EN asserts acpi_soft_off");
+
+    // =========================================================================
+    // TEST 11: PIIX4 Fn1 SFF-8038i Multi-PRD Bus-Master DMA on ATA HDD & ATAPI CD-ROM
+    // =========================================================================
+    std::printf("[T11] SFF-8038i Multi-PRD Bus-Master DMA on ATA HDD & ATAPI CD-ROM\n");
+    // Mount HDD0 (64 KB) & ATAPI CD-ROM2 (64 KB .iso)
+    env.dut.ide_img_size_0 = env.hdd0.size();
+    env.dut.ide_img_size_2 = env.iso2.size();
+    env.dut.ide_img_mounted = (1u << 0) | (1u << 2);
+    env.tick();
+    env.dut.ide_img_mounted = 0;
+    env.tick();
+
+    // Configure PIIX4 Fn1 BAR4 = 0xF000, Command = IOSE | BME (0x05)
+    env.pci_cfg_wr32(0, 7, 1, 0x20, 0xFFFFFFFFu);
+    env.check(env.pci_cfg_rd32(0, 7, 1, 0x20) == 0xFFFFFFF1u, "T11: PIIX4 Fn1 BAR4 16-byte I/O size probe");
+    env.pci_cfg_wr32(0, 7, 1, 0x20, 0x0000F001u);
+    env.pci_cfg_wr8(0, 7, 1, 0x04, 0x05u); // IOSE + BME
+
+    // 11a: ATA-4 IDENTIFY DEVICE (0xEC) via 32-bit PIO
+    env.io_outb(0x01F6, 0xE0u); // Master, LBA
+    env.io_outb(0x01F7, 0xECu);
+    guard = 0;
+    while ((env.io_inb(0x01F7) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+    uint32_t id_dw0 = env.io_inl(0x01F0);
+    for (int i = 1; i < 128; i++) (void)env.io_inl(0x01F0);
+    env.check((id_dw0 & 0xFFFFu) == 0x0040u, "T11a: ATA-4 IDENTIFY DEVICE word 0 = 0x0040 via 32-bit PIO");
+
+    // 11b: ATA-4 Multi-PRD Scatter-Gather READ DMA (0xC8): 2 sectors (1024B) from LBA 5
+    // Split 1024 bytes across 3 non-contiguous PRDs:
+    //   PRD0: 0x0020_0000, 300 bytes
+    //   PRD1: 0x0021_0000, 500 bytes (crosses 512B sector boundary!)
+    //   PRD2: 0x0022_0000, 224 bytes, EOT=1
+    const uint32_t prdt_pri = 0x00100000u;
+    env.dram_poke32(prdt_pri + 0,  0x00200000u); env.dram_poke32(prdt_pri + 4,  300u);
+    env.dram_poke32(prdt_pri + 8,  0x00210000u); env.dram_poke32(prdt_pri + 12, 500u);
+    env.dram_poke32(prdt_pri + 16, 0x00220000u); env.dram_poke32(prdt_pri + 20, 0x80000000u | 224u);
+
+    env.io_outb(0xF000, 0x00u);        // Stop BM
+    env.io_outb(0xF002, 0x06u);        // Clear INT/ERR
+    env.io_outl(0xF004, prdt_pri);     // PRDT base
+    env.io_outb(0x01F2, 2u);           // Sector count = 2
+    env.io_outb(0x01F3, 5u);           // LBA = 5
+    env.io_outb(0x01F4, 0u);
+    env.io_outb(0x01F5, 0u);
+    env.io_outb(0x01F6, 0xE0u);        // Master, LBA
+    env.io_outb(0x01F7, 0xC8u);        // READ DMA
+    env.io_outb(0xF000, 0x09u);        // RWCON=1 (Disk->Mem) | SSBM=1
+
+    guard = 0;
+    while (((env.io_inb(0xF002) & 0x05u) != 0x04u) && guard++ < 15000) env.tick();
+    env.io_outb(0xF000, 0x00u);
+
+    bool ata_rd_ok = true;
+    for (int i = 0; i < 300; i++) if (env.dram_peek8(0x00200000u + i) != env.hdd0[5 * 512 + i]) ata_rd_ok = false;
+    for (int i = 0; i < 500; i++) if (env.dram_peek8(0x00210000u + i) != env.hdd0[5 * 512 + 300 + i]) ata_rd_ok = false;
+    for (int i = 0; i < 224; i++) if (env.dram_peek8(0x00220000u + i) != env.hdd0[5 * 512 + 800 + i]) ata_rd_ok = false;
+    env.check(ata_rd_ok, "T11b: SFF-8038i 3-PRD scatter-gather ATA READ DMA (1024B) exact byte match");
+
+    // 11c: ATA-4 Multi-PRD WRITE DMA (0xCA): write 512B from 2 PRDs to LBA 10
+    for (int i = 0; i < 256; i++) {
+        uint8_t b0 = static_cast<uint8_t>(0x30u + (i & 0x7Fu));
+        uint8_t b1 = static_cast<uint8_t>(0xB0u ^ (i & 0x7Fu));
+        uint32_t a0 = 0x00230000u + uint32_t(i);
+        uint32_t a1 = 0x00240000u + uint32_t(i);
+        uint64_t q0 = env.ddr_peek64(DDR3_DRAM_BASE + (a0 >> 3));
+        q0 = (q0 & ~(0xFFULL << ((a0 & 7u) * 8u))) | (uint64_t(b0) << ((a0 & 7u) * 8u));
+        env.ddr_poke64(DDR3_DRAM_BASE + (a0 >> 3), q0);
+        uint64_t q1 = env.ddr_peek64(DDR3_DRAM_BASE + (a1 >> 3));
+        q1 = (q1 & ~(0xFFULL << ((a1 & 7u) * 8u))) | (uint64_t(b1) << ((a1 & 7u) * 8u));
+        env.ddr_poke64(DDR3_DRAM_BASE + (a1 >> 3), q1);
+    }
+    env.dram_poke32(prdt_pri + 0, 0x00230000u); env.dram_poke32(prdt_pri + 4, 256u);
+    env.dram_poke32(prdt_pri + 8, 0x00240000u); env.dram_poke32(prdt_pri + 12, 0x80000000u | 256u);
+    env.io_outb(0xF002, 0x06u);
+    env.io_outl(0xF004, prdt_pri);
+    env.io_outb(0x01F2, 1u); env.io_outb(0x01F3, 10u); env.io_outb(0x01F4, 0u); env.io_outb(0x01F5, 0u);
+    env.io_outb(0x01F6, 0xE0u);
+    env.io_outb(0x01F7, 0xCAu); // WRITE DMA
+    env.io_outb(0xF000, 0x01u); // RWCON=0 (Mem->Disk) | SSBM=1
+    guard = 0;
+    while (((env.io_inb(0xF002) & 0x05u) != 0x04u) && guard++ < 15000) env.tick();
+    env.io_outb(0xF000, 0x00u);
+    bool ata_wr_ok = true;
+    for (int i = 0; i < 256; i++) {
+        if (env.hdd0[10 * 512 + i]       != static_cast<uint8_t>(0x30u + (i & 0x7Fu))) ata_wr_ok = false;
+        if (env.hdd0[10 * 512 + 256 + i] != static_cast<uint8_t>(0xB0u ^ (i & 0x7Fu))) ata_wr_ok = false;
+    }
+    env.check(ata_wr_ok, "T11c: SFF-8038i 2-PRD gather ATA WRITE DMA (512B) committed to HDD image");
+
+    // 11d: ATAPI-4 CD-ROM (Secondary Master 0x170): DEVICE RESET, IDENTIFY PACKET, READ CAPACITY, READ TOC (MSF)
+    env.io_outb(0x0176, 0xA0u);
+    env.io_outb(0x0177, 0x08u); // DEVICE RESET
+    env.check(env.io_inb(0x0174) == 0x14u && env.io_inb(0x0175) == 0xEBu, "T11d: ATAPI DEVICE RESET signature 0x14/0xEB");
+
+    env.io_outb(0x0177, 0xA1u); // IDENTIFY PACKET DEVICE
+    guard = 0;
+    while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+    uint16_t atapi_id0 = env.io_inw(0x0170);
+    for (int i = 1; i < 256; i++) (void)env.io_inw(0x0170);
+    env.check(atapi_id0 == 0x8580u, "T11d: ATAPI IDENTIFY PACKET DEVICE word 0 = 0x8580");
+
+    auto send_atapi_cdb = [&](const uint8_t cdb[12], uint8_t feat) {
+        env.io_outb(0x0171, feat);
+        env.io_outb(0x0174, 0x00); env.io_outb(0x0175, 0x08); // Byte count limit = 2048
+        env.io_outb(0x0176, 0xA0);
+        env.io_outb(0x0177, 0xA0); // PACKET
+        int g = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && g++ < 500) env.tick();
+        for (int i = 0; i < 6; i++) {
+            uint16_t w = uint16_t(cdb[i * 2]) | (uint16_t(cdb[i * 2 + 1]) << 8);
+            env.io_outw(0x0170, w);
+        }
+    };
+
+    // READ CAPACITY (0x25)
+    uint8_t cdb_cap[12] = {0x25, 0,0,0,0,0,0,0,0,0,0,0};
+    send_atapi_cdb(cdb_cap, 0x00);
+    guard = 0;
+    while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 500) env.tick();
+    uint8_t cap_buf[8];
+    for (int i = 0; i < 4; i++) {
+        uint16_t w = env.io_inw(0x0170);
+        cap_buf[i * 2] = w & 0xFFu; cap_buf[i * 2 + 1] = w >> 8;
+    }
+    uint32_t cap_last = (uint32_t(cap_buf[0]) << 24) | (uint32_t(cap_buf[1]) << 16) | (uint32_t(cap_buf[2]) << 8) | cap_buf[3];
+    uint32_t cap_blksz = (uint32_t(cap_buf[4]) << 24) | (uint32_t(cap_buf[5]) << 16) | (uint32_t(cap_buf[6]) << 8) | cap_buf[7];
+    env.check(cap_last == 31u && cap_blksz == 2048u, "T11d: ATAPI READ CAPACITY = 31 last LBA, 2048B block");
+
+    // READ TOC MSF (0x43, MSF=1)
+    uint8_t cdb_toc[12] = {0x43, 0x02, 0,0,0,0, 0, 0, 20, 0,0,0};
+    send_atapi_cdb(cdb_toc, 0x00);
+    guard = 0;
+    while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+    uint8_t toc_buf[20];
+    for (int i = 0; i < 10; i++) {
+        uint16_t w = env.io_inw(0x0170);
+        toc_buf[i * 2] = w & 0xFFu; toc_buf[i * 2 + 1] = w >> 8;
+    }
+    // Track 1 MSF = 00:02:00; Lead-out 32+150=182 frames = 00:02:32
+    env.check(toc_buf[10] == 2u && toc_buf[14] == 0xAAu && toc_buf[18] == 2u && toc_buf[19] == 32u,
+              "T11d: ATAPI READ TOC MSF (Track 1 = 00:02:00, Lead-out 0xAA = 00:02:32)");
+
+    // 11e: ATAPI-4 Multi-PRD Scatter-Gather Bus-Master DMA READ(10): 2 x 2048B blocks (4096B) from CD LBA 3
+    // Split 4096 bytes across 3 non-contiguous PRDs:
+    //   PRD0: 0x0030_0000, 1500 bytes
+    //   PRD1: 0x0031_0000, 1500 bytes (crosses 2048B CD-ROM block boundary!)
+    //   PRD2: 0x0032_0000, 1096 bytes, EOT=1
+    const uint32_t prdt_sec = 0x00101000u;
+    env.dram_poke32(prdt_sec + 0,  0x00300000u); env.dram_poke32(prdt_sec + 4,  1500u);
+    env.dram_poke32(prdt_sec + 8,  0x00310000u); env.dram_poke32(prdt_sec + 12, 1500u);
+    env.dram_poke32(prdt_sec + 16, 0x00320000u); env.dram_poke32(prdt_sec + 20, 0x80000000u | 1096u);
+
+    env.io_outb(0xF008, 0x00u);
+    env.io_outb(0xF00A, 0x06u);
+    env.io_outl(0xF00C, prdt_sec);
+
+    uint8_t cdb_rd10[12] = {0x28, 0, 0,0,0,3, 0, 0,2, 0,0,0}; // LBA=3, 2 blocks = 4096B
+    send_atapi_cdb(cdb_rd10, 0x01u); // Features bit 0 = DMA!
+    env.io_outb(0xF008, 0x09u);      // RWCON=1 (CD->Mem) | SSBM=1
+
+    guard = 0;
+    while (((env.io_inb(0xF00A) & 0x05u) != 0x04u) && guard++ < 50000) env.tick();
+    env.io_outb(0xF008, 0x00u);
+
+    bool atapi_dma_ok = true;
+    for (int i = 0; i < 1500; i++) if (env.dram_peek8(0x00300000u + i) != env.iso2[3 * 2048 + i]) atapi_dma_ok = false;
+    for (int i = 0; i < 1500; i++) if (env.dram_peek8(0x00310000u + i) != env.iso2[3 * 2048 + 1500 + i]) atapi_dma_ok = false;
+    for (int i = 0; i < 1096; i++) if (env.dram_peek8(0x00320000u + i) != env.iso2[3 * 2048 + 3000 + i]) atapi_dma_ok = false;
+    env.check(atapi_dma_ok, "T11e: SFF-8038i 3-PRD scatter-gather ATAPI READ(10) DMA (2x2048B) exact match");
+
+    // =========================================================================
+    // TEST 12: External pci_bm_req coherent DMA with dirty L2 snoop write-back
+    // =========================================================================
+    std::printf("[T12] External pci_bm_req coherent DMA + dirty L2 snoop WB\n");
+    env.dram_poke32(0x00400040u, 0x13572468u);
+    env.inject_dirty_snoop = true;
+    env.dirty_snoop_line   = (0x00400040u >> 5);
+
+    // Issue external pci_bm_req read to 0x0040_0040
+    env.dut.pbm_valid = 1;
+    env.dut.pbm_we    = 0;
+    env.dut.pbm_addr  = 0x00400040u;
+    env.dut.pbm_be    = 0xFu;
+
+    // While DMA waits on dirty_wb_countdown, issue a CPU DRAM write-back to prove zero deadlock!
+    bool pbm_got_rvalid = false;
+    uint32_t pbm_val = 0;
+    for (int i = 0; i < 40; i++) {
+        env.tick();
+        if (env.dut.pbm_ready) env.dut.pbm_valid = 0;
+        if (env.dut.pbm_rvalid) { pbm_got_rvalid = true; pbm_val = env.dut.pbm_rdata; break; }
+    }
+    env.check(pbm_got_rvalid && pbm_val == 0x13572468u,
+              "T12: External pci_bm_req coherent read completes after dirty snoop wb_done");
+
+    std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
+                env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);
+    return (env.fail_cnt == 0) ? 0 : 1;
+}

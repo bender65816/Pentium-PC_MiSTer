@@ -112,64 +112,44 @@ module p55c_muldiv
         end
     end
 
+    // Reset-free datapath registers (allows Cyclone V hard DSP register packing on ma/mb/p0..p3
+    // and removes 379-FF pipe_flush_wb sclr/ena fanout; mul_s*_val_q & div_st_q gate validity).
+    always_ff @(posedge clk_cpu) begin
+        if (start && !is_div) begin
+            mul_s0_sz_q  <= sz;
+            mul_s0_sgn_q <= is_signed;
+            ma_lo_q      <= {1'b0, a33_c[16:0]};
+            ma_hi_q      <= {{2{a33_c[32]}}, a33_c[32:17]};
+            mb_lo_q      <= {1'b0, b33_c[16:0]};
+            mb_hi_q      <= {{2{b33_c[32]}}, b33_c[32:17]};
+        end
+
+        if (mul_s0_val_q) begin
+            mul_s1_sz_q  <= mul_s0_sz_q;
+            mul_s1_sgn_q <= mul_s0_sgn_q;
+            p0_q         <= ma_lo_q * mb_lo_q;
+            p1_q         <= ma_hi_q * mb_lo_q;
+            p2_q         <= ma_lo_q * mb_hi_q;
+            p3_q         <= ma_hi_q * mb_hi_q;
+        end
+
+        if (mul_s1_val_q) begin
+            mul_s2_sz_q <= mul_s1_sz_q;
+            mul_prod_q  <= mul_sum66_c[63:0];
+            mul_ovf_q   <= mul_ovf_c;
+        end
+    end
+
     always_ff @(posedge clk_cpu) begin
         if (rst || flush) begin
             mul_s0_val_q  <= 1'b0;
             mul_s1_val_q  <= 1'b0;
             mul_s2_val_q  <= 1'b0;
-            mul_s0_sz_q   <= OSZ_32;
-            mul_s1_sz_q   <= OSZ_32;
-            mul_s2_sz_q   <= OSZ_32;
-            mul_s0_sgn_q  <= 1'b0;
-            mul_s1_sgn_q  <= 1'b0;
-            ma_lo_q       <= 18'sd0;
-            ma_hi_q       <= 18'sd0;
-            mb_lo_q       <= 18'sd0;
-            mb_hi_q       <= 18'sd0;
-            p0_q          <= 36'sd0;
-            p1_q          <= 36'sd0;
-            p2_q          <= 36'sd0;
-            p3_q          <= 36'sd0;
-            mul_prod_q    <= 64'd0;
-            mul_ovf_q     <= 1'b0;
             div_st_q      <= DIV_IDLE;
-            div_sz_q      <= OSZ_32;
-            div_sgn_q     <= 1'b0;
-            div_q_neg_q   <= 1'b0;
-            div_r_neg_q   <= 1'b0;
-            div_iter_q    <= 6'd0;
-            div_rem_q     <= 33'd0;
-            div_quot_q    <= 32'd0;
-            div_d1_q      <= 32'd0;
-            div_ovf_q     <= 1'b0;
-            div_out_err_q <= 1'b0;
         end else begin
             mul_s0_val_q <= start && !is_div;
-            if (start && !is_div) begin
-                mul_s0_sz_q  <= sz;
-                mul_s0_sgn_q <= is_signed;
-                ma_lo_q      <= {1'b0, a33_c[16:0]};
-                ma_hi_q      <= {{2{a33_c[32]}}, a33_c[32:17]};
-                mb_lo_q      <= {1'b0, b33_c[16:0]};
-                mb_hi_q      <= {{2{b33_c[32]}}, b33_c[32:17]};
-            end
-
             mul_s1_val_q <= mul_s0_val_q;
-            if (mul_s0_val_q) begin
-                mul_s1_sz_q  <= mul_s0_sz_q;
-                mul_s1_sgn_q <= mul_s0_sgn_q;
-                p0_q         <= ma_lo_q * mb_lo_q;
-                p1_q         <= ma_hi_q * mb_lo_q;
-                p2_q         <= ma_lo_q * mb_hi_q;
-                p3_q         <= ma_hi_q * mb_hi_q;
-            end
-
             mul_s2_val_q <= mul_s1_val_q;
-            if (mul_s1_val_q) begin
-                mul_s2_sz_q <= mul_s1_sz_q;
-                mul_prod_q  <= mul_sum66_c[63:0];
-                mul_ovf_q   <= mul_ovf_c;
-            end
 
             case (div_st_q)
                 DIV_IDLE: begin

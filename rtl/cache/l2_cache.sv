@@ -65,7 +65,7 @@ module l2_cache
         ST_SNP_INV     = 5'd30
     } l2_state_e;
 
-    (* syn_encoding = "user" *) l2_state_e state_q;
+    (* syn_encoding = "user", maxfan = 64 *) l2_state_e state_q;
 
     // 8 independent 1-D byte-lane M10Ks (32K x 8 = 32 M10Ks each -> 256 M10Ks total).
     (* ramstyle = "M10K" *) logic [7:0] data_b0 [0:DATA_DEPTH-1];
@@ -115,68 +115,60 @@ module l2_cache
     logic [23:0]            plru_wdata;
 
     always_ff @(posedge clk_cpu) begin
-        if (data_we && data_be[0]) data_b0[data_addr] <= data_wdata[7:0];
-        if (data_we && data_be[1]) data_b1[data_addr] <= data_wdata[15:8];
-        if (data_we && data_be[2]) data_b2[data_addr] <= data_wdata[23:16];
-        if (data_we && data_be[3]) data_b3[data_addr] <= data_wdata[31:24];
-        if (data_we && data_be[4]) data_b4[data_addr] <= data_wdata[39:32];
-        if (data_we && data_be[5]) data_b5[data_addr] <= data_wdata[47:40];
-        if (data_we && data_be[6]) data_b6[data_addr] <= data_wdata[55:48];
-        if (data_we && data_be[7]) data_b7[data_addr] <= data_wdata[63:56];
-        data_r0_q <= data_b0[data_addr];
-        data_r1_q <= data_b1[data_addr];
-        data_r2_q <= data_b2[data_addr];
-        data_r3_q <= data_b3[data_addr];
-        data_r4_q <= data_b4[data_addr];
-        data_r5_q <= data_b5[data_addr];
-        data_r6_q <= data_b6[data_addr];
-        data_r7_q <= data_b7[data_addr];
+        if (data_we && data_be[0]) begin data_b0[data_addr] <= data_wdata[7:0];   data_r0_q <= data_wdata[7:0];   end else data_r0_q <= data_b0[data_addr];
+        if (data_we && data_be[1]) begin data_b1[data_addr] <= data_wdata[15:8];  data_r1_q <= data_wdata[15:8];  end else data_r1_q <= data_b1[data_addr];
+        if (data_we && data_be[2]) begin data_b2[data_addr] <= data_wdata[23:16]; data_r2_q <= data_wdata[23:16]; end else data_r2_q <= data_b2[data_addr];
+        if (data_we && data_be[3]) begin data_b3[data_addr] <= data_wdata[31:24]; data_r3_q <= data_wdata[31:24]; end else data_r3_q <= data_b3[data_addr];
+        if (data_we && data_be[4]) begin data_b4[data_addr] <= data_wdata[39:32]; data_r4_q <= data_wdata[39:32]; end else data_r4_q <= data_b4[data_addr];
+        if (data_we && data_be[5]) begin data_b5[data_addr] <= data_wdata[47:40]; data_r5_q <= data_wdata[47:40]; end else data_r5_q <= data_b5[data_addr];
+        if (data_we && data_be[6]) begin data_b6[data_addr] <= data_wdata[55:48]; data_r6_q <= data_wdata[55:48]; end else data_r6_q <= data_b6[data_addr];
+        if (data_we && data_be[7]) begin data_b7[data_addr] <= data_wdata[63:56]; data_r7_q <= data_wdata[63:56]; end else data_r7_q <= data_b7[data_addr];
     end
 
     assign data_rdata_q = {data_r7_q, data_r6_q, data_r5_q, data_r4_q,
                            data_r3_q, data_r2_q, data_r1_q, data_r0_q};
 
     always_ff @(posedge clk_cpu) begin
-        if (tag_we[0]) tag_w0[tag_addr] <= tag_wdata;
-        if (tag_we[1]) tag_w1[tag_addr] <= tag_wdata;
-        if (tag_we[2]) tag_w2[tag_addr] <= tag_wdata;
-        if (tag_we[3]) tag_w3[tag_addr] <= tag_wdata;
-        tag_r0_q <= tag_w0[tag_addr];
-        tag_r1_q <= tag_w1[tag_addr];
-        tag_r2_q <= tag_w2[tag_addr];
-        tag_r3_q <= tag_w3[tag_addr];
+        if (tag_we[0]) begin tag_w0[tag_addr] <= tag_wdata; tag_r0_q <= tag_wdata; end else tag_r0_q <= tag_w0[tag_addr];
+        if (tag_we[1]) begin tag_w1[tag_addr] <= tag_wdata; tag_r1_q <= tag_wdata; end else tag_r1_q <= tag_w1[tag_addr];
+        if (tag_we[2]) begin tag_w2[tag_addr] <= tag_wdata; tag_r2_q <= tag_wdata; end else tag_r2_q <= tag_w2[tag_addr];
+        if (tag_we[3]) begin tag_w3[tag_addr] <= tag_wdata; tag_r3_q <= tag_wdata; end else tag_r3_q <= tag_w3[tag_addr];
     end
 
     always_ff @(posedge clk_cpu) begin
-        if (valid_we) valid_ram[meta_addr] <= valid_wdata;
-        if (dirty_we) dirty_ram[meta_addr] <= dirty_wdata;
-        if (plru_we)  plru_ram[meta_addr]  <= plru_wdata;
-        valid_r_q <= valid_ram[meta_addr];
-        dirty_r_q <= dirty_ram[meta_addr];
-        plru_r_q  <= plru_ram[meta_addr];
+        if (valid_we) begin valid_ram[meta_addr] <= valid_wdata; valid_r_q <= valid_wdata; end else valid_r_q <= valid_ram[meta_addr];
+        if (dirty_we) begin dirty_ram[meta_addr] <= dirty_wdata; dirty_r_q <= dirty_wdata; end else dirty_r_q <= dirty_ram[meta_addr];
+        if (plru_we)  begin plru_ram[meta_addr]  <= plru_wdata;  plru_r_q  <= plru_wdata;  end else plru_r_q  <= plru_ram[meta_addr];
     end
 
-    // Latched request, registered mem_req_q, shared line_buf_q, victim & sweep state.
-    host_req_t             req_q;
+    // Latched request, registered mem_req_q, M10K line buffer, victim & sweep state.
+    (* maxfan = 64 *) host_req_t             req_q;
     host_req_t             mem_req_q;
-    (* ramstyle = "logic" *) logic [63:0] line_buf_q [0:3];
+    (* ramstyle = "M10K, no_rw_check" *) logic [63:0] line_buf_ram [0:3];
+    logic                  lbuf_we;
+    logic [1:0]            lbuf_waddr, lbuf_raddr;
+    logic [63:0]           lbuf_wdata, lbuf_rdata_q;
     logic [7:0]            wb_be_q    [0:3];
     logic                  fill_ken_n_q;
     logic                  fill_is_wb_alloc_q;
-    logic [2:0]            beat_q;
-    logic [1:0]            active_way_q;
+    logic                  mrsp_rvalid_q;
+    logic [63:0]           mrsp_rdata_q;
+    logic                  mrsp_ken_n_q;
+    (* maxfan = 64 *) logic [2:0]            beat_q;
+    (* maxfan = 64 *) logic [1:0]            active_way_q;
     logic [TAG_BITS-1:0]   evict_tag_q;
-    logic [SET_BITS-1:0]   evict_set_q;
+    (* maxfan = 64 *) logic [SET_BITS-1:0]   evict_set_q;
     logic [31:0]           meta_valid_q;
     logic [31:0]           meta_dirty_q;
     logic [23:0]           meta_plru_q;
-    logic [SWEEP_BITS-1:0] sweep_cnt_q;
+    (* maxfan = 64 *) logic [SWEEP_BITS-1:0] sweep_cnt_q;
     logic [31:0]           wb_mask_q;
-    logic [2:0]            wb_sub_q;
+    (* maxfan = 64 *) logic [2:0]            wb_sub_q;
 
     // Snoop state.
     logic [31:5]           snp_addr_q;
     logic                  snp_inv_q;
+    logic                  snp_hold_q;
     logic                  snp_done_q;
     logic                  snp_hit_dirty_q;
     logic                  snp_wb_done_q;
@@ -195,9 +187,10 @@ module l2_cache
     wire [TAG_BITS-1:0] snp_tag = snp_addr_q[5 + SET_BITS +: TAG_BITS];
     wire [2:0]          snp_sub = snp_set[2:0];
 
-    wire req_smram_win   = (!req_q.smiact_n) && (req_q.addr[31:17] == 15'h0005);
-    wire req_bypass      = req_q.is_io || req_q.is_special || req_q.lock ||
-                           req_smram_win || (snp_done_q && req_q.we);
+    // Locked memory cycles look up L2 coherently so dirty WB lines are never bypassed.
+    wire req_mmio_win    = (req_q.addr[31:17] == 15'h0005);
+    wire req_bypass      = req_q.is_io || req_q.is_special ||
+                           req_mmio_win || (snp_done_q && req_q.we && (req_q.addr[31:5] == snp_addr_q));
     wire req_all_full_be = (wb_be_q[0] == 8'hFF) && (wb_be_q[1] == 8'hFF) &&
                            (wb_be_q[2] == 8'hFF) && (wb_be_q[3] == 8'hFF);
 
@@ -279,9 +272,9 @@ module l2_cache
         else                        wb_first_bit = {2'd3, ctz8(wb_mask_q[31:24])};
     end
 
-    wire        is_snp_meta   = (state_q == ST_SNP_INV || state_q == ST_SNP_WR || state_q == ST_PASS_BWR);
+    wire        is_snp_meta   = (state_q == ST_SNP_INV || state_q == ST_SNP_WR || state_q == ST_PASS_BWR || state_q == ST_PASS_WR);
     wire [2:0]  meta_sub_sel  = is_snp_meta ? snp_sub : req_sub;
-    wire [1:0]  meta_way_sel  = (state_q == ST_PASS_BWR) ? snp_hit_way_q : active_way_q;
+    wire [1:0]  meta_way_sel  = (state_q == ST_PASS_BWR || state_q == ST_PASS_WR) ? snp_hit_way_q : active_way_q;
     wire [31:0] meta_bit_mask = 32'd1 << {meta_sub_sel, meta_way_sel};
     logic [23:0] plru_upd_vec;
 
@@ -290,8 +283,72 @@ module l2_cache
         plru_upd_vec[req_sub * 3 +: 3] = plru_update(meta_plru_q[req_sub * 3 +: 3], active_way_q);
     end
 
+    wire [1:0] fill_qw          = fill_is_wb_alloc_q ? beat_q[1:0] : (req_qw ^ beat_q[1:0]);
+    wire [1:0] fill_next_qw     = fill_is_wb_alloc_q ? (beat_q[1:0] + 2'd1) : (req_qw ^ (beat_q[1:0] + 2'd1));
+    wire       lookup_vic_dirty = cur_valid[victim_way] && cur_dirty[victim_way];
+
+    always_ff @(posedge clk_cpu) begin
+        if (lbuf_we) line_buf_ram[lbuf_waddr] <= lbuf_wdata;
+        lbuf_rdata_q <= line_buf_ram[lbuf_raddr];
+    end
+
     always_comb begin
-        data_addr   = '0;
+        lbuf_we    = 1'b0;
+        lbuf_waddr = beat_q[1:0];
+        lbuf_wdata = data_rdata_q;
+        lbuf_raddr = 2'd0;
+
+        case (state_q)
+            ST_IDLE: begin
+                lbuf_waddr = 2'd0;
+                lbuf_wdata = cpu_req.wdata;
+                if (!snp_hold_q && cpu_req.valid && cpu_req.we && cpu_req.burst4) begin
+                    lbuf_we = 1'b1;
+                end
+            end
+            ST_RX_BURST: begin
+                lbuf_waddr = beat_q[1:0];
+                lbuf_wdata = cpu_req.wdata;
+                if (cpu_req.valid) begin
+                    lbuf_we = 1'b1;
+                    if ((beat_q == 3'd3) && req_bypass) lbuf_raddr = 2'd1;
+                end
+            end
+            ST_LOOKUP: begin
+                if (!is_hit && req_q.we && req_q.burst4 && !(req_all_full_be && !lookup_vic_dirty))
+                    lbuf_raddr = 2'd1;
+                else
+                    lbuf_raddr = 2'd0;
+            end
+            ST_HIT_WR: begin
+                lbuf_raddr = beat_q[1:0] + 2'd1;
+            end
+            ST_FILL_WAIT: begin
+                lbuf_raddr = req_qw;
+                lbuf_waddr = req_qw ^ beat_q[1:0];
+                lbuf_wdata = mrsp_rdata_q;
+                if (mrsp_rvalid_q) begin
+                    lbuf_we = 1'b1;
+                end
+            end
+            ST_FILL_WR: begin
+                lbuf_raddr = fill_next_qw;
+            end
+            ST_EVICT_RD, ST_SNP_RD, ST_WB_DATA_RD: begin
+                lbuf_we    = 1'b1;
+                lbuf_waddr = beat_q[1:0];
+                lbuf_wdata = data_rdata_q;
+                lbuf_raddr = (beat_q == 3'd3) ? 2'd1 : 2'd0;
+            end
+            ST_EVICT_WR, ST_PASS_BWR, ST_SNP_WR, ST_WB_DATA_WR: begin
+                lbuf_raddr = mem_rsp.ready ? (beat_q[1:0] + 2'd2) : (beat_q[1:0] + 2'd1);
+            end
+            default: ;
+        endcase
+    end
+
+    always_comb begin
+        data_addr   = {active_way_q, req_set, req_qw};
         data_we     = 1'b0;
         data_be     = 8'h00;
         data_wdata  = 64'd0;
@@ -327,7 +384,7 @@ module l2_cache
             end
 
             ST_IDLE: begin
-                cpu_rsp.ready = !(snoop_req.valid && !snp_done_q);
+                cpu_rsp.ready = !snp_hold_q;
             end
 
             ST_REQ_DEC, ST_RX_BURST, ST_LOOKUP: begin
@@ -353,7 +410,7 @@ module l2_cache
                 data_addr  = {active_way_q, req_set, req_q.burst4 ? beat_q[1:0] : req_qw};
                 data_we    = 1'b1;
                 data_be    = req_q.burst4 ? wb_be_q[beat_q[1:0]] : req_q.be;
-                data_wdata = req_q.burst4 ? line_buf_q[beat_q[1:0]] : req_q.wdata;
+                data_wdata = req_q.burst4 ? lbuf_rdata_q : req_q.wdata;
                 if (beat_q == 3'd0) begin
                     meta_addr   = req_set[SET_BITS-1:3];
                     dirty_we    = 1'b1;
@@ -363,10 +420,10 @@ module l2_cache
             end
 
             ST_FILL_WAIT: begin
-                if (mem_rsp.rvalid) begin
+                if (mrsp_rvalid_q) begin
                     cpu_rsp.rvalid = 1'b1;
-                    cpu_rsp.rdata  = mem_rsp.rdata;
-                    cpu_rsp.ken_n  = mem_rsp.ken_n;
+                    cpu_rsp.rdata  = mrsp_rdata_q;
+                    cpu_rsp.ken_n  = mrsp_ken_n_q;
                 end
             end
 
@@ -387,10 +444,10 @@ module l2_cache
             end
 
             ST_FILL_WR: begin
-                data_addr  = {active_way_q, req_set, beat_q[1:0]};
+                data_addr  = {active_way_q, req_set, fill_qw};
                 data_we    = 1'b1;
                 data_be    = 8'hFF;
-                data_wdata = line_buf_q[beat_q[1:0]];
+                data_wdata = lbuf_rdata_q;
                 if (beat_q == 3'd3) begin
                     tag_addr    = req_set;
                     tag_we      = 4'b0001 << active_way_q;
@@ -406,14 +463,14 @@ module l2_cache
             end
 
             ST_PASS_RD_WT: begin
-                if (mem_rsp.rvalid) begin
+                if (mrsp_rvalid_q) begin
                     cpu_rsp.rvalid = 1'b1;
-                    cpu_rsp.rdata  = mem_rsp.rdata;
+                    cpu_rsp.rdata  = mrsp_rdata_q;
                     cpu_rsp.ken_n  = 1'b1;
                 end
             end
 
-            ST_PASS_BWR: begin
+            ST_PASS_WR, ST_PASS_BWR: begin
                 if (beat_q == 3'd0 && snp_done_q && snp_clean_hit_q && (req_q.addr[31:5] == snp_addr_q)) begin
                     meta_addr   = snp_set[SET_BITS-1:3];
                     valid_we    = 1'b1;
@@ -483,6 +540,9 @@ module l2_cache
             evict_set_q        <= '0;
             fill_ken_n_q       <= 1'b1;
             fill_is_wb_alloc_q <= 1'b0;
+            mrsp_rvalid_q      <= 1'b0;
+            mrsp_rdata_q       <= 64'd0;
+            mrsp_ken_n_q       <= 1'b1;
             meta_valid_q       <= 32'd0;
             meta_dirty_q       <= 32'd0;
             meta_plru_q        <= 24'd0;
@@ -490,6 +550,7 @@ module l2_cache
             wb_sub_q           <= 3'd0;
             snp_addr_q         <= '0;
             snp_inv_q          <= 1'b0;
+            snp_hold_q         <= 1'b0;
             snp_done_q         <= 1'b0;
             snp_hit_dirty_q    <= 1'b0;
             snp_wb_done_q      <= 1'b0;
@@ -498,11 +559,23 @@ module l2_cache
             cmp_sub_q          <= 3'd0;
             cmp_tag_q          <= '0;
         end else begin
+            mrsp_rvalid_q <= mem_rsp.rvalid;
+            if (mem_rsp.rvalid) begin
+                mrsp_rdata_q <= mem_rsp.rdata;
+                mrsp_ken_n_q <= mem_rsp.ken_n;
+            end
             if (!snoop_req.valid) begin
+                snp_hold_q      <= 1'b0;
                 snp_done_q      <= 1'b0;
                 snp_hit_dirty_q <= 1'b0;
                 snp_wb_done_q   <= 1'b0;
                 snp_clean_hit_q <= 1'b0;
+            end else if (snp_done_q) begin
+                snp_hold_q <= 1'b0;
+            end else if ((state_q != ST_SNP_TAG) && (state_q != ST_SNP_CMP) &&
+                         (state_q != ST_SNP_INV) && (state_q != ST_SNP_RD_PRE) &&
+                         (state_q != ST_SNP_RD)  && (state_q != ST_SNP_WR)) begin
+                snp_hold_q <= 1'b1;
             end
 
             case (state_q)
@@ -517,7 +590,8 @@ module l2_cache
 
                 ST_IDLE: begin
                     beat_q <= 3'd0;
-                    if (snoop_req.valid && !snp_done_q) begin
+                    if (snp_hold_q) begin
+                        snp_hold_q <= 1'b0;
                         snp_addr_q <= snoop_req.addr;
                         snp_inv_q  <= snoop_req.inv;
                         cmp_sub_q  <= snoop_req.addr[7:5];
@@ -528,10 +602,9 @@ module l2_cache
                         cmp_sub_q <= cpu_req.addr[7:5];
                         cmp_tag_q <= cpu_req.addr[5 + SET_BITS +: TAG_BITS];
                         if (cpu_req.we && cpu_req.burst4) begin
-                            line_buf_q[0] <= cpu_req.wdata;
-                            wb_be_q[0]    <= cpu_req.be;
-                            beat_q        <= 3'd1;
-                            state_q       <= ST_RX_BURST;
+                            wb_be_q[0] <= cpu_req.be;
+                            beat_q     <= 3'd1;
+                            state_q    <= ST_RX_BURST;
                         end else begin
                             state_q <= ST_REQ_DEC;
                         end
@@ -558,15 +631,14 @@ module l2_cache
 
                 ST_RX_BURST: begin
                     if (cpu_req.valid) begin
-                        line_buf_q[beat_q[1:0]] <= cpu_req.wdata;
-                        wb_be_q[beat_q[1:0]]    <= cpu_req.be;
+                        wb_be_q[beat_q[1:0]] <= cpu_req.be;
                         if (beat_q == 3'd3) begin
                             beat_q           <= 3'd0;
                             mem_req_q        <= req_q;
                             mem_req_q.we     <= 1'b1;
                             mem_req_q.burst4 <= 1'b1;
                             mem_req_q.addr   <= {req_q.addr[31:5], 2'd0, 3'b000};
-                            mem_req_q.wdata  <= line_buf_q[0];
+                            mem_req_q.wdata  <= lbuf_rdata_q;
                             mem_req_q.be     <= wb_be_q[0];
                             if (req_bypass) begin
                                 mem_req_q.valid <= 1'b1;
@@ -648,9 +720,8 @@ module l2_cache
                 end
 
                 ST_FILL_WAIT: begin
-                    if (mem_rsp.rvalid) begin
-                        line_buf_q[req_qw ^ beat_q[1:0]] <= mem_rsp.rdata;
-                        if (beat_q == 3'd0) fill_ken_n_q <= mem_rsp.ken_n;
+                    if (mrsp_rvalid_q) begin
+                        if (beat_q == 3'd0) fill_ken_n_q <= mrsp_ken_n_q;
                         if (beat_q == 3'd3) begin
                             beat_q  <= 3'd0;
                             state_q <= fill_ken_n_q ? ST_IDLE : ST_FILL_WR;
@@ -666,7 +737,6 @@ module l2_cache
                 end
 
                 ST_EVICT_RD: begin
-                    line_buf_q[beat_q[1:0]] <= data_rdata_q;
                     if (beat_q == 3'd3) begin
                         beat_q           <= 3'd0;
                         mem_req_q        <= host_req_idle();
@@ -674,7 +744,7 @@ module l2_cache
                         mem_req_q.we     <= 1'b1;
                         mem_req_q.burst4 <= 1'b1;
                         mem_req_q.addr   <= {evict_tag_q, evict_set_q, 2'd0, 3'b000};
-                        mem_req_q.wdata  <= line_buf_q[0];
+                        mem_req_q.wdata  <= lbuf_rdata_q;
                         mem_req_q.be     <= 8'hFF;
                         state_q          <= ST_EVICT_WR;
                     end else begin
@@ -698,7 +768,7 @@ module l2_cache
                             nb              = beat_q[1:0] + 2'd1;
                             beat_q          <= beat_q + 3'd1;
                             mem_req_q.addr  <= {evict_tag_q, evict_set_q, nb, 3'b000};
-                            mem_req_q.wdata <= line_buf_q[nb];
+                            mem_req_q.wdata <= lbuf_rdata_q;
                         end
                     end
                 end
@@ -721,7 +791,7 @@ module l2_cache
                 end
 
                 ST_PASS_RD_WT: begin
-                    if (mem_rsp.rvalid) begin
+                    if (mrsp_rvalid_q) begin
                         if (!req_q.burst4 || beat_q == 3'd3) state_q <= ST_IDLE;
                         else                                 beat_q  <= beat_q + 3'd1;
                     end
@@ -745,7 +815,7 @@ module l2_cache
                             nb              = beat_q[1:0] + 2'd1;
                             beat_q          <= beat_q + 3'd1;
                             mem_req_q.addr  <= {req_q.addr[31:5], nb, 3'b000};
-                            mem_req_q.wdata <= line_buf_q[nb];
+                            mem_req_q.wdata <= lbuf_rdata_q;
                             mem_req_q.be    <= wb_be_q[nb];
                         end
                     end
@@ -791,7 +861,6 @@ module l2_cache
                 end
 
                 ST_SNP_RD: begin
-                    line_buf_q[beat_q[1:0]] <= data_rdata_q;
                     if (beat_q == 3'd3) begin
                         beat_q           <= 3'd0;
                         mem_req_q        <= host_req_idle();
@@ -799,7 +868,7 @@ module l2_cache
                         mem_req_q.we     <= 1'b1;
                         mem_req_q.burst4 <= 1'b1;
                         mem_req_q.addr   <= {evict_tag_q, evict_set_q, 2'd0, 3'b000};
-                        mem_req_q.wdata  <= line_buf_q[0];
+                        mem_req_q.wdata  <= lbuf_rdata_q;
                         mem_req_q.be     <= 8'hFF;
                         state_q          <= ST_SNP_WR;
                     end else begin
@@ -822,7 +891,7 @@ module l2_cache
                             nb              = beat_q[1:0] + 2'd1;
                             beat_q          <= beat_q + 3'd1;
                             mem_req_q.addr  <= {evict_tag_q, evict_set_q, nb, 3'b000};
-                            mem_req_q.wdata <= line_buf_q[nb];
+                            mem_req_q.wdata <= lbuf_rdata_q;
                         end
                     end
                 end
@@ -874,7 +943,6 @@ module l2_cache
                 end
 
                 ST_WB_DATA_RD: begin
-                    line_buf_q[beat_q[1:0]] <= data_rdata_q;
                     if (beat_q == 3'd3) begin
                         beat_q           <= 3'd0;
                         mem_req_q        <= host_req_idle();
@@ -882,7 +950,7 @@ module l2_cache
                         mem_req_q.we     <= 1'b1;
                         mem_req_q.burst4 <= 1'b1;
                         mem_req_q.addr   <= {evict_tag_q, evict_set_q, 2'd0, 3'b000};
-                        mem_req_q.wdata  <= line_buf_q[0];
+                        mem_req_q.wdata  <= lbuf_rdata_q;
                         mem_req_q.be     <= 8'hFF;
                         state_q          <= ST_WB_DATA_WR;
                     end else begin
@@ -901,7 +969,7 @@ module l2_cache
                             nb              = beat_q[1:0] + 2'd1;
                             beat_q          <= beat_q + 3'd1;
                             mem_req_q.addr  <= {evict_tag_q, evict_set_q, nb, 3'b000};
-                            mem_req_q.wdata <= line_buf_q[nb];
+                            mem_req_q.wdata <= lbuf_rdata_q;
                         end
                     end
                 end

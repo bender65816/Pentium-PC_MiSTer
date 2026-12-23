@@ -8,12 +8,21 @@ set_clock_groups -asynchronous -group [get_clocks {emu|pll_sys_inst|*|divclk}]
 set_clock_groups -asynchronous -group [get_clocks {emu|pll_aud_inst|*|divclk}]
 set_clock_groups -asynchronous -group [get_clocks {emu|pll_vga_inst|*|divclk}]
 
-set_false_path -to [get_keepers {*_meta*}]
+set_false_path -to [get_keepers {*_meta1*}]
 
-# Tighten pll_hdmi & pll_vga setup targets during Fitter placement/routing so
-# 148.54 MHz / 108 MHz ascal M10K->DSP paths close across all 4 corners in STA.
+# Tighten pll_hdmi, pll_vga, & pll_sys setup targets during Fitter placement/routing
+# so 148.54 MHz / 108 MHz ascal M10K->DSP and 80.0 MHz CPU/SoC paths close across all 4 corners.
 if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofexecutable) eq "quartus_fit"} {
-    set_clock_uncertainty -add -setup 0.460 \
+    set_clock_uncertainty -add -setup 1.450 \
         -from [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}] \
         -to   [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}]
+    set_clock_uncertainty -add -setup 0.450 \
+        -from [get_clocks {emu|pll_vga_inst|*|divclk}] \
+        -to   [get_clocks {emu|pll_vga_inst|*|divclk}]
+    set_clock_uncertainty -add -setup 0.650 \
+        -from [get_clocks {emu|pll_sys_inst|*|divclk}] \
+        -to   [get_clocks {emu|pll_sys_inst|*|divclk}]
+    set_clock_uncertainty -add -setup 0.350 \
+        -from [get_clocks {emu|pll_aud_inst|*|divclk}] \
+        -to   [get_clocks {emu|pll_aud_inst|*|divclk}]
 }

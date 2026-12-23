@@ -220,6 +220,8 @@ module tb_chipset_wrap
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .rst           (rst),
+        .por_rst       (rst),
+        .cfg_cpu_freq  (2'd0),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
         .hps_rtc       (hps_rtc),
@@ -241,6 +243,9 @@ module tb_chipset_wrap
         .isa_rsp       (isa_rsp),
         .ddr3_req      (ddr3_req),
         .ddr3_rsp      (ddr3_rsp),
+        .kbc_a20_gate  (1'b1),
+        .kbc_a20_we    (1'b0),
+        .kbc_rc_pulse  (1'b0),
         .pc_spkr_out   (pc_spkr_out),
         .acpi_soft_off (acpi_soft_off),
         .port80_post   (port80_post)

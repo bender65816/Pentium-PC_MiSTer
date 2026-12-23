@@ -51,7 +51,10 @@ module p1f_syn_top
 
     assign {aud_mode_bits, isa_req, ioctl_rom} = in_sr_q;
 
-    audio_subsys u_dut (
+    audio_subsys #(
+        .ENABLE_AWE32 (1'b1),
+        .ENABLE_GUS   (1'b1)
+    ) u_dut (
         .clk_cpu     (clk_cpu),
         .pci_ce      (1'b1),
         .clk_aud     (clk_aud),

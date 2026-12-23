@@ -45,22 +45,14 @@ module chipset_bios_flash
 
     // Reset-free synchronous M10K access (avoids Info 276007 and Warning 276020)
     always_ff @(posedge clk_cpu) begin
-        if (cache_we[0]) cache_b0[cache_addr] <= cache_wdata[7:0];
-        if (cache_we[1]) cache_b1[cache_addr] <= cache_wdata[15:8];
-        if (cache_we[2]) cache_b2[cache_addr] <= cache_wdata[23:16];
-        if (cache_we[3]) cache_b3[cache_addr] <= cache_wdata[31:24];
-        if (cache_we[4]) cache_b4[cache_addr] <= cache_wdata[39:32];
-        if (cache_we[5]) cache_b5[cache_addr] <= cache_wdata[47:40];
-        if (cache_we[6]) cache_b6[cache_addr] <= cache_wdata[55:48];
-        if (cache_we[7]) cache_b7[cache_addr] <= cache_wdata[63:56];
-        cache_rdata_q[7:0]   <= cache_b0[cache_addr];
-        cache_rdata_q[15:8]  <= cache_b1[cache_addr];
-        cache_rdata_q[23:16] <= cache_b2[cache_addr];
-        cache_rdata_q[31:24] <= cache_b3[cache_addr];
-        cache_rdata_q[39:32] <= cache_b4[cache_addr];
-        cache_rdata_q[47:40] <= cache_b5[cache_addr];
-        cache_rdata_q[55:48] <= cache_b6[cache_addr];
-        cache_rdata_q[63:56] <= cache_b7[cache_addr];
+        if (cache_we[0]) begin cache_b0[cache_addr] <= cache_wdata[7:0];   cache_rdata_q[7:0]   <= cache_wdata[7:0];   end else cache_rdata_q[7:0]   <= cache_b0[cache_addr];
+        if (cache_we[1]) begin cache_b1[cache_addr] <= cache_wdata[15:8];  cache_rdata_q[15:8]  <= cache_wdata[15:8];  end else cache_rdata_q[15:8]  <= cache_b1[cache_addr];
+        if (cache_we[2]) begin cache_b2[cache_addr] <= cache_wdata[23:16]; cache_rdata_q[23:16] <= cache_wdata[23:16]; end else cache_rdata_q[23:16] <= cache_b2[cache_addr];
+        if (cache_we[3]) begin cache_b3[cache_addr] <= cache_wdata[31:24]; cache_rdata_q[31:24] <= cache_wdata[31:24]; end else cache_rdata_q[31:24] <= cache_b3[cache_addr];
+        if (cache_we[4]) begin cache_b4[cache_addr] <= cache_wdata[39:32]; cache_rdata_q[39:32] <= cache_wdata[39:32]; end else cache_rdata_q[39:32] <= cache_b4[cache_addr];
+        if (cache_we[5]) begin cache_b5[cache_addr] <= cache_wdata[47:40]; cache_rdata_q[47:40] <= cache_wdata[47:40]; end else cache_rdata_q[47:40] <= cache_b5[cache_addr];
+        if (cache_we[6]) begin cache_b6[cache_addr] <= cache_wdata[55:48]; cache_rdata_q[55:48] <= cache_wdata[55:48]; end else cache_rdata_q[55:48] <= cache_b6[cache_addr];
+        if (cache_we[7]) begin cache_b7[cache_addr] <= cache_wdata[63:56]; cache_rdata_q[63:56] <= cache_wdata[63:56]; end else cache_rdata_q[63:56] <= cache_b7[cache_addr];
     end
 
     typedef enum logic [2:0] {
@@ -94,6 +86,9 @@ module chipset_bios_flash
     logic [63:0]  lat_wdata_q;
     logic [7:0]   lat_be_q;
     logic         cache_rvalid_q;
+    logic         ddr_rvalid_q;
+    logic         id_rvalid_q;
+    logic [63:0]  ddr_rdata_q;
 
     // ioctl BIOS download latch (16-bit word -> 64-bit DDR3 + 16 KB M10K cache)
     logic         ioctl_pend_q;
@@ -104,24 +99,30 @@ module chipset_bios_flash
     logic ioctl_hit;
     assign ioctl_hit = bios_ioctl.download && (bios_ioctl.index == 8'h00) && bios_ioctl.wr && !ioctl_pend_q;
 
-    // Lowest active byte lane for JEDEC command decoding
-    logic [2:0]  first_lane;
-    logic [7:0]  cmd_byte;
+    // Pre-register lowest active byte lane and JEDEC command byte while !req_valid (H_MEM_DEC)
+    logic [2:0]  first_lane_c, first_lane_q;
+    logic [7:0]  cmd_byte_q;
     logic [14:0] cmd_addr15;
 
     always_comb begin
-        first_lane = 3'd0;
-        if (req_be[0])      first_lane = 3'd0;
-        else if (req_be[1]) first_lane = 3'd1;
-        else if (req_be[2]) first_lane = 3'd2;
-        else if (req_be[3]) first_lane = 3'd3;
-        else if (req_be[4]) first_lane = 3'd4;
-        else if (req_be[5]) first_lane = 3'd5;
-        else if (req_be[6]) first_lane = 3'd6;
-        else if (req_be[7]) first_lane = 3'd7;
+        first_lane_c = 3'd0;
+        if (req_be[0])      first_lane_c = 3'd0;
+        else if (req_be[1]) first_lane_c = 3'd1;
+        else if (req_be[2]) first_lane_c = 3'd2;
+        else if (req_be[3]) first_lane_c = 3'd3;
+        else if (req_be[4]) first_lane_c = 3'd4;
+        else if (req_be[5]) first_lane_c = 3'd5;
+        else if (req_be[6]) first_lane_c = 3'd6;
+        else if (req_be[7]) first_lane_c = 3'd7;
 
-        cmd_byte   = req_wdata[first_lane * 8 +: 8];
-        cmd_addr15 = {req_addr[14:3], first_lane};
+        cmd_addr15 = {req_addr[14:3], first_lane_q};
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (!req_valid) begin
+            first_lane_q <= first_lane_c;
+            cmd_byte_q   <= req_wdata[first_lane_c * 8 +: 8];
+        end
     end
 
     logic req_in_top16k;
@@ -152,7 +153,7 @@ module chipset_bios_flash
         end else if ((fsm_q == F_IDLE) && !ioctl_pend_q && req_valid && !req_we && !jedec_id_q && req_in_top16k) begin
             cache_addr  = req_addr[13:3];
         end else if (fsm_q == F_CACHE_RD) begin
-            cache_addr  = {lat_word_q[10:2], lat_word_q[1:0] + beat_q};
+            cache_addr  = {lat_word_q[10:2], lat_word_q[1:0] ^ beat_q};
         end
     end
 
@@ -169,9 +170,10 @@ module chipset_bios_flash
         end else if (fsm_q == F_DDR_RD_REQ) begin
             ddr_req.valid    = 1'b1;
             ddr_req.we       = 1'b0;
-            ddr_req.addr     = DDR3_BIOS_BASE + {14'd0, lat_word_q};
+            ddr_req.addr     = DDR3_BIOS_BASE + {14'd0, lat_word_q[14:2],
+                                                 lat_burst4_q ? (lat_word_q[1:0] ^ beat_q) : lat_word_q[1:0]};
             ddr_req.be       = 8'hFF;
-            ddr_req.burstcnt = lat_burst4_q ? 8'd4 : 8'd1;
+            ddr_req.burstcnt = (lat_burst4_q && (lat_word_q[1:0] == 2'b00)) ? 8'd4 : 8'd1;
         end else if (fsm_q == F_DDR_WR) begin
             ddr_req.valid    = 1'b1;
             ddr_req.we       = 1'b1;
@@ -190,20 +192,20 @@ module chipset_bios_flash
         rsp_rvalid = 1'b0;
         rsp_rdata  = 64'd0;
 
-        if ((fsm_q == F_IDLE) && !ioctl_pend_q && !ioctl_hit) begin
+        if ((fsm_q == F_IDLE) && !cache_rvalid_q && !ddr_rvalid_q && !id_rvalid_q && !ioctl_pend_q && !ioctl_hit) begin
             rsp_ready = 1'b1;
         end
 
         if (cache_rvalid_q) begin
             rsp_rvalid = 1'b1;
             rsp_rdata  = cache_rdata_q;
-        end else if (fsm_q == F_ID_RD) begin
+        end else if (ddr_rvalid_q) begin
+            rsp_rvalid = 1'b1;
+            rsp_rdata  = ddr_rdata_q;
+        end else if (id_rvalid_q) begin
             rsp_rvalid = 1'b1;
             // SST 29EE020 Software ID: 0xBF (Mfr) at even byte, 0x10 (Dev) at odd byte
             rsp_rdata  = {4{8'h10, 8'hBF}};
-        end else if (fsm_q == F_DDR_RD_DAT) begin
-            rsp_rvalid = ddr_rsp.rvalid;
-            rsp_rdata  = ddr_rsp.rdata;
         end
     end
 
@@ -221,12 +223,18 @@ module chipset_bios_flash
             lat_wdata_q    <= 64'd0;
             lat_be_q       <= 8'h00;
             cache_rvalid_q <= 1'b0;
+            ddr_rvalid_q   <= 1'b0;
+            id_rvalid_q    <= 1'b0;
+            ddr_rdata_q    <= 64'd0;
             ioctl_pend_q   <= 1'b0;
             ioctl_word_q   <= 15'd0;
             ioctl_wdata_q  <= 64'd0;
             ioctl_be_q     <= 8'h00;
         end else begin
             cache_rvalid_q <= 1'b0;
+            ddr_rvalid_q   <= (fsm_q == F_DDR_RD_DAT) && ddr_rsp.rvalid;
+            id_rvalid_q    <= (fsm_q == F_ID_RD);
+            if ((fsm_q == F_DDR_RD_DAT) && ddr_rsp.rvalid) ddr_rdata_q <= ddr_rsp.rdata;
 
             // ioctl download to DDR3
             if (ioctl_hit) begin
@@ -281,14 +289,14 @@ module chipset_bios_flash
                         end else if (flash_we_en) begin
                             case (jedec_q)
                                 J_IDLE: begin
-                                    if ((cmd_addr15 == 15'h5555) && (cmd_byte == 8'hAA)) begin
+                                    if ((cmd_addr15 == 15'h5555) && (cmd_byte_q == 8'hAA)) begin
                                         jedec_q <= J_UNLOCK1;
-                                    end else if (cmd_byte == 8'hF0) begin
+                                    end else if (cmd_byte_q == 8'hF0) begin
                                         jedec_id_q <= 1'b0;
                                     end
                                 end
                                 J_UNLOCK1: begin
-                                    if ((cmd_addr15 == 15'h2AAA) && (cmd_byte == 8'h55)) begin
+                                    if ((cmd_addr15 == 15'h2AAA) && (cmd_byte_q == 8'h55)) begin
                                         jedec_q <= J_UNLOCK2;
                                     end else begin
                                         jedec_q <= J_IDLE;
@@ -296,7 +304,7 @@ module chipset_bios_flash
                                 end
                                 J_UNLOCK2: begin
                                     if (cmd_addr15 == 15'h5555) begin
-                                        case (cmd_byte)
+                                        case (cmd_byte_q)
                                             8'h90: begin
                                                 jedec_id_q <= 1'b1;
                                                 jedec_q    <= J_IDLE;
@@ -331,7 +339,7 @@ module chipset_bios_flash
                                     end
                                 end
                                 J_ERASE1: begin
-                                    if ((cmd_addr15 == 15'h5555) && (cmd_byte == 8'hAA)) begin
+                                    if ((cmd_addr15 == 15'h5555) && (cmd_byte_q == 8'hAA)) begin
                                         jedec_q <= J_ERASE2;
                                     end else begin
                                         jedec_q <= J_IDLE;
@@ -366,8 +374,7 @@ module chipset_bios_flash
 
                 F_DDR_RD_REQ: begin
                     if (!ioctl_pend_q && ddr_rsp.ready) begin
-                        fsm_q  <= F_DDR_RD_DAT;
-                        beat_q <= 2'd0;
+                        fsm_q <= F_DDR_RD_DAT;
                     end
                 end
 
@@ -377,6 +384,9 @@ module chipset_bios_flash
                             fsm_q <= F_IDLE;
                         end else begin
                             beat_q <= beat_q + 2'd1;
+                            if (lat_word_q[1:0] != 2'b00) begin
+                                fsm_q <= F_DDR_RD_REQ;
+                            end
                         end
                     end
                 end

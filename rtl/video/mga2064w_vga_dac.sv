@@ -166,7 +166,7 @@ module mga2064w_vga_dac
     logic [3:0] gr00_q, gr01_q, gr02_q, gr06_q, gr07_q;
     logic [4:0] gr03_q;
     logic [1:0] gr04_q;
-    logic [2:0] gr05_q; // {bit3: rmode, bit1:0: wmode}
+    logic [3:0] gr05_q; // {bit4: host_oe, bit3: rmode, bit1:0: wmode}
     logic [7:0] gr08_q;
     logic [3:0] ar10_q; // {bit7: p54s, bit6: 8bit, bit3: blink, bit2: line_gfx}
     logic [3:0] ar14_q;
@@ -221,60 +221,41 @@ module mga2064w_vga_dac
     localparam logic [2:0] I2C_RD_DATA = 3'd5;
     localparam logic [2:0] I2C_RD_AK   = 3'd6;
 
-    function automatic logic [7:0] edid_rom(input logic [6:0] a);
-        case (a)
-            7'd0:   return 8'h00;
-            7'd1, 7'd2, 7'd3, 7'd4, 7'd5, 7'd6: return 8'hFF;
-            7'd7:   return 8'h00;
-            7'd8:   return 8'h36; // "MTX"
-            7'd9:   return 8'h98;
-            7'd10:  return 8'h64;
-            7'd11:  return 8'h20;
-            7'd16:  return 8'd1;
-            7'd17:  return 8'd7;
-            7'd18:  return 8'd1;
-            7'd19:  return 8'd3;
-            7'd20:  return 8'h0E;
-            7'd21:  return 8'd34;
-            7'd22:  return 8'd27;
-            7'd23:  return 8'd120;
-            7'd24:  return 8'hEA;
-            7'd35:  return 8'hBF;
-            7'd36:  return 8'hEF;
-            7'd38:  return 8'h81; // 1280x1024@60
-            7'd39:  return 8'h80;
-            7'd40:  return 8'h61; // 1024x768@60
-            7'd41:  return 8'h40;
-            7'd42:  return 8'h45; // 800x600@60
-            7'd43:  return 8'h40;
-            7'd44:  return 8'h31; // 640x480@60
-            7'd45:  return 8'h40;
-            7'd46, 7'd47, 7'd48, 7'd49, 7'd50, 7'd51, 7'd52, 7'd53: return 8'h01;
-            7'd54:  return 8'h30; // 108.00 MHz
-            7'd55:  return 8'h2A;
-            7'd56:  return 8'h00; // HActive=1280
-            7'd57:  return 8'h98;
-            7'd58:  return 8'h51;
-            7'd59:  return 8'h00; // VActive=1024
-            7'd60:  return 8'h2A;
-            7'd61:  return 8'h40;
-            7'd62:  return 8'h30;
-            7'd63:  return 8'h70;
-            7'd64:  return 8'h13;
-            7'd66:  return 8'h54;
-            7'd67:  return 8'h0E;
-            7'd68:  return 8'h11;
-            7'd71:  return 8'h1E;
-            7'd127: return 8'hBC; // Exact checksum
-            default: return 8'h00;
-        endcase
-    endfunction
-
-    // Single-instance EDID ROM lookup
+    // Reset-free synchronous M10K DDC2B EDID ROM (128 x 8 = 1 M10K)
+    (* romstyle = "M10K" *) logic [7:0] edid_mem [0:127];
     logic [6:0] edid_rd_addr;
     logic [7:0] edid_rd_byte;
+
+    initial begin
+        for (int i = 0; i < 128; i = i + 1) edid_mem[i] = 8'h00;
+        for (int i = 1; i <= 6; i = i + 1) edid_mem[i] = 8'hFF;
+        edid_mem[7'd8]   = 8'h36; edid_mem[7'd9]   = 8'h98;
+        edid_mem[7'd10]  = 8'h64; edid_mem[7'd11]  = 8'h20;
+        edid_mem[7'd16]  = 8'd1;  edid_mem[7'd17]  = 8'd7;
+        edid_mem[7'd18]  = 8'd1;  edid_mem[7'd19]  = 8'd3;
+        edid_mem[7'd20]  = 8'h0E; edid_mem[7'd21]  = 8'd34;
+        edid_mem[7'd22]  = 8'd27; edid_mem[7'd23]  = 8'd120;
+        edid_mem[7'd24]  = 8'hEA; edid_mem[7'd35]  = 8'hBF;
+        edid_mem[7'd36]  = 8'hEF;
+        edid_mem[7'd38]  = 8'h81; edid_mem[7'd39]  = 8'h80;
+        edid_mem[7'd40]  = 8'h61; edid_mem[7'd41]  = 8'h40;
+        edid_mem[7'd42]  = 8'h45; edid_mem[7'd43]  = 8'h40;
+        edid_mem[7'd44]  = 8'h31; edid_mem[7'd45]  = 8'h40;
+        for (int i = 46; i <= 53; i = i + 1) edid_mem[i] = 8'h01;
+        edid_mem[7'd54]  = 8'h30; edid_mem[7'd55]  = 8'h2A;
+        edid_mem[7'd56]  = 8'h00; edid_mem[7'd57]  = 8'h98;
+        edid_mem[7'd58]  = 8'h51; edid_mem[7'd59]  = 8'h00;
+        edid_mem[7'd60]  = 8'h2A; edid_mem[7'd61]  = 8'h40;
+        edid_mem[7'd62]  = 8'h30; edid_mem[7'd63]  = 8'h70;
+        edid_mem[7'd64]  = 8'h13; edid_mem[7'd66]  = 8'h54;
+        edid_mem[7'd67]  = 8'h0E; edid_mem[7'd68]  = 8'h11;
+        edid_mem[7'd71]  = 8'h1E; edid_mem[7'd127] = 8'hBC;
+    end
+
     assign edid_rd_addr = (i2c_state_q == I2C_RD_AK) ? (i2c_edid_ptr_q + 7'd1) : i2c_edid_ptr_q;
-    assign edid_rd_byte = edid_rom(edid_rd_addr);
+    always_ff @(posedge clk_cpu) begin
+        edid_rd_byte <= edid_mem[edid_rd_addr];
+    end
 
     logic i2c_scl_line, i2c_sda_line;
     assign i2c_scl_line = ~(xgenio_ctl_q[1] & ~xgenio_dat_q[1]);
@@ -367,8 +348,9 @@ module mga2064w_vga_dac
             end else if (!any_dac_valid && vga_io_valid && vga_io_we) begin
                 case (vga_io_port)
                     7'h10:        shd_wr_en = attr_ff_q;
-                    7'h15, 7'h1F, 7'h2F: shd_wr_en = 1'b1;
-                    7'h05, 7'h25: shd_wr_en = !cr_prot;
+                    7'h15, 7'h1F: shd_wr_en = 1'b1;
+                    7'h2F:        shd_wr_en = (crtcext_idx_q < 3'd6);
+                    7'h05, 7'h25: shd_wr_en = !cr_prot && (vga_io_port[5] == misc_q[0]);
                     default:      shd_wr_en = 1'b0;
                 endcase
             end
@@ -442,7 +424,7 @@ module mga2064w_vga_dac
             gr02_q         <= 4'h0;
             gr03_q         <= 5'h0;
             gr04_q         <= 2'd0;
-            gr05_q         <= 3'b000;
+            gr05_q         <= 4'b1000;
             gr06_q         <= 4'hE;
             gr07_q         <= 4'hF;
             gr08_q         <= 8'hFF;
@@ -671,11 +653,11 @@ module mga2064w_vga_dac
                                     6'h2C: xplladdr_q   <= any_dac_wdata[5:0];
                                     6'h2D: begin
                                         if (xplladdr_q[1:0] <= 2'd2) pix_pll_q[xplladdr_q[1:0]] <= any_dac_wdata[5:0];
-                                        if (xplladdr_q[1:0] == 2'd2) begin xplladdr_q[1:0] <= 2'd0; pll_calc_trig <= 1'b1; end
-                                        else xplladdr_q[1:0] <= xplladdr_q[1:0] + 2'd1;
+                                        if (xplladdr_q[1:0] == 2'd2) pll_calc_trig <= 1'b1;
+                                        if (xplladdr_q[1:0] != 2'd3) xplladdr_q[1:0] <= xplladdr_q[1:0] + 2'd1;
                                     end
-                                    6'h2E: xplladdr_q[3:2] <= (xplladdr_q[3:2] == 2'd2) ? 2'd0 : (xplladdr_q[3:2] + 2'd1);
-                                    6'h2F: xplladdr_q[5:4] <= (xplladdr_q[5:4] == 2'd2) ? 2'd0 : (xplladdr_q[5:4] + 2'd1);
+                                    6'h2E: if (xplladdr_q[3:2] != 2'd3) xplladdr_q[3:2] <= xplladdr_q[3:2] + 2'd1;
+                                    6'h2F: if (xplladdr_q[5:4] != 2'd3) xplladdr_q[5:4] <= xplladdr_q[5:4] + 2'd1;
                                     default: ;
                                 endcase
                             end
@@ -714,10 +696,10 @@ module mga2064w_vga_dac
                                 case (dac_widx_q[5:0])
                                     6'h01: io_rd_imm_q <= 8'h21;
                                     6'h2B: io_rd_imm_q <= {3'b000, i2c_scl_line, 1'b0, i2c_sda_line, 2'b00};
-                                    6'h2D: io_rd_imm_q <= {1'b0, (xplladdr_q[1:0] == 2'd2),
+                                    6'h2D: io_rd_imm_q <= {1'b0, xplladdr_q[1],
                                                            (xplladdr_q[1:0] <= 2'd2) ? pix_pll_q[xplladdr_q[1:0]] : 6'd0};
-                                    6'h2E: begin io_rd_src_q <= RDSRC_SHD; io_rd_lock6_q <= (xplladdr_q[3:2] == 2'd2); end
-                                    6'h2F: begin io_rd_src_q <= RDSRC_SHD; io_rd_lock6_q <= (xplladdr_q[5:4] == 2'd2); end
+                                    6'h2E: begin io_rd_src_q <= RDSRC_SHD; io_rd_lock6_q <= xplladdr_q[3]; end
+                                    6'h2F: begin io_rd_src_q <= RDSRC_SHD; io_rd_lock6_q <= xplladdr_q[5]; end
                                     6'h39: begin io_rd_src_q <= RDSRC_SHD; io_rd_lock6_q <= 1'b1; end
                                     6'h3A: io_rd_imm_q <= 8'h00;
                                     6'h3F: io_rd_imm_q <= 8'h26;
@@ -764,16 +746,17 @@ module mga2064w_vga_dac
                                     4'h2: gr02_q <= vga_io_wdata[3:0];
                                     4'h3: gr03_q <= vga_io_wdata[4:0];
                                     4'h4: gr04_q <= vga_io_wdata[1:0];
-                                    4'h5: gr05_q <= {vga_io_wdata[3], vga_io_wdata[1:0]};
+                                    4'h5: gr05_q <= {vga_io_wdata[4:3], vga_io_wdata[1:0]};
                                     4'h6: gr06_q <= vga_io_wdata[3:0];
                                     4'h7: gr07_q <= vga_io_wdata[3:0];
                                     4'h8: gr08_q <= vga_io_wdata;
                                     default: ;
                                 endcase
                             end
-                            7'h04, 7'h24: crtc_idx_q <= vga_io_wdata[4:0];
+                            7'h04, 7'h24: if (vga_io_port[5] == misc_q[0]) crtc_idx_q <= vga_io_wdata[4:0];
                             7'h05, 7'h25: begin
-                                if (!(cr11_q[4] && (crtc_idx_q < 5'h08) && (crtc_idx_q != 5'h07))) begin
+                                if ((vga_io_port[5] == misc_q[0]) &&
+                                    !(cr11_q[4] && (crtc_idx_q < 5'h08) && (crtc_idx_q != 5'h07))) begin
                                     case (crtc_idx_q)
                                         5'h00: cr00_q <= vga_io_wdata;
                                         5'h01: cr01_q <= vga_io_wdata;
@@ -818,13 +801,29 @@ module mga2064w_vga_dac
                         io_rd_imm_q     <= 8'h00;
                         case (vga_io_port)
                             7'h10: io_rd_imm_q <= {2'b00, attr_pas_q, attr_idx_q};
-                            7'h11, 7'h15, 7'h1F, 7'h05, 7'h25, 7'h2F: io_rd_src_q <= RDSRC_SHD;
+                            7'h11, 7'h15, 7'h1F: io_rd_src_q <= RDSRC_SHD;
+                            7'h2F: begin
+                                // MGA-2064W only implements CRTCEXT0..5; CRTCEXT6..7 are unimplemented
+                                // (VBE 2.0 BIOS probes CRTCEXT7 with 0xA5 and aborts 4F02h if it latches)
+                                if (crtcext_idx_q < 3'd6) io_rd_src_q <= RDSRC_SHD;
+                            end
+                            7'h05, 7'h25: begin
+                                if (vga_io_port[5] == misc_q[0]) io_rd_src_q <= RDSRC_SHD;
+                                else                             io_rd_imm_q <= 8'hFF;
+                            end
                             7'h12: io_rd_imm_q <= 8'h10;
                             7'h14: io_rd_imm_q <= {5'd0, seq_idx_q};
                             7'h1C: io_rd_imm_q <= misc_q;
                             7'h1E: io_rd_imm_q <= {4'd0, gc_idx_q};
-                            7'h04, 7'h24: io_rd_imm_q <= {3'd0, crtc_idx_q};
-                            7'h0A, 7'h2A: begin attr_ff_q <= 1'b0; io_rd_imm_q <= {4'd0, disp_vsync_cpu, 2'b00, ~disp_de_cpu}; end
+                            7'h04, 7'h24: io_rd_imm_q <= (vga_io_port[5] == misc_q[0]) ? {3'd0, crtc_idx_q} : 8'hFF;
+                            7'h0A, 7'h2A: begin
+                                if (vga_io_port[5] == misc_q[0]) begin
+                                    attr_ff_q   <= 1'b0;
+                                    io_rd_imm_q <= {4'd0, disp_vsync_cpu, 2'b00, ~disp_de_cpu};
+                                end else begin
+                                    io_rd_imm_q <= 8'hFF;
+                                end
+                            end
                             7'h2E: io_rd_imm_q <= {5'd0, crtcext_idx_q};
                             default: io_rd_imm_q <= 8'hFF;
                         endcase
@@ -849,19 +848,23 @@ module mga2064w_vga_dac
     } vmem_st_e;
 
     vmem_st_e    vm_st_q;
-    logic [31:0] vm_rdata_q, vm_pln_dw_q;
-    logic [7:0]  vm_cpu_b_q;
+    logic [31:0] vm_rdata_q, vm_pln_dw_q, vm_wdata_q;
+    logic [22:0] vm_addr_q;
+    logic [3:0]  vm_be_q;
+    logic        vm_we_q, vm_direct_q, vm_is_vbe_q;
     logic [1:0]  vm_lane_q, vm_plane_q;
     logic [31:0] vga_latch_q;
+
+    wire  [7:0]  vm_cpu_b_c = vm_wdata_q[{vm_lane_q, 3'b000} +: 8];
 
     logic vm_is_banked, vm_is_chain4, vm_is_text_oe, vm_dir_text_oe;
     assign vm_is_banked   = crtcext3_q[3];
     assign vm_is_chain4   = !crtcext3_q[3] && sr04_q[1];
-    assign vm_is_text_oe  = !crtcext3_q[3] && !gr06_q[0] && !sr04_q[0];
-    assign vm_dir_text_oe = !vmem_direct && vm_is_text_oe;
+    assign vm_is_text_oe  = !crtcext3_q[3] && !sr04_q[1] && gr05_q[3] && !sr04_q[0];
+    assign vm_dir_text_oe = !vm_direct_q && vm_is_text_oe;
 
     logic [15:0] pln_off;
-    assign pln_off = {vmem_addr[15:2], vm_lane_q};
+    assign pln_off = {vm_addr_q[15:2], vm_lane_q};
 
     // Single-plane Write Mode 0..3 + Rotate + ALU + Set/Reset + BitMask (1 plane/cycle!)
     logic [7:0] pln_calc_byte;
@@ -869,13 +872,13 @@ module mga2064w_vga_dac
         logic [15:0] rot16;
         logic [7:0]  rot_b, lp, sp, alup, m3;
         logic [3:0]  cpu_lo;
-        rot16  = {vm_cpu_b_q, vm_cpu_b_q} >> gr03_q[2:0];
+        rot16  = {vm_cpu_b_c, vm_cpu_b_c} >> gr03_q[2:0];
         rot_b  = rot16[7:0];
         lp     = vga_latch_q[{vm_plane_q, 3'b000} +: 8];
         sp     = 8'd0;
         alup   = 8'd0;
         m3     = rot_b & gr08_q;
-        cpu_lo = vm_cpu_b_q[3:0];
+        cpu_lo = vm_cpu_b_c[3:0];
         case (gr05_q[1:0])
             2'd0: sp = gr01_q[vm_plane_q] ? {8{gr00_q[vm_plane_q]}} : rot_b;
             2'd2: sp = {8{cpu_lo[vm_plane_q]}};
@@ -889,7 +892,7 @@ module mga2064w_vga_dac
         endcase
         case (gr05_q[1:0])
             2'd1:    pln_calc_byte = lp;
-            2'd3:    pln_calc_byte = (sp & m3) | (lp & ~m3);
+            2'd3:    pln_calc_byte = (alup & m3) | (lp & ~m3);
             default: pln_calc_byte = (alup & gr08_q) | (lp & ~gr08_q);
         endcase
     end
@@ -914,28 +917,28 @@ module mga2064w_vga_dac
         return res;
     endfunction
 
+    logic [22:0] vm_baddr_c;
+    logic [3:0]  vm_eff_be_c;
     always_comb begin
-        logic [22:0] baddr;
-        logic [3:0]  eff_be;
-        baddr  = vmem_direct ? vmem_addr : {(vm_is_banked ? crtcext4_q : 7'd0), vmem_addr[15:0]};
-        eff_be = (!vmem_direct && vm_is_chain4) ? (vmem_be & sr02_q) : vmem_be;
+        vm_baddr_c  = vm_direct_q ? vm_addr_q : {(vm_is_banked ? crtcext4_q : 7'd0), vm_addr_q[15:0]};
+        vm_eff_be_c = (!vm_direct_q && vm_is_chain4) ? (vm_be_q & sr02_q) : vm_be_q;
 
         vga_ddr_req.valid    = (vm_st_q == VM_DIR_REQ) || (vm_st_q == VM_PLN_REQ);
-        vga_ddr_req.we       = vmem_we;
+        vga_ddr_req.we       = vm_we_q;
         vga_ddr_req.burstcnt = 8'd1;
         if (vm_st_q == VM_PLN_REQ) begin
             vga_ddr_req.addr  = {DDR3_WRAM_BASE[28:20], 5'd0, pln_off[15:1]};
             vga_ddr_req.wdata = {vm_pln_dw_q, vm_pln_dw_q};
             vga_ddr_req.be    = pln_off[0] ? {sr02_q, 4'b0000} : {4'b0000, sr02_q};
         end else begin
-            vga_ddr_req.addr  = vmem_is_vbe    ? {DDR3_VBE_BASE[28:13], vmem_addr[15:3]} :
-                                vm_dir_text_oe ? {DDR3_WRAM_BASE[28:20], 7'd0, vmem_addr[14:2]} :
-                                                 {DDR3_WRAM_BASE[28:20], baddr[22:3]};
-            vga_ddr_req.wdata = {vmem_wdata[31:16],
-                                 vm_dir_text_oe ? vmem_wdata[31:16] : vmem_wdata[15:0],
-                                 vmem_wdata};
-            vga_ddr_req.be    = vm_dir_text_oe ? {2'b00, vmem_be[3:2], 2'b00, vmem_be[1:0]} :
-                                (baddr[2] ? {eff_be, 4'b0000} : {4'b0000, eff_be});
+            vga_ddr_req.addr  = vm_is_vbe_q    ? {DDR3_VBE_BASE[28:13], vm_addr_q[15:3]} :
+                                vm_dir_text_oe ? {DDR3_WRAM_BASE[28:20], 7'd0, vm_addr_q[14:2]} :
+                                                 {DDR3_WRAM_BASE[28:20], vm_baddr_c[22:3]};
+            vga_ddr_req.wdata = {vm_wdata_q[31:16],
+                                 vm_dir_text_oe ? vm_wdata_q[31:16] : vm_wdata_q[15:0],
+                                 vm_wdata_q};
+            vga_ddr_req.be    = vm_dir_text_oe ? {2'b00, vm_be_q[3:2], 2'b00, vm_be_q[1:0]} :
+                                (vm_baddr_c[2] ? {vm_eff_be_c, 4'b0000} : {4'b0000, vm_eff_be_c});
         end
     end
 
@@ -953,39 +956,55 @@ module mga2064w_vga_dac
         if (rst) begin
             vm_st_q     <= VM_IDLE;
             vm_rdata_q  <= 32'd0;
-            vm_cpu_b_q  <= 8'd0;
+            vm_wdata_q  <= 32'd0;
+            vm_addr_q   <= 23'd0;
+            vm_be_q     <= 4'd0;
+            vm_we_q     <= 1'b0;
+            vm_direct_q <= 1'b0;
+            vm_is_vbe_q <= 1'b0;
             vm_lane_q   <= 2'd0;
             vm_plane_q  <= 2'd0;
             vga_latch_q <= 32'd0;
         end else begin
             case (vm_st_q)
                 VM_IDLE: begin
+                    vm_rdata_q  <= 32'd0;
+                    vm_wdata_q  <= vmem_wdata;
+                    vm_addr_q   <= vmem_addr;
+                    vm_be_q     <= vmem_be;
+                    vm_we_q     <= vmem_we;
+                    vm_direct_q <= vmem_direct;
+                    vm_is_vbe_q <= vmem_is_vbe;
                     if (vmem_valid) begin
-                        vm_rdata_q <= 32'd0;
                         if (vmem_be == 4'b0000) begin
                             vm_st_q <= VM_DONE;
                         end else if (vmem_direct || vm_is_banked || vm_is_chain4 || vm_is_text_oe) begin
                             vm_st_q <= VM_DIR_REQ;
                         end else begin
-                            logic [1:0] l0;
-                            if (vmem_be[0])      l0 = 2'd0;
-                            else if (vmem_be[1]) l0 = 2'd1;
-                            else if (vmem_be[2]) l0 = 2'd2;
-                            else                 l0 = 2'd3;
-                            vm_lane_q  <= l0;
-                            vm_cpu_b_q <= vmem_wdata[{l0, 3'b000} +: 8];
+                            if (vmem_be[0])      vm_lane_q <= 2'd0;
+                            else if (vmem_be[1]) vm_lane_q <= 2'd1;
+                            else if (vmem_be[2]) vm_lane_q <= 2'd2;
+                            else                 vm_lane_q <= 2'd3;
                             vm_plane_q <= 2'd0;
                             vm_st_q    <= vmem_we ? VM_PLN_CALC : VM_PLN_REQ;
                         end
                     end
                 end
 
-                VM_DIR_REQ: if (vga_ddr_rsp.ready) vm_st_q <= vmem_we ? VM_DONE : VM_DIR_RSP;
+                VM_DIR_REQ: if (vga_ddr_rsp.ready) begin
+                    if (vm_we_q && !vm_is_vbe_q && !vm_direct_q && !vm_is_banked && !vm_dir_text_oe &&
+                        vm_eff_be_c[2] && (vm_baddr_c[22:15] == 8'd0) && !vm_baddr_c[6]) begin
+                        font_wr_en   <= 1'b1;
+                        font_wr_addr <= {vm_baddr_c[14:7], vm_baddr_c[5:2]};
+                        font_wr_data <= vm_wdata_q[23:16];
+                    end
+                    vm_st_q <= vm_we_q ? VM_DONE : VM_DIR_RSP;
+                end
 
                 VM_DIR_RSP: if (vga_ddr_rsp.rvalid) begin
                     vm_rdata_q <= vm_dir_text_oe
                                   ? {vga_ddr_rsp.rdata[47:32], vga_ddr_rsp.rdata[15:0]}
-                                  : (vmem_addr[2] ? vga_ddr_rsp.rdata[63:32] : vga_ddr_rsp.rdata[31:0]);
+                                  : (vm_addr_q[2] ? vga_ddr_rsp.rdata[63:32] : vga_ddr_rsp.rdata[31:0]);
                     vm_st_q <= VM_DONE;
                 end
 
@@ -999,15 +1018,15 @@ module mga2064w_vga_dac
                 end
 
                 VM_PLN_REQ: if (vga_ddr_rsp.ready) begin
-                    if (vmem_we) begin
+                    if (vm_we_q) begin
                         if (sr02_q[2] && (pln_off[15:13] == 3'd0) && !pln_off[4]) begin
                             font_wr_en   <= 1'b1;
                             font_wr_addr <= {pln_off[12:5], pln_off[3:0]};
                             font_wr_data <= vm_pln_dw_q[23:16];
                         end
-                        if ((vm_lane_q < 2'd1) && vmem_be[1])      begin vm_lane_q <= 2'd1; vm_cpu_b_q <= vmem_wdata[15:8];  vm_plane_q <= 2'd0; vm_st_q <= VM_PLN_CALC; end
-                        else if ((vm_lane_q < 2'd2) && vmem_be[2]) begin vm_lane_q <= 2'd2; vm_cpu_b_q <= vmem_wdata[23:16]; vm_plane_q <= 2'd0; vm_st_q <= VM_PLN_CALC; end
-                        else if ((vm_lane_q < 2'd3) && vmem_be[3]) begin vm_lane_q <= 2'd3; vm_cpu_b_q <= vmem_wdata[31:24]; vm_plane_q <= 2'd0; vm_st_q <= VM_PLN_CALC; end
+                        if ((vm_lane_q < 2'd1) && vm_be_q[1])      begin vm_lane_q <= 2'd1; vm_plane_q <= 2'd0; vm_st_q <= VM_PLN_CALC; end
+                        else if ((vm_lane_q < 2'd2) && vm_be_q[2]) begin vm_lane_q <= 2'd2; vm_plane_q <= 2'd0; vm_st_q <= VM_PLN_CALC; end
+                        else if ((vm_lane_q < 2'd3) && vm_be_q[3]) begin vm_lane_q <= 2'd3; vm_plane_q <= 2'd0; vm_st_q <= VM_PLN_CALC; end
                         else                                       vm_st_q <= VM_DONE;
                     end else begin
                         vm_st_q <= VM_PLN_RSP;
@@ -1019,13 +1038,13 @@ module mga2064w_vga_dac
                     dw = pln_off[0] ? vga_ddr_rsp.rdata[63:32] : vga_ddr_rsp.rdata[31:0];
                     vga_latch_q <= dw;
                     vm_rdata_q[{vm_lane_q, 3'b000} +: 8] <= vga_planar_read(dw, gr05_q[2], gr04_q, gr02_q, gr07_q);
-                    if ((vm_lane_q < 2'd1) && vmem_be[1])      begin vm_lane_q <= 2'd1; vm_st_q <= VM_PLN_REQ; end
-                    else if ((vm_lane_q < 2'd2) && vmem_be[2]) begin vm_lane_q <= 2'd2; vm_st_q <= VM_PLN_REQ; end
-                    else if ((vm_lane_q < 2'd3) && vmem_be[3]) begin vm_lane_q <= 2'd3; vm_st_q <= VM_PLN_REQ; end
+                    if ((vm_lane_q < 2'd1) && vm_be_q[1])      begin vm_lane_q <= 2'd1; vm_st_q <= VM_PLN_REQ; end
+                    else if ((vm_lane_q < 2'd2) && vm_be_q[2]) begin vm_lane_q <= 2'd2; vm_st_q <= VM_PLN_REQ; end
+                    else if ((vm_lane_q < 2'd3) && vm_be_q[3]) begin vm_lane_q <= 2'd3; vm_st_q <= VM_PLN_REQ; end
                     else                                       vm_st_q <= VM_DONE;
                 end
 
-                VM_DONE: if (pci_ce || (vmem_is_vbe && vmem_we)) vm_st_q <= VM_IDLE;
+                VM_DONE: if (pci_ce || (vm_is_vbe_q && vm_we_q)) vm_st_q <= VM_IDLE;
 
                 default: vm_st_q <= VM_IDLE;
             endcase
@@ -1084,8 +1103,8 @@ module mga2064w_vga_dac
         if (hse_delta == 5'd0) hse_delta = 5'd8;
         hse_c     = hss_c + {4'd0, hse_delta};
 
-        scan_cfg.double_horiz = (!crtcext3_q[3]) && gr06_q[0] && ar10_q[2] && (cr01_q == 8'd39);
-        scan_cfg.double_scan  = (!crtcext3_q[3]) && gr06_q[0] && (cr09_q[7] || (cr09_q[4:0] == 5'd1));
+        scan_cfg.double_horiz = (!crtcext3_q[3]) && gr06_q[0] && ar10_q[2] && (cr01_q >= 8'd64);
+        scan_cfg.double_scan  = (!crtcext3_q[3]) && (cr09_q[7] || (gr06_q[0] && (cr09_q[4:0] == 5'd1)));
 
         scan_cfg.h_total      = {htot_c,  3'b000} + (is_9dot ? {3'd0, htot_c}  : 12'd0);
         scan_cfg.h_disp       = {hdisp_c, 3'b000} + (is_9dot ? {3'd0, hdisp_c} : 12'd0);

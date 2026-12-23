@@ -405,7 +405,152 @@ module p55c_fpu_mmx
         .mul_raw_res     (mul_prod_out)
     );
 
-    // x87 Instruction Decoder (driven 100% from registered m_*_q in M_DEC)
+    // Synchronous reset-free M10K x87 instruction decode ROM (1024 x 22 = 3 M10Ks)
+    (* romstyle = "M10K" *) logic [21:0] x87_dec_rom [0:1023];
+    logic [21:0] x87_dec_rom_q;
+    wire  [9:0]  x87_dec_addr_c = {cmd.has_mem, cmd.esc_op,
+                                   cmd.has_mem ? {3'b000, cmd.modrm[5:3]} : cmd.modrm[5:0]};
+
+    initial begin
+        x87_dec_rom[0]=22'h020180; x87_dec_rom[1]=22'h020180; x87_dec_rom[2]=22'h020180; x87_dec_rom[3]=22'h020180; x87_dec_rom[4]=22'h020180; x87_dec_rom[5]=22'h020180; x87_dec_rom[6]=22'h020180; x87_dec_rom[7]=22'h020180;
+        x87_dec_rom[8]=22'h050180; x87_dec_rom[9]=22'h050180; x87_dec_rom[10]=22'h050180; x87_dec_rom[11]=22'h050180; x87_dec_rom[12]=22'h050180; x87_dec_rom[13]=22'h050180; x87_dec_rom[14]=22'h050180; x87_dec_rom[15]=22'h050180;
+        x87_dec_rom[16]=22'h080180; x87_dec_rom[17]=22'h080180; x87_dec_rom[18]=22'h080180; x87_dec_rom[19]=22'h080180; x87_dec_rom[20]=22'h080180; x87_dec_rom[21]=22'h080180; x87_dec_rom[22]=22'h080180; x87_dec_rom[23]=22'h080180;
+        x87_dec_rom[24]=22'h080580; x87_dec_rom[25]=22'h080580; x87_dec_rom[26]=22'h080580; x87_dec_rom[27]=22'h080580; x87_dec_rom[28]=22'h080580; x87_dec_rom[29]=22'h080580; x87_dec_rom[30]=22'h080580; x87_dec_rom[31]=22'h080580;
+        x87_dec_rom[32]=22'h030180; x87_dec_rom[33]=22'h030180; x87_dec_rom[34]=22'h030180; x87_dec_rom[35]=22'h030180; x87_dec_rom[36]=22'h030180; x87_dec_rom[37]=22'h030180; x87_dec_rom[38]=22'h030180; x87_dec_rom[39]=22'h030180;
+        x87_dec_rom[40]=22'h040180; x87_dec_rom[41]=22'h040180; x87_dec_rom[42]=22'h040180; x87_dec_rom[43]=22'h040180; x87_dec_rom[44]=22'h040180; x87_dec_rom[45]=22'h040180; x87_dec_rom[46]=22'h040180; x87_dec_rom[47]=22'h040180;
+        x87_dec_rom[48]=22'h060180; x87_dec_rom[49]=22'h060180; x87_dec_rom[50]=22'h060180; x87_dec_rom[51]=22'h060180; x87_dec_rom[52]=22'h060180; x87_dec_rom[53]=22'h060180; x87_dec_rom[54]=22'h060180; x87_dec_rom[55]=22'h060180;
+        x87_dec_rom[56]=22'h070180; x87_dec_rom[57]=22'h070180; x87_dec_rom[58]=22'h070180; x87_dec_rom[59]=22'h070180; x87_dec_rom[60]=22'h070180; x87_dec_rom[61]=22'h070180; x87_dec_rom[62]=22'h070180; x87_dec_rom[63]=22'h070180;
+        x87_dec_rom[64]=22'h0E0280; x87_dec_rom[65]=22'h0E0280; x87_dec_rom[66]=22'h0E0280; x87_dec_rom[67]=22'h0E0280; x87_dec_rom[68]=22'h0E0280; x87_dec_rom[69]=22'h0E0280; x87_dec_rom[70]=22'h0E0280; x87_dec_rom[71]=22'h0E0280;
+        x87_dec_rom[72]=22'h100180; x87_dec_rom[73]=22'h100180; x87_dec_rom[74]=22'h100180; x87_dec_rom[75]=22'h100180; x87_dec_rom[76]=22'h100180; x87_dec_rom[77]=22'h100180; x87_dec_rom[78]=22'h100180; x87_dec_rom[79]=22'h100180;
+        x87_dec_rom[80]=22'h010000; x87_dec_rom[81]=22'h000000; x87_dec_rom[82]=22'h000000; x87_dec_rom[83]=22'h000000; x87_dec_rom[84]=22'h000000; x87_dec_rom[85]=22'h000000; x87_dec_rom[86]=22'h000000; x87_dec_rom[87]=22'h000000;
+        x87_dec_rom[88]=22'h0F1500; x87_dec_rom[89]=22'h0F1500; x87_dec_rom[90]=22'h0F1500; x87_dec_rom[91]=22'h0F1500; x87_dec_rom[92]=22'h0F1500; x87_dec_rom[93]=22'h0F1500; x87_dec_rom[94]=22'h0F1500; x87_dec_rom[95]=22'h0F1500;
+        x87_dec_rom[96]=22'h0C0100; x87_dec_rom[97]=22'h0D0100; x87_dec_rom[98]=22'h000000; x87_dec_rom[99]=22'h000000; x87_dec_rom[100]=22'h0A0100; x87_dec_rom[101]=22'h0B0000; x87_dec_rom[102]=22'h000000; x87_dec_rom[103]=22'h000000;
+        x87_dec_rom[104]=22'h140200; x87_dec_rom[105]=22'h140201; x87_dec_rom[106]=22'h140202; x87_dec_rom[107]=22'h140203; x87_dec_rom[108]=22'h140204; x87_dec_rom[109]=22'h140205; x87_dec_rom[110]=22'h140206; x87_dec_rom[111]=22'h000000;
+        x87_dec_rom[112]=22'h250128; x87_dec_rom[113]=22'h2515B0; x87_dec_rom[114]=22'h250318; x87_dec_rom[115]=22'h2515A0; x87_dec_rom[116]=22'h240300; x87_dec_rom[117]=22'h2501C8; x87_dec_rom[118]=22'h120000; x87_dec_rom[119]=22'h130000;
+        x87_dec_rom[120]=22'h2501C0; x87_dec_rom[121]=22'h2515B8; x87_dec_rom[122]=22'h210100; x87_dec_rom[123]=22'h250310; x87_dec_rom[124]=22'h220100; x87_dec_rom[125]=22'h230180; x87_dec_rom[126]=22'h250100; x87_dec_rom[127]=22'h250108;
+        x87_dec_rom[128]=22'h000000; x87_dec_rom[129]=22'h000000; x87_dec_rom[130]=22'h000000; x87_dec_rom[131]=22'h000000; x87_dec_rom[132]=22'h000000; x87_dec_rom[133]=22'h000000; x87_dec_rom[134]=22'h000000; x87_dec_rom[135]=22'h000000;
+        x87_dec_rom[136]=22'h000000; x87_dec_rom[137]=22'h000000; x87_dec_rom[138]=22'h000000; x87_dec_rom[139]=22'h000000; x87_dec_rom[140]=22'h000000; x87_dec_rom[141]=22'h000000; x87_dec_rom[142]=22'h000000; x87_dec_rom[143]=22'h000000;
+        x87_dec_rom[144]=22'h000000; x87_dec_rom[145]=22'h000000; x87_dec_rom[146]=22'h000000; x87_dec_rom[147]=22'h000000; x87_dec_rom[148]=22'h000000; x87_dec_rom[149]=22'h000000; x87_dec_rom[150]=22'h000000; x87_dec_rom[151]=22'h000000;
+        x87_dec_rom[152]=22'h000000; x87_dec_rom[153]=22'h000000; x87_dec_rom[154]=22'h000000; x87_dec_rom[155]=22'h000000; x87_dec_rom[156]=22'h000000; x87_dec_rom[157]=22'h000000; x87_dec_rom[158]=22'h000000; x87_dec_rom[159]=22'h000000;
+        x87_dec_rom[160]=22'h000000; x87_dec_rom[161]=22'h000000; x87_dec_rom[162]=22'h000000; x87_dec_rom[163]=22'h000000; x87_dec_rom[164]=22'h000000; x87_dec_rom[165]=22'h000000; x87_dec_rom[166]=22'h000000; x87_dec_rom[167]=22'h000000;
+        x87_dec_rom[168]=22'h000000; x87_dec_rom[169]=22'h090980; x87_dec_rom[170]=22'h000000; x87_dec_rom[171]=22'h000000; x87_dec_rom[172]=22'h000000; x87_dec_rom[173]=22'h000000; x87_dec_rom[174]=22'h000000; x87_dec_rom[175]=22'h000000;
+        x87_dec_rom[176]=22'h000000; x87_dec_rom[177]=22'h000000; x87_dec_rom[178]=22'h000000; x87_dec_rom[179]=22'h000000; x87_dec_rom[180]=22'h000000; x87_dec_rom[181]=22'h000000; x87_dec_rom[182]=22'h000000; x87_dec_rom[183]=22'h000000;
+        x87_dec_rom[184]=22'h000000; x87_dec_rom[185]=22'h000000; x87_dec_rom[186]=22'h000000; x87_dec_rom[187]=22'h000000; x87_dec_rom[188]=22'h000000; x87_dec_rom[189]=22'h000000; x87_dec_rom[190]=22'h000000; x87_dec_rom[191]=22'h000000;
+        x87_dec_rom[192]=22'h000000; x87_dec_rom[193]=22'h000000; x87_dec_rom[194]=22'h000000; x87_dec_rom[195]=22'h000000; x87_dec_rom[196]=22'h000000; x87_dec_rom[197]=22'h000000; x87_dec_rom[198]=22'h000000; x87_dec_rom[199]=22'h000000;
+        x87_dec_rom[200]=22'h000000; x87_dec_rom[201]=22'h000000; x87_dec_rom[202]=22'h000000; x87_dec_rom[203]=22'h000000; x87_dec_rom[204]=22'h000000; x87_dec_rom[205]=22'h000000; x87_dec_rom[206]=22'h000000; x87_dec_rom[207]=22'h000000;
+        x87_dec_rom[208]=22'h000000; x87_dec_rom[209]=22'h000000; x87_dec_rom[210]=22'h000000; x87_dec_rom[211]=22'h000000; x87_dec_rom[212]=22'h000000; x87_dec_rom[213]=22'h000000; x87_dec_rom[214]=22'h000000; x87_dec_rom[215]=22'h000000;
+        x87_dec_rom[216]=22'h000000; x87_dec_rom[217]=22'h000000; x87_dec_rom[218]=22'h000000; x87_dec_rom[219]=22'h000000; x87_dec_rom[220]=22'h000000; x87_dec_rom[221]=22'h000000; x87_dec_rom[222]=22'h000000; x87_dec_rom[223]=22'h000000;
+        x87_dec_rom[224]=22'h010000; x87_dec_rom[225]=22'h010000; x87_dec_rom[226]=22'h190000; x87_dec_rom[227]=22'h1A0000; x87_dec_rom[228]=22'h010000; x87_dec_rom[229]=22'h000000; x87_dec_rom[230]=22'h000000; x87_dec_rom[231]=22'h000000;
+        x87_dec_rom[232]=22'h000000; x87_dec_rom[233]=22'h000000; x87_dec_rom[234]=22'h000000; x87_dec_rom[235]=22'h000000; x87_dec_rom[236]=22'h000000; x87_dec_rom[237]=22'h000000; x87_dec_rom[238]=22'h000000; x87_dec_rom[239]=22'h000000;
+        x87_dec_rom[240]=22'h000000; x87_dec_rom[241]=22'h000000; x87_dec_rom[242]=22'h000000; x87_dec_rom[243]=22'h000000; x87_dec_rom[244]=22'h000000; x87_dec_rom[245]=22'h000000; x87_dec_rom[246]=22'h000000; x87_dec_rom[247]=22'h000000;
+        x87_dec_rom[248]=22'h000000; x87_dec_rom[249]=22'h000000; x87_dec_rom[250]=22'h000000; x87_dec_rom[251]=22'h000000; x87_dec_rom[252]=22'h000000; x87_dec_rom[253]=22'h000000; x87_dec_rom[254]=22'h000000; x87_dec_rom[255]=22'h000000;
+        x87_dec_rom[256]=22'h021180; x87_dec_rom[257]=22'h021180; x87_dec_rom[258]=22'h021180; x87_dec_rom[259]=22'h021180; x87_dec_rom[260]=22'h021180; x87_dec_rom[261]=22'h021180; x87_dec_rom[262]=22'h021180; x87_dec_rom[263]=22'h021180;
+        x87_dec_rom[264]=22'h051180; x87_dec_rom[265]=22'h051180; x87_dec_rom[266]=22'h051180; x87_dec_rom[267]=22'h051180; x87_dec_rom[268]=22'h051180; x87_dec_rom[269]=22'h051180; x87_dec_rom[270]=22'h051180; x87_dec_rom[271]=22'h051180;
+        x87_dec_rom[272]=22'h080180; x87_dec_rom[273]=22'h080180; x87_dec_rom[274]=22'h080180; x87_dec_rom[275]=22'h080180; x87_dec_rom[276]=22'h080180; x87_dec_rom[277]=22'h080180; x87_dec_rom[278]=22'h080180; x87_dec_rom[279]=22'h080180;
+        x87_dec_rom[280]=22'h080580; x87_dec_rom[281]=22'h080580; x87_dec_rom[282]=22'h080580; x87_dec_rom[283]=22'h080580; x87_dec_rom[284]=22'h080580; x87_dec_rom[285]=22'h080580; x87_dec_rom[286]=22'h080580; x87_dec_rom[287]=22'h080580;
+        x87_dec_rom[288]=22'h031180; x87_dec_rom[289]=22'h031180; x87_dec_rom[290]=22'h031180; x87_dec_rom[291]=22'h031180; x87_dec_rom[292]=22'h031180; x87_dec_rom[293]=22'h031180; x87_dec_rom[294]=22'h031180; x87_dec_rom[295]=22'h031180;
+        x87_dec_rom[296]=22'h041180; x87_dec_rom[297]=22'h041180; x87_dec_rom[298]=22'h041180; x87_dec_rom[299]=22'h041180; x87_dec_rom[300]=22'h041180; x87_dec_rom[301]=22'h041180; x87_dec_rom[302]=22'h041180; x87_dec_rom[303]=22'h041180;
+        x87_dec_rom[304]=22'h061180; x87_dec_rom[305]=22'h061180; x87_dec_rom[306]=22'h061180; x87_dec_rom[307]=22'h061180; x87_dec_rom[308]=22'h061180; x87_dec_rom[309]=22'h061180; x87_dec_rom[310]=22'h061180; x87_dec_rom[311]=22'h061180;
+        x87_dec_rom[312]=22'h071180; x87_dec_rom[313]=22'h071180; x87_dec_rom[314]=22'h071180; x87_dec_rom[315]=22'h071180; x87_dec_rom[316]=22'h071180; x87_dec_rom[317]=22'h071180; x87_dec_rom[318]=22'h071180; x87_dec_rom[319]=22'h071180;
+        x87_dec_rom[320]=22'h110000; x87_dec_rom[321]=22'h110000; x87_dec_rom[322]=22'h110000; x87_dec_rom[323]=22'h110000; x87_dec_rom[324]=22'h110000; x87_dec_rom[325]=22'h110000; x87_dec_rom[326]=22'h110000; x87_dec_rom[327]=22'h110000;
+        x87_dec_rom[328]=22'h100180; x87_dec_rom[329]=22'h100180; x87_dec_rom[330]=22'h100180; x87_dec_rom[331]=22'h100180; x87_dec_rom[332]=22'h100180; x87_dec_rom[333]=22'h100180; x87_dec_rom[334]=22'h100180; x87_dec_rom[335]=22'h100180;
+        x87_dec_rom[336]=22'h0F1100; x87_dec_rom[337]=22'h0F1100; x87_dec_rom[338]=22'h0F1100; x87_dec_rom[339]=22'h0F1100; x87_dec_rom[340]=22'h0F1100; x87_dec_rom[341]=22'h0F1100; x87_dec_rom[342]=22'h0F1100; x87_dec_rom[343]=22'h0F1100;
+        x87_dec_rom[344]=22'h0F1500; x87_dec_rom[345]=22'h0F1500; x87_dec_rom[346]=22'h0F1500; x87_dec_rom[347]=22'h0F1500; x87_dec_rom[348]=22'h0F1500; x87_dec_rom[349]=22'h0F1500; x87_dec_rom[350]=22'h0F1500; x87_dec_rom[351]=22'h0F1500;
+        x87_dec_rom[352]=22'h090180; x87_dec_rom[353]=22'h090180; x87_dec_rom[354]=22'h090180; x87_dec_rom[355]=22'h090180; x87_dec_rom[356]=22'h090180; x87_dec_rom[357]=22'h090180; x87_dec_rom[358]=22'h090180; x87_dec_rom[359]=22'h090180;
+        x87_dec_rom[360]=22'h090580; x87_dec_rom[361]=22'h090580; x87_dec_rom[362]=22'h090580; x87_dec_rom[363]=22'h090580; x87_dec_rom[364]=22'h090580; x87_dec_rom[365]=22'h090580; x87_dec_rom[366]=22'h090580; x87_dec_rom[367]=22'h090580;
+        x87_dec_rom[368]=22'h000000; x87_dec_rom[369]=22'h000000; x87_dec_rom[370]=22'h000000; x87_dec_rom[371]=22'h000000; x87_dec_rom[372]=22'h000000; x87_dec_rom[373]=22'h000000; x87_dec_rom[374]=22'h000000; x87_dec_rom[375]=22'h000000;
+        x87_dec_rom[376]=22'h000000; x87_dec_rom[377]=22'h000000; x87_dec_rom[378]=22'h000000; x87_dec_rom[379]=22'h000000; x87_dec_rom[380]=22'h000000; x87_dec_rom[381]=22'h000000; x87_dec_rom[382]=22'h000000; x87_dec_rom[383]=22'h000000;
+        x87_dec_rom[384]=22'h021580; x87_dec_rom[385]=22'h021580; x87_dec_rom[386]=22'h021580; x87_dec_rom[387]=22'h021580; x87_dec_rom[388]=22'h021580; x87_dec_rom[389]=22'h021580; x87_dec_rom[390]=22'h021580; x87_dec_rom[391]=22'h021580;
+        x87_dec_rom[392]=22'h051580; x87_dec_rom[393]=22'h051580; x87_dec_rom[394]=22'h051580; x87_dec_rom[395]=22'h051580; x87_dec_rom[396]=22'h051580; x87_dec_rom[397]=22'h051580; x87_dec_rom[398]=22'h051580; x87_dec_rom[399]=22'h051580;
+        x87_dec_rom[400]=22'h080580; x87_dec_rom[401]=22'h080580; x87_dec_rom[402]=22'h080580; x87_dec_rom[403]=22'h080580; x87_dec_rom[404]=22'h080580; x87_dec_rom[405]=22'h080580; x87_dec_rom[406]=22'h080580; x87_dec_rom[407]=22'h080580;
+        x87_dec_rom[408]=22'h001580; x87_dec_rom[409]=22'h080980; x87_dec_rom[410]=22'h001580; x87_dec_rom[411]=22'h001580; x87_dec_rom[412]=22'h001580; x87_dec_rom[413]=22'h001580; x87_dec_rom[414]=22'h001580; x87_dec_rom[415]=22'h001580;
+        x87_dec_rom[416]=22'h031580; x87_dec_rom[417]=22'h031580; x87_dec_rom[418]=22'h031580; x87_dec_rom[419]=22'h031580; x87_dec_rom[420]=22'h031580; x87_dec_rom[421]=22'h031580; x87_dec_rom[422]=22'h031580; x87_dec_rom[423]=22'h031580;
+        x87_dec_rom[424]=22'h041580; x87_dec_rom[425]=22'h041580; x87_dec_rom[426]=22'h041580; x87_dec_rom[427]=22'h041580; x87_dec_rom[428]=22'h041580; x87_dec_rom[429]=22'h041580; x87_dec_rom[430]=22'h041580; x87_dec_rom[431]=22'h041580;
+        x87_dec_rom[432]=22'h061580; x87_dec_rom[433]=22'h061580; x87_dec_rom[434]=22'h061580; x87_dec_rom[435]=22'h061580; x87_dec_rom[436]=22'h061580; x87_dec_rom[437]=22'h061580; x87_dec_rom[438]=22'h061580; x87_dec_rom[439]=22'h061580;
+        x87_dec_rom[440]=22'h071580; x87_dec_rom[441]=22'h071580; x87_dec_rom[442]=22'h071580; x87_dec_rom[443]=22'h071580; x87_dec_rom[444]=22'h071580; x87_dec_rom[445]=22'h071580; x87_dec_rom[446]=22'h071580; x87_dec_rom[447]=22'h071580;
+        x87_dec_rom[448]=22'h110400; x87_dec_rom[449]=22'h110400; x87_dec_rom[450]=22'h110400; x87_dec_rom[451]=22'h110400; x87_dec_rom[452]=22'h110400; x87_dec_rom[453]=22'h110400; x87_dec_rom[454]=22'h110400; x87_dec_rom[455]=22'h110400;
+        x87_dec_rom[456]=22'h100180; x87_dec_rom[457]=22'h100180; x87_dec_rom[458]=22'h100180; x87_dec_rom[459]=22'h100180; x87_dec_rom[460]=22'h100180; x87_dec_rom[461]=22'h100180; x87_dec_rom[462]=22'h100180; x87_dec_rom[463]=22'h100180;
+        x87_dec_rom[464]=22'h0F1500; x87_dec_rom[465]=22'h0F1500; x87_dec_rom[466]=22'h0F1500; x87_dec_rom[467]=22'h0F1500; x87_dec_rom[468]=22'h0F1500; x87_dec_rom[469]=22'h0F1500; x87_dec_rom[470]=22'h0F1500; x87_dec_rom[471]=22'h0F1500;
+        x87_dec_rom[472]=22'h0F1500; x87_dec_rom[473]=22'h0F1500; x87_dec_rom[474]=22'h0F1500; x87_dec_rom[475]=22'h0F1500; x87_dec_rom[476]=22'h0F1500; x87_dec_rom[477]=22'h0F1500; x87_dec_rom[478]=22'h0F1500; x87_dec_rom[479]=22'h0F1500;
+        x87_dec_rom[480]=22'h180000; x87_dec_rom[481]=22'h000000; x87_dec_rom[482]=22'h000000; x87_dec_rom[483]=22'h000000; x87_dec_rom[484]=22'h000000; x87_dec_rom[485]=22'h000000; x87_dec_rom[486]=22'h000000; x87_dec_rom[487]=22'h000000;
+        x87_dec_rom[488]=22'h000000; x87_dec_rom[489]=22'h000000; x87_dec_rom[490]=22'h000000; x87_dec_rom[491]=22'h000000; x87_dec_rom[492]=22'h000000; x87_dec_rom[493]=22'h000000; x87_dec_rom[494]=22'h000000; x87_dec_rom[495]=22'h000000;
+        x87_dec_rom[496]=22'h000000; x87_dec_rom[497]=22'h000000; x87_dec_rom[498]=22'h000000; x87_dec_rom[499]=22'h000000; x87_dec_rom[500]=22'h000000; x87_dec_rom[501]=22'h000000; x87_dec_rom[502]=22'h000000; x87_dec_rom[503]=22'h000000;
+        x87_dec_rom[504]=22'h000000; x87_dec_rom[505]=22'h000000; x87_dec_rom[506]=22'h000000; x87_dec_rom[507]=22'h000000; x87_dec_rom[508]=22'h000000; x87_dec_rom[509]=22'h000000; x87_dec_rom[510]=22'h000000; x87_dec_rom[511]=22'h000000;
+        x87_dec_rom[512]=22'h022100; x87_dec_rom[513]=22'h052100; x87_dec_rom[514]=22'h082100; x87_dec_rom[515]=22'h082500; x87_dec_rom[516]=22'h032100; x87_dec_rom[517]=22'h042100; x87_dec_rom[518]=22'h062100; x87_dec_rom[519]=22'h072100;
+        x87_dec_rom[520]=22'h022100; x87_dec_rom[521]=22'h052100; x87_dec_rom[522]=22'h082100; x87_dec_rom[523]=22'h082500; x87_dec_rom[524]=22'h032100; x87_dec_rom[525]=22'h042100; x87_dec_rom[526]=22'h062100; x87_dec_rom[527]=22'h072100;
+        x87_dec_rom[528]=22'h022100; x87_dec_rom[529]=22'h052100; x87_dec_rom[530]=22'h082100; x87_dec_rom[531]=22'h082500; x87_dec_rom[532]=22'h032100; x87_dec_rom[533]=22'h042100; x87_dec_rom[534]=22'h062100; x87_dec_rom[535]=22'h072100;
+        x87_dec_rom[536]=22'h022100; x87_dec_rom[537]=22'h052100; x87_dec_rom[538]=22'h082100; x87_dec_rom[539]=22'h082500; x87_dec_rom[540]=22'h032100; x87_dec_rom[541]=22'h042100; x87_dec_rom[542]=22'h062100; x87_dec_rom[543]=22'h072100;
+        x87_dec_rom[544]=22'h022100; x87_dec_rom[545]=22'h052100; x87_dec_rom[546]=22'h082100; x87_dec_rom[547]=22'h082500; x87_dec_rom[548]=22'h032100; x87_dec_rom[549]=22'h042100; x87_dec_rom[550]=22'h062100; x87_dec_rom[551]=22'h072100;
+        x87_dec_rom[552]=22'h022100; x87_dec_rom[553]=22'h052100; x87_dec_rom[554]=22'h082100; x87_dec_rom[555]=22'h082500; x87_dec_rom[556]=22'h032100; x87_dec_rom[557]=22'h042100; x87_dec_rom[558]=22'h062100; x87_dec_rom[559]=22'h072100;
+        x87_dec_rom[560]=22'h022100; x87_dec_rom[561]=22'h052100; x87_dec_rom[562]=22'h082100; x87_dec_rom[563]=22'h082500; x87_dec_rom[564]=22'h032100; x87_dec_rom[565]=22'h042100; x87_dec_rom[566]=22'h062100; x87_dec_rom[567]=22'h072100;
+        x87_dec_rom[568]=22'h022100; x87_dec_rom[569]=22'h052100; x87_dec_rom[570]=22'h082100; x87_dec_rom[571]=22'h082500; x87_dec_rom[572]=22'h032100; x87_dec_rom[573]=22'h042100; x87_dec_rom[574]=22'h062100; x87_dec_rom[575]=22'h072100;
+        x87_dec_rom[576]=22'h0E2200; x87_dec_rom[577]=22'h000000; x87_dec_rom[578]=22'h0F2100; x87_dec_rom[579]=22'h0F2500; x87_dec_rom[580]=22'h1C0000; x87_dec_rom[581]=22'h150000; x87_dec_rom[582]=22'h1B0000; x87_dec_rom[583]=22'h160000;
+        x87_dec_rom[584]=22'h0E2200; x87_dec_rom[585]=22'h000000; x87_dec_rom[586]=22'h0F2100; x87_dec_rom[587]=22'h0F2500; x87_dec_rom[588]=22'h1C0000; x87_dec_rom[589]=22'h150000; x87_dec_rom[590]=22'h1B0000; x87_dec_rom[591]=22'h160000;
+        x87_dec_rom[592]=22'h0E2200; x87_dec_rom[593]=22'h000000; x87_dec_rom[594]=22'h0F2100; x87_dec_rom[595]=22'h0F2500; x87_dec_rom[596]=22'h1C0000; x87_dec_rom[597]=22'h150000; x87_dec_rom[598]=22'h1B0000; x87_dec_rom[599]=22'h160000;
+        x87_dec_rom[600]=22'h0E2200; x87_dec_rom[601]=22'h000000; x87_dec_rom[602]=22'h0F2100; x87_dec_rom[603]=22'h0F2500; x87_dec_rom[604]=22'h1C0000; x87_dec_rom[605]=22'h150000; x87_dec_rom[606]=22'h1B0000; x87_dec_rom[607]=22'h160000;
+        x87_dec_rom[608]=22'h0E2200; x87_dec_rom[609]=22'h000000; x87_dec_rom[610]=22'h0F2100; x87_dec_rom[611]=22'h0F2500; x87_dec_rom[612]=22'h1C0000; x87_dec_rom[613]=22'h150000; x87_dec_rom[614]=22'h1B0000; x87_dec_rom[615]=22'h160000;
+        x87_dec_rom[616]=22'h0E2200; x87_dec_rom[617]=22'h000000; x87_dec_rom[618]=22'h0F2100; x87_dec_rom[619]=22'h0F2500; x87_dec_rom[620]=22'h1C0000; x87_dec_rom[621]=22'h150000; x87_dec_rom[622]=22'h1B0000; x87_dec_rom[623]=22'h160000;
+        x87_dec_rom[624]=22'h0E2200; x87_dec_rom[625]=22'h000000; x87_dec_rom[626]=22'h0F2100; x87_dec_rom[627]=22'h0F2500; x87_dec_rom[628]=22'h1C0000; x87_dec_rom[629]=22'h150000; x87_dec_rom[630]=22'h1B0000; x87_dec_rom[631]=22'h160000;
+        x87_dec_rom[632]=22'h0E2200; x87_dec_rom[633]=22'h000000; x87_dec_rom[634]=22'h0F2100; x87_dec_rom[635]=22'h0F2500; x87_dec_rom[636]=22'h1C0000; x87_dec_rom[637]=22'h150000; x87_dec_rom[638]=22'h1B0000; x87_dec_rom[639]=22'h160000;
+        x87_dec_rom[640]=22'h02A100; x87_dec_rom[641]=22'h05A100; x87_dec_rom[642]=22'h08A100; x87_dec_rom[643]=22'h08A500; x87_dec_rom[644]=22'h03A100; x87_dec_rom[645]=22'h04A100; x87_dec_rom[646]=22'h06A100; x87_dec_rom[647]=22'h07A100;
+        x87_dec_rom[648]=22'h02A100; x87_dec_rom[649]=22'h05A100; x87_dec_rom[650]=22'h08A100; x87_dec_rom[651]=22'h08A500; x87_dec_rom[652]=22'h03A100; x87_dec_rom[653]=22'h04A100; x87_dec_rom[654]=22'h06A100; x87_dec_rom[655]=22'h07A100;
+        x87_dec_rom[656]=22'h02A100; x87_dec_rom[657]=22'h05A100; x87_dec_rom[658]=22'h08A100; x87_dec_rom[659]=22'h08A500; x87_dec_rom[660]=22'h03A100; x87_dec_rom[661]=22'h04A100; x87_dec_rom[662]=22'h06A100; x87_dec_rom[663]=22'h07A100;
+        x87_dec_rom[664]=22'h02A100; x87_dec_rom[665]=22'h05A100; x87_dec_rom[666]=22'h08A100; x87_dec_rom[667]=22'h08A500; x87_dec_rom[668]=22'h03A100; x87_dec_rom[669]=22'h04A100; x87_dec_rom[670]=22'h06A100; x87_dec_rom[671]=22'h07A100;
+        x87_dec_rom[672]=22'h02A100; x87_dec_rom[673]=22'h05A100; x87_dec_rom[674]=22'h08A100; x87_dec_rom[675]=22'h08A500; x87_dec_rom[676]=22'h03A100; x87_dec_rom[677]=22'h04A100; x87_dec_rom[678]=22'h06A100; x87_dec_rom[679]=22'h07A100;
+        x87_dec_rom[680]=22'h02A100; x87_dec_rom[681]=22'h05A100; x87_dec_rom[682]=22'h08A100; x87_dec_rom[683]=22'h08A500; x87_dec_rom[684]=22'h03A100; x87_dec_rom[685]=22'h04A100; x87_dec_rom[686]=22'h06A100; x87_dec_rom[687]=22'h07A100;
+        x87_dec_rom[688]=22'h02A100; x87_dec_rom[689]=22'h05A100; x87_dec_rom[690]=22'h08A100; x87_dec_rom[691]=22'h08A500; x87_dec_rom[692]=22'h03A100; x87_dec_rom[693]=22'h04A100; x87_dec_rom[694]=22'h06A100; x87_dec_rom[695]=22'h07A100;
+        x87_dec_rom[696]=22'h02A100; x87_dec_rom[697]=22'h05A100; x87_dec_rom[698]=22'h08A100; x87_dec_rom[699]=22'h08A500; x87_dec_rom[700]=22'h03A100; x87_dec_rom[701]=22'h04A100; x87_dec_rom[702]=22'h06A100; x87_dec_rom[703]=22'h07A100;
+        x87_dec_rom[704]=22'h1FA200; x87_dec_rom[705]=22'h000000; x87_dec_rom[706]=22'h20A100; x87_dec_rom[707]=22'h20A500; x87_dec_rom[708]=22'h000000; x87_dec_rom[709]=22'h0E6200; x87_dec_rom[710]=22'h000000; x87_dec_rom[711]=22'h0F6500;
+        x87_dec_rom[712]=22'h1FA200; x87_dec_rom[713]=22'h000000; x87_dec_rom[714]=22'h20A100; x87_dec_rom[715]=22'h20A500; x87_dec_rom[716]=22'h000000; x87_dec_rom[717]=22'h0E6200; x87_dec_rom[718]=22'h000000; x87_dec_rom[719]=22'h0F6500;
+        x87_dec_rom[720]=22'h1FA200; x87_dec_rom[721]=22'h000000; x87_dec_rom[722]=22'h20A100; x87_dec_rom[723]=22'h20A500; x87_dec_rom[724]=22'h000000; x87_dec_rom[725]=22'h0E6200; x87_dec_rom[726]=22'h000000; x87_dec_rom[727]=22'h0F6500;
+        x87_dec_rom[728]=22'h1FA200; x87_dec_rom[729]=22'h000000; x87_dec_rom[730]=22'h20A100; x87_dec_rom[731]=22'h20A500; x87_dec_rom[732]=22'h000000; x87_dec_rom[733]=22'h0E6200; x87_dec_rom[734]=22'h000000; x87_dec_rom[735]=22'h0F6500;
+        x87_dec_rom[736]=22'h1FA200; x87_dec_rom[737]=22'h000000; x87_dec_rom[738]=22'h20A100; x87_dec_rom[739]=22'h20A500; x87_dec_rom[740]=22'h000000; x87_dec_rom[741]=22'h0E6200; x87_dec_rom[742]=22'h000000; x87_dec_rom[743]=22'h0F6500;
+        x87_dec_rom[744]=22'h1FA200; x87_dec_rom[745]=22'h000000; x87_dec_rom[746]=22'h20A100; x87_dec_rom[747]=22'h20A500; x87_dec_rom[748]=22'h000000; x87_dec_rom[749]=22'h0E6200; x87_dec_rom[750]=22'h000000; x87_dec_rom[751]=22'h0F6500;
+        x87_dec_rom[752]=22'h1FA200; x87_dec_rom[753]=22'h000000; x87_dec_rom[754]=22'h20A100; x87_dec_rom[755]=22'h20A500; x87_dec_rom[756]=22'h000000; x87_dec_rom[757]=22'h0E6200; x87_dec_rom[758]=22'h000000; x87_dec_rom[759]=22'h0F6500;
+        x87_dec_rom[760]=22'h1FA200; x87_dec_rom[761]=22'h000000; x87_dec_rom[762]=22'h20A100; x87_dec_rom[763]=22'h20A500; x87_dec_rom[764]=22'h000000; x87_dec_rom[765]=22'h0E6200; x87_dec_rom[766]=22'h000000; x87_dec_rom[767]=22'h0F6500;
+        x87_dec_rom[768]=22'h024100; x87_dec_rom[769]=22'h054100; x87_dec_rom[770]=22'h084100; x87_dec_rom[771]=22'h084500; x87_dec_rom[772]=22'h034100; x87_dec_rom[773]=22'h044100; x87_dec_rom[774]=22'h064100; x87_dec_rom[775]=22'h074100;
+        x87_dec_rom[776]=22'h024100; x87_dec_rom[777]=22'h054100; x87_dec_rom[778]=22'h084100; x87_dec_rom[779]=22'h084500; x87_dec_rom[780]=22'h034100; x87_dec_rom[781]=22'h044100; x87_dec_rom[782]=22'h064100; x87_dec_rom[783]=22'h074100;
+        x87_dec_rom[784]=22'h024100; x87_dec_rom[785]=22'h054100; x87_dec_rom[786]=22'h084100; x87_dec_rom[787]=22'h084500; x87_dec_rom[788]=22'h034100; x87_dec_rom[789]=22'h044100; x87_dec_rom[790]=22'h064100; x87_dec_rom[791]=22'h074100;
+        x87_dec_rom[792]=22'h024100; x87_dec_rom[793]=22'h054100; x87_dec_rom[794]=22'h084100; x87_dec_rom[795]=22'h084500; x87_dec_rom[796]=22'h034100; x87_dec_rom[797]=22'h044100; x87_dec_rom[798]=22'h064100; x87_dec_rom[799]=22'h074100;
+        x87_dec_rom[800]=22'h024100; x87_dec_rom[801]=22'h054100; x87_dec_rom[802]=22'h084100; x87_dec_rom[803]=22'h084500; x87_dec_rom[804]=22'h034100; x87_dec_rom[805]=22'h044100; x87_dec_rom[806]=22'h064100; x87_dec_rom[807]=22'h074100;
+        x87_dec_rom[808]=22'h024100; x87_dec_rom[809]=22'h054100; x87_dec_rom[810]=22'h084100; x87_dec_rom[811]=22'h084500; x87_dec_rom[812]=22'h034100; x87_dec_rom[813]=22'h044100; x87_dec_rom[814]=22'h064100; x87_dec_rom[815]=22'h074100;
+        x87_dec_rom[816]=22'h024100; x87_dec_rom[817]=22'h054100; x87_dec_rom[818]=22'h084100; x87_dec_rom[819]=22'h084500; x87_dec_rom[820]=22'h034100; x87_dec_rom[821]=22'h044100; x87_dec_rom[822]=22'h064100; x87_dec_rom[823]=22'h074100;
+        x87_dec_rom[824]=22'h024100; x87_dec_rom[825]=22'h054100; x87_dec_rom[826]=22'h084100; x87_dec_rom[827]=22'h084500; x87_dec_rom[828]=22'h034100; x87_dec_rom[829]=22'h044100; x87_dec_rom[830]=22'h064100; x87_dec_rom[831]=22'h074100;
+        x87_dec_rom[832]=22'h0E4200; x87_dec_rom[833]=22'h000000; x87_dec_rom[834]=22'h0F4100; x87_dec_rom[835]=22'h0F4500; x87_dec_rom[836]=22'h1E0000; x87_dec_rom[837]=22'h000000; x87_dec_rom[838]=22'h1D0000; x87_dec_rom[839]=22'h170000;
+        x87_dec_rom[840]=22'h0E4200; x87_dec_rom[841]=22'h000000; x87_dec_rom[842]=22'h0F4100; x87_dec_rom[843]=22'h0F4500; x87_dec_rom[844]=22'h1E0000; x87_dec_rom[845]=22'h000000; x87_dec_rom[846]=22'h1D0000; x87_dec_rom[847]=22'h170000;
+        x87_dec_rom[848]=22'h0E4200; x87_dec_rom[849]=22'h000000; x87_dec_rom[850]=22'h0F4100; x87_dec_rom[851]=22'h0F4500; x87_dec_rom[852]=22'h1E0000; x87_dec_rom[853]=22'h000000; x87_dec_rom[854]=22'h1D0000; x87_dec_rom[855]=22'h170000;
+        x87_dec_rom[856]=22'h0E4200; x87_dec_rom[857]=22'h000000; x87_dec_rom[858]=22'h0F4100; x87_dec_rom[859]=22'h0F4500; x87_dec_rom[860]=22'h1E0000; x87_dec_rom[861]=22'h000000; x87_dec_rom[862]=22'h1D0000; x87_dec_rom[863]=22'h170000;
+        x87_dec_rom[864]=22'h0E4200; x87_dec_rom[865]=22'h000000; x87_dec_rom[866]=22'h0F4100; x87_dec_rom[867]=22'h0F4500; x87_dec_rom[868]=22'h1E0000; x87_dec_rom[869]=22'h000000; x87_dec_rom[870]=22'h1D0000; x87_dec_rom[871]=22'h170000;
+        x87_dec_rom[872]=22'h0E4200; x87_dec_rom[873]=22'h000000; x87_dec_rom[874]=22'h0F4100; x87_dec_rom[875]=22'h0F4500; x87_dec_rom[876]=22'h1E0000; x87_dec_rom[877]=22'h000000; x87_dec_rom[878]=22'h1D0000; x87_dec_rom[879]=22'h170000;
+        x87_dec_rom[880]=22'h0E4200; x87_dec_rom[881]=22'h000000; x87_dec_rom[882]=22'h0F4100; x87_dec_rom[883]=22'h0F4500; x87_dec_rom[884]=22'h1E0000; x87_dec_rom[885]=22'h000000; x87_dec_rom[886]=22'h1D0000; x87_dec_rom[887]=22'h170000;
+        x87_dec_rom[888]=22'h0E4200; x87_dec_rom[889]=22'h000000; x87_dec_rom[890]=22'h0F4100; x87_dec_rom[891]=22'h0F4500; x87_dec_rom[892]=22'h1E0000; x87_dec_rom[893]=22'h000000; x87_dec_rom[894]=22'h1D0000; x87_dec_rom[895]=22'h170000;
+        x87_dec_rom[896]=22'h028100; x87_dec_rom[897]=22'h058100; x87_dec_rom[898]=22'h088100; x87_dec_rom[899]=22'h088500; x87_dec_rom[900]=22'h038100; x87_dec_rom[901]=22'h048100; x87_dec_rom[902]=22'h068100; x87_dec_rom[903]=22'h078100;
+        x87_dec_rom[904]=22'h028100; x87_dec_rom[905]=22'h058100; x87_dec_rom[906]=22'h088100; x87_dec_rom[907]=22'h088500; x87_dec_rom[908]=22'h038100; x87_dec_rom[909]=22'h048100; x87_dec_rom[910]=22'h068100; x87_dec_rom[911]=22'h078100;
+        x87_dec_rom[912]=22'h028100; x87_dec_rom[913]=22'h058100; x87_dec_rom[914]=22'h088100; x87_dec_rom[915]=22'h088500; x87_dec_rom[916]=22'h038100; x87_dec_rom[917]=22'h048100; x87_dec_rom[918]=22'h068100; x87_dec_rom[919]=22'h078100;
+        x87_dec_rom[920]=22'h028100; x87_dec_rom[921]=22'h058100; x87_dec_rom[922]=22'h088100; x87_dec_rom[923]=22'h088500; x87_dec_rom[924]=22'h038100; x87_dec_rom[925]=22'h048100; x87_dec_rom[926]=22'h068100; x87_dec_rom[927]=22'h078100;
+        x87_dec_rom[928]=22'h028100; x87_dec_rom[929]=22'h058100; x87_dec_rom[930]=22'h088100; x87_dec_rom[931]=22'h088500; x87_dec_rom[932]=22'h038100; x87_dec_rom[933]=22'h048100; x87_dec_rom[934]=22'h068100; x87_dec_rom[935]=22'h078100;
+        x87_dec_rom[936]=22'h028100; x87_dec_rom[937]=22'h058100; x87_dec_rom[938]=22'h088100; x87_dec_rom[939]=22'h088500; x87_dec_rom[940]=22'h038100; x87_dec_rom[941]=22'h048100; x87_dec_rom[942]=22'h068100; x87_dec_rom[943]=22'h078100;
+        x87_dec_rom[944]=22'h028100; x87_dec_rom[945]=22'h058100; x87_dec_rom[946]=22'h088100; x87_dec_rom[947]=22'h088500; x87_dec_rom[948]=22'h038100; x87_dec_rom[949]=22'h048100; x87_dec_rom[950]=22'h068100; x87_dec_rom[951]=22'h078100;
+        x87_dec_rom[952]=22'h028100; x87_dec_rom[953]=22'h058100; x87_dec_rom[954]=22'h088100; x87_dec_rom[955]=22'h088500; x87_dec_rom[956]=22'h038100; x87_dec_rom[957]=22'h048100; x87_dec_rom[958]=22'h068100; x87_dec_rom[959]=22'h078100;
+        x87_dec_rom[960]=22'h1F8200; x87_dec_rom[961]=22'h000000; x87_dec_rom[962]=22'h208100; x87_dec_rom[963]=22'h208500; x87_dec_rom[964]=22'h25E250; x87_dec_rom[965]=22'h1FC200; x87_dec_rom[966]=22'h25E558; x87_dec_rom[967]=22'h20C500;
+        x87_dec_rom[968]=22'h1F8200; x87_dec_rom[969]=22'h000000; x87_dec_rom[970]=22'h208100; x87_dec_rom[971]=22'h208500; x87_dec_rom[972]=22'h25E250; x87_dec_rom[973]=22'h1FC200; x87_dec_rom[974]=22'h25E558; x87_dec_rom[975]=22'h20C500;
+        x87_dec_rom[976]=22'h1F8200; x87_dec_rom[977]=22'h000000; x87_dec_rom[978]=22'h208100; x87_dec_rom[979]=22'h208500; x87_dec_rom[980]=22'h25E250; x87_dec_rom[981]=22'h1FC200; x87_dec_rom[982]=22'h25E558; x87_dec_rom[983]=22'h20C500;
+        x87_dec_rom[984]=22'h1F8200; x87_dec_rom[985]=22'h000000; x87_dec_rom[986]=22'h208100; x87_dec_rom[987]=22'h208500; x87_dec_rom[988]=22'h25E250; x87_dec_rom[989]=22'h1FC200; x87_dec_rom[990]=22'h25E558; x87_dec_rom[991]=22'h20C500;
+        x87_dec_rom[992]=22'h1F8200; x87_dec_rom[993]=22'h000000; x87_dec_rom[994]=22'h208100; x87_dec_rom[995]=22'h208500; x87_dec_rom[996]=22'h25E250; x87_dec_rom[997]=22'h1FC200; x87_dec_rom[998]=22'h25E558; x87_dec_rom[999]=22'h20C500;
+        x87_dec_rom[1000]=22'h1F8200; x87_dec_rom[1001]=22'h000000; x87_dec_rom[1002]=22'h208100; x87_dec_rom[1003]=22'h208500; x87_dec_rom[1004]=22'h25E250; x87_dec_rom[1005]=22'h1FC200; x87_dec_rom[1006]=22'h25E558; x87_dec_rom[1007]=22'h20C500;
+        x87_dec_rom[1008]=22'h1F8200; x87_dec_rom[1009]=22'h000000; x87_dec_rom[1010]=22'h208100; x87_dec_rom[1011]=22'h208500; x87_dec_rom[1012]=22'h25E250; x87_dec_rom[1013]=22'h1FC200; x87_dec_rom[1014]=22'h25E558; x87_dec_rom[1015]=22'h20C500;
+        x87_dec_rom[1016]=22'h1F8200; x87_dec_rom[1017]=22'h000000; x87_dec_rom[1018]=22'h208100; x87_dec_rom[1019]=22'h208500; x87_dec_rom[1020]=22'h25E250; x87_dec_rom[1021]=22'h1FC200; x87_dec_rom[1022]=22'h25E558; x87_dec_rom[1023]=22'h20C500;
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (mst_q == M_IDLE)
+            x87_dec_rom_q <= x87_dec_rom[x87_dec_addr_c];
+    end
+
+    wire        x87_non11_inv = !m_has_mem_q && ((m_esc_op_q == 3'd2) || (m_esc_op_q == 3'd3)) &&
+                                (m_modrm_q[7:6] != 2'b11);
+    wire [21:0] x87_dec_w     = x87_non11_inv ? 22'd0 : x87_dec_rom_q;
+
     x87_op_e    dec_xop;
     x87_src_e   dec_src;
     logic [2:0] dec_const_sel;
@@ -413,182 +558,15 @@ module p55c_fpu_mmx
     logic [1:0] dec_pop_cnt;
     logic [3:0] dec_trans_op;
 
-    wire [2:0] m_reg = m_modrm_q[5:3];
-    wire [2:0] m_rm  = m_modrm_q[2:0];
-
-    always_comb begin
-        dec_xop = XOP_INVALID; dec_src = SRC_REG;
-        dec_dst_sti = 1'b0; dec_pop_cnt = 2'd0; dec_is_push = 1'b0;
-        dec_need_st0 = 1'b0; dec_need_sti = 1'b0; dec_trans_op = 4'd0; dec_const_sel = 3'd0;
-
-        if (m_has_mem_q) begin
-            case (m_esc_op_q)
-                3'd0: begin
-                    dec_src = SRC_M32FP; dec_need_st0 = 1'b1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd1: case (m_reg)
-                    3'd0: begin dec_xop = XOP_FLD;     dec_src = SRC_M32FP; dec_is_push = 1'b1; end
-                    3'd2: begin dec_xop = XOP_FST;     dec_src = SRC_M32FP; dec_need_st0 = 1'b1; end
-                    3'd3: begin dec_xop = XOP_FST;     dec_src = SRC_M32FP; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd4:       dec_xop = XOP_FLDENV;
-                    3'd5:       dec_xop = XOP_FLDCW;
-                    3'd6:       dec_xop = XOP_FNSTENV;
-                    3'd7:       dec_xop = XOP_FNSTCW;
-                    default:    dec_xop = XOP_INVALID;
-                endcase
-                3'd2: begin
-                    dec_src = SRC_M32INT; dec_need_st0 = 1'b1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd3: case (m_reg)
-                    3'd0: begin dec_xop = XOP_FILD; dec_src = SRC_M32INT; dec_is_push = 1'b1; end
-                    3'd2: begin dec_xop = XOP_FIST; dec_src = SRC_M32INT; dec_need_st0 = 1'b1; end
-                    3'd3: begin dec_xop = XOP_FIST; dec_src = SRC_M32INT; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd5: begin dec_xop = XOP_FLD;  dec_src = SRC_M80FP;  dec_is_push = 1'b1; end
-                    3'd7: begin dec_xop = XOP_FST;  dec_src = SRC_M80FP;  dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    default:    dec_xop = XOP_INVALID;
-                endcase
-                3'd4: begin
-                    dec_src = SRC_M64FP; dec_need_st0 = 1'b1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd5: case (m_reg)
-                    3'd0: begin dec_xop = XOP_FLD;      dec_src = SRC_M64FP; dec_is_push = 1'b1; end
-                    3'd2: begin dec_xop = XOP_FST;      dec_src = SRC_M64FP; dec_need_st0 = 1'b1; end
-                    3'd3: begin dec_xop = XOP_FST;      dec_src = SRC_M64FP; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd4:       dec_xop = XOP_FRSTOR;
-                    3'd6:       dec_xop = XOP_FNSAVE;
-                    3'd7:       dec_xop = XOP_FNSTSW_M;
-                    default:    dec_xop = XOP_INVALID;
-                endcase
-                3'd6: begin
-                    dec_src = SRC_M16INT; dec_need_st0 = 1'b1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd7: case (m_reg)
-                    3'd0: begin dec_xop = XOP_FILD;  dec_src = SRC_M16INT; dec_is_push = 1'b1; end
-                    3'd2: begin dec_xop = XOP_FIST;  dec_src = SRC_M16INT; dec_need_st0 = 1'b1; end
-                    3'd3: begin dec_xop = XOP_FIST;  dec_src = SRC_M16INT; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd4: begin dec_xop = XOP_TRANS; dec_src = SRC_M80BCD; dec_is_push = 1'b1; dec_trans_op = 4'd10; end
-                    3'd5: begin dec_xop = XOP_FILD;  dec_src = SRC_M64INT; dec_is_push = 1'b1; end
-                    3'd6: begin dec_xop = XOP_TRANS; dec_src = SRC_M80BCD; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; dec_trans_op = 4'd11; end
-                    3'd7: begin dec_xop = XOP_FIST;  dec_src = SRC_M64INT; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    default:    dec_xop = XOP_INVALID;
-                endcase
-            endcase
-        end else begin
-            case (m_esc_op_q)
-                3'd0: begin
-                    dec_need_st0 = 1'b1; dec_need_sti = 1'b1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: dec_xop = XOP_FCOM;  3'd3: begin dec_xop = XOP_FCOM; dec_pop_cnt = 2'd1; end
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd1: case (m_reg)
-                    3'd0: begin dec_xop = XOP_FLD;  dec_need_sti = 1'b1; dec_is_push = 1'b1; end
-                    3'd1: begin dec_xop = XOP_FXCH; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                    3'd2: if (m_rm == 3'd0) dec_xop = XOP_NOP;
-                    3'd3: begin dec_xop = XOP_FST; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd4: case (m_rm)
-                        3'd0: begin dec_xop = XOP_FCHS; dec_need_st0 = 1'b1; end
-                        3'd1: begin dec_xop = XOP_FABS; dec_need_st0 = 1'b1; end
-                        3'd4: begin dec_xop = XOP_FTST; dec_need_st0 = 1'b1; end
-                        3'd5:       dec_xop = XOP_FXAM;
-                        default:    dec_xop = XOP_INVALID;
-                    endcase
-                    3'd5: if (m_rm <= 3'd6) begin dec_xop = XOP_FLD_CONST; dec_is_push = 1'b1; dec_const_sel = m_rm; end
-                    3'd6: case (m_rm)
-                        3'd0: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd5; dec_need_st0 = 1'b1; end
-                        3'd1: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd6; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
-                        3'd2: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd3; dec_need_st0 = 1'b1; dec_is_push = 1'b1; end
-                        3'd3: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd4; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
-                        3'd4: begin dec_xop = XOP_FXTRACT; dec_need_st0 = 1'b1; dec_is_push = 1'b1; end
-                        3'd5: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd9; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                        3'd6:       dec_xop = XOP_FDECSTP;
-                        3'd7:       dec_xop = XOP_FINCSTP;
-                    endcase
-                    3'd7: case (m_rm)
-                        3'd0: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd8; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                        3'd1: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd7; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
-                        3'd2: begin dec_xop = XOP_FSQRT;   dec_need_st0 = 1'b1; end
-                        3'd3: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd2; dec_need_st0 = 1'b1; dec_is_push = 1'b1; end
-                        3'd4: begin dec_xop = XOP_FRNDINT; dec_need_st0 = 1'b1; end
-                        3'd5: begin dec_xop = XOP_FSCALE;  dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                        3'd6: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd0; dec_need_st0 = 1'b1; end
-                        3'd7: begin dec_xop = XOP_TRANS; dec_trans_op = 4'd1; dec_need_st0 = 1'b1; end
-                    endcase
-                endcase
-                3'd2: if (m_modrm_q == 8'hE9) begin dec_xop = XOP_FUCOM; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd2; end
-                3'd3: case (m_modrm_q)
-                    8'hE0, 8'hE1, 8'hE4: dec_xop = XOP_NOP;
-                    8'hE2:               dec_xop = XOP_FNCLEX;
-                    8'hE3:               dec_xop = XOP_FNINIT;
-                    default:             dec_xop = XOP_INVALID;
-                endcase
-                3'd4: begin
-                    dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_dst_sti = 1'b1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; end
-                        3'd3: begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; dec_pop_cnt = 2'd1; end
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd5: case (m_reg)
-                    3'd0:       dec_xop = XOP_FFREE;
-                    3'd1: begin dec_xop = XOP_FXCH;  dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                    3'd2: begin dec_xop = XOP_FST;   dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; end
-                    3'd3: begin dec_xop = XOP_FST;   dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd4: begin dec_xop = XOP_FUCOM; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                    3'd5: begin dec_xop = XOP_FUCOM; dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_pop_cnt = 2'd1; end
-                    default:    dec_xop = XOP_INVALID;
-                endcase
-                3'd6: begin
-                    dec_need_st0 = 1'b1; dec_need_sti = 1'b1; dec_dst_sti = 1'b1; dec_pop_cnt = 2'd1;
-                    case (m_reg)
-                        3'd0: dec_xop = XOP_FADD;  3'd1: dec_xop = XOP_FMUL;
-                        3'd2: begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; end
-                        3'd3: if (m_rm == 3'd1) begin dec_xop = XOP_FCOM; dec_dst_sti = 1'b0; dec_pop_cnt = 2'd2; end
-                              else dec_xop = XOP_INVALID;
-                        3'd4: dec_xop = XOP_FSUB;  3'd5: dec_xop = XOP_FSUBR;
-                        3'd6: dec_xop = XOP_FDIV;  3'd7: dec_xop = XOP_FDIVR;
-                    endcase
-                end
-                3'd7: case (m_reg)
-                    3'd0: begin dec_xop = XOP_FFREE; dec_pop_cnt = 2'd1; end
-                    3'd1: begin dec_xop = XOP_FXCH;  dec_need_st0 = 1'b1; dec_need_sti = 1'b1; end
-                    3'd2, 3'd3: begin dec_xop = XOP_FST; dec_dst_sti = 1'b1; dec_need_st0 = 1'b1; dec_pop_cnt = 2'd1; end
-                    3'd4: if (m_rm == 3'd0) dec_xop = XOP_FNSTSW_AX;
-                    default:    dec_xop = XOP_INVALID;
-                endcase
-            endcase
-        end
-    end
+    assign dec_xop       = x87_op_e'(x87_dec_w[21:16]);
+    assign dec_src       = x87_src_e'(x87_dec_w[15:13]);
+    assign dec_dst_sti   = x87_dec_w[12];
+    assign dec_pop_cnt   = x87_dec_w[11:10];
+    assign dec_is_push   = x87_dec_w[9];
+    assign dec_need_st0  = x87_dec_w[8];
+    assign dec_need_sti  = x87_dec_w[7];
+    assign dec_trans_op  = x87_dec_w[6:3];
+    assign dec_const_sel = x87_dec_w[2:0];
 
     // FLD constant ROM address (driven in M_DEC by registered m_modrm_q[2:0] -> ready in M_EXEC)
     always_comb begin
@@ -753,10 +731,11 @@ module p55c_fpu_mmx
     assign     rf_env_b_phys = st_phys_tbl[env_rd_st_b];
     wire [2:0] phys_sti      = rf_rd_b_phys;
 
-    wire div_user_busy = (div_busy && !div_res_is_int) || (rnd_t0_q == RT_DIV_USER) ||
-                         (rnd_t1_q == RT_DIV_USER) || (rnd_t2_q == RT_DIV_USER);
-    wire main_busy     = (mst_q != M_IDLE);
-    wire div_wb_now    = (rnd_t2_q == RT_DIV_USER);
+    wire div_rnd_pipe    = (rnd_t0_q == RT_DIV_USER) || (rnd_t1_q == RT_DIV_USER) || (rnd_t2_q == RT_DIV_USER);
+    wire div_user_busy   = (div_busy && !div_res_is_int) || div_rnd_pipe;
+    wire div_retire_pend = (div_done_valid && !div_res_is_int) || div_rnd_pipe;
+    wire main_busy       = (mst_q != M_IDLE);
+    wire div_wb_now      = (rnd_t2_q == RT_DIV_USER);
 
     // Lightweight raw-bit M_IDLE command pre-check (0 wr_pend_data_q, dec_*, or u_mmx fanout)
     logic cmd_mmx_valid, cmd_x87_valid, cmd_no_wait, cmd_is_ctrl;
@@ -774,7 +753,7 @@ module p55c_fpu_mmx
                           (cmd.modrm[5:4] == 2'b11);
     wire fire_fast_fxch = is_fast_fxch && fast_st0_ok && fast_rm_ok;
     wire fire_fast_div  = (is_fast_sqrt && fast_st0_ok) || (is_fast_div && fast_st0_ok && fast_rm_ok);
-    wire fast_fxch_go   = (mst_q == M_IDLE) && cmd.valid && !div_wb_now && !cmd.env_wr_valid &&
+    wire fast_fxch_go   = (mst_q == M_IDLE) && cmd.valid && !div_retire_pend && !cmd.env_wr_valid &&
                           !cmd.cr0_em && !cmd.cr0_ts && (!fsw_es || (!cmd.cr0_ne && !cmd.ignne_n)) &&
                           fire_fast_fxch;
 
@@ -865,7 +844,7 @@ module p55c_fpu_mmx
                         (!cmd.has_mem && (cmd.esc_op == 3'd1) && ((c_reg == 3'd0) || (c_reg == 3'd5 && c_rm != 3'd7)));
 
         div_hazard = 1'b0;
-        if (div_user_busy) begin
+        if (cmd.valid && div_user_busy) begin
             if (cmd.is_fwait || cmd.is_mmx) begin
                 div_hazard = 1'b1;
             end else if (is_fast_fxch || is_fnop_fstcw) begin
@@ -909,7 +888,7 @@ module p55c_fpu_mmx
         end
     end
 
-    wire can_accept = !main_busy && !div_hazard && !div_wb_now && !cmd.env_wr_valid && !cmd_ignne_stall;
+    wire can_accept = !main_busy && !div_hazard && !div_retire_pend && !cmd.env_wr_valid && !cmd_ignne_stall;
     wire issue_now  = cmd.valid && can_accept && !cmd_fault_ud && !cmd_fault_nm && !cmd_fault_mf;
 
     // Stack overflow/underflow in M_DEC via 1-bit st_empty and rf_rd_*_empty
@@ -1124,8 +1103,10 @@ module p55c_fpu_mmx
             rnd_src_sel = 2'd2;
             rnd_pc      = div_res_pc;
             rnd_rc      = div_res_rc;
-            if (div_done_valid && !div_res_is_int &&
-                (rnd_t0_q != RT_DIV_USER) && (rnd_t1_q != RT_DIV_USER) && (rnd_t2_q != RT_DIV_USER)) begin
+            // Launch background FDIV/FSQRT rounding only when mst_q is idle so div_wb_now
+            // never preempts an overlapped instruction's register-file or unit action.
+            if ((mst_q == M_IDLE) && !cmd.env_wr_valid &&
+                div_done_valid && !div_res_is_int && !div_rnd_pipe) begin
                 rnd_req_valid  = 1'b1; rnd_req_tag = RT_DIV_USER;
                 div_retire_req = 1'b1;
             end
@@ -1242,22 +1223,45 @@ module p55c_fpu_mmx
         rf_mmx_touch   = 1'b0;
         rf_emms        = 1'b0;
         rf_top_we      = 1'b0;
-        rf_top_wdata   = top_q;
         rf_ftw_we      = 1'b0;
         rf_ftw_wdata   = 16'hFFFF;
         rf_rename_rst  = 1'b0;
 
+        // Precompute rf_top_wdata independently of deep rf_top_we enable qualifiers
+        // so fpu_regfile st_phys_q[i] <= rename_q[top_wdata + i] sees a 2-LUT cone.
         if (cmd.env_wr_valid) begin
+            rf_top_wdata = cmd.env_mode_32 ? cmd.env_wdata[13:11] : cmd.env_wdata[29:27];
+        end else if (mst_q == M_PUSH2) begin
+            rf_top_wdata = arch_push;
+        end else if (mst_q == M_DEC) begin
+            rf_top_wdata = (!m_is_mmx_q && (dec_xop == XOP_FDECSTP)) ? arch_push : (top_q + 3'd1);
+        end else if (mst_q == M_WAIT_TRANS) begin
+            rf_top_wdata = (!m_is_mem_q && m_is_push_q && (m_trans_op_q == 4'd10)) ? arch_push : (top_q + 3'd1);
+        end else if (mst_q == M_EXEC) begin
+            if (m_stk_fault_q ? m_stk_ovf_q
+                              : ((m_xop_q == XOP_FLD) || (m_xop_q == XOP_FILD) || (m_xop_q == XOP_FLD_CONST))) begin
+                rf_top_wdata = arch_push;
+            end else if (m_pop_cnt_q[1]) begin
+                rf_top_wdata = top_q + 3'd2;
+            end else begin
+                rf_top_wdata = top_q + 3'd1;
+            end
+        end else begin
+            rf_top_wdata = top_q + 3'd1;
+        end
+
+        if (cmd.env_wr_valid) begin
+            // Preserve FXCH rename_q bijection across FLDENV (header-only) and FRSTOR (header + ST(0..7)).
             if (cmd.env_mode_32 && cmd.env_idx == 5'd1) begin
-                rf_top_we = 1'b1; rf_top_wdata = cmd.env_wdata[13:11]; rf_rename_rst = 1'b1;
+                rf_top_we = 1'b1;
             end else if (cmd.env_mode_32 && cmd.env_idx == 5'd2) begin
-                rf_ftw_we = 1'b1; rf_ftw_wdata = cmd.env_wdata[15:0];  rf_rename_rst = 1'b1;
+                rf_ftw_we = 1'b1; rf_ftw_wdata = cmd.env_wdata[15:0];
             end else if (!cmd.env_mode_32 && cmd.env_idx == 5'd0) begin
-                rf_top_we = 1'b1; rf_top_wdata = cmd.env_wdata[29:27]; rf_rename_rst = 1'b1;
+                rf_top_we = 1'b1;
             end else if (!cmd.env_mode_32 && cmd.env_idx == 5'd1) begin
-                rf_ftw_we = 1'b1; rf_ftw_wdata = cmd.env_wdata[15:0];  rf_rename_rst = 1'b1;
+                rf_ftw_we = 1'b1; rf_ftw_wdata = cmd.env_wdata[15:0];
             end else if (env_wr_is_reg) begin
-                rf_data_we = 1'b1; rf_wr_keep_tag = 1'b1; rf_data_phys = top_q + env_wr_reg_idx; rf_wsel = 2'd3;
+                rf_data_we = 1'b1; rf_wr_keep_tag = 1'b1; rf_data_phys = st_phys_tbl[env_wr_reg_idx]; rf_wsel = 2'd3;
             end
         end else if (cmd.env_rd_valid && fsave_pend_q && (cmd.env_idx == env_last_idx)) begin
             rf_fninit = 1'b1;
@@ -1265,21 +1269,21 @@ module p55c_fpu_mmx
             rf_wsel = 2'd0;
             if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q)) begin
                 rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                rf_top_we   = 1'b1;
             end else begin
                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
-                if (m_pop_cnt_q == 2'd1) begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                if (m_pop_cnt_q == 2'd1) rf_top_we = 1'b1;
             end
         end else if ((mst_q == M_WAIT_RND) && (rnd_t2_q == RT_USER_FST)) begin
             if (m_pop_cnt_q == 2'd1) begin
                 rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                rf_top_we   = 1'b1;
             end
         end else if ((mst_q == M_WAIT_RINT) && (rnd_t2_q == RT_USER_RINT)) begin
             if (m_xop_q == XOP_FIST) begin
                 if (m_pop_cnt_q == 2'd1) begin
                     rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                    rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                    rf_top_we   = 1'b1;
                 end
             end else if ((m_xop_q == XOP_FRNDINT) && rnd_rint_ovf) begin
                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd0;
@@ -1297,11 +1301,11 @@ module p55c_fpu_mmx
                 if (mmx_dec_emms) rf_emms = 1'b1;
             end else begin
                 case (dec_xop)
-                    XOP_FDECSTP: begin rf_top_we = 1'b1; rf_top_wdata = top_q - 3'd1; end
-                    XOP_FINCSTP: begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                    XOP_FDECSTP: rf_top_we = 1'b1;
+                    XOP_FINCSTP: rf_top_we = 1'b1;
                     XOP_FFREE:   begin
                         rf_empty_we = 1'b1; rf_empty_phys = phys_sti;
-                        if (dec_pop_cnt == 2'd1) begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                        if (dec_pop_cnt == 2'd1) rf_top_we = 1'b1;
                     end
                     XOP_FNINIT:  rf_fninit = 1'b1;
                     XOP_FNSAVE:  if (env_rd_saw_end_q) rf_fninit = 1'b1;
@@ -1314,7 +1318,7 @@ module p55c_fpu_mmx
                     rf_wr_indef = 1'b1;
                     if (m_stk_ovf_q) begin
                         rf_data_we = 1'b1; rf_data_phys = phys_push;
-                        rf_top_we  = 1'b1; rf_top_wdata = arch_push;
+                        rf_top_we  = 1'b1;
                     end else if (m_xop_q == XOP_FXCH) begin
                         rf_data_we   = 1'b1;
                         rf_data_phys = m_stk_a_emp_q ? m_st0_phys_q : m_sti_phys_q;
@@ -1324,20 +1328,18 @@ module p55c_fpu_mmx
                     end else if ((m_xop_q == XOP_FCOM) || (m_xop_q == XOP_FUCOM) || (m_xop_q == XOP_FTST)) begin
                         if (m_pop_cnt_q != 2'd0) begin
                             rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + {1'b0, m_pop_cnt_q};
+                            rf_top_we   = 1'b1;
                         end
                     end else if (m_xop_q == XOP_FST && m_has_mem_q && m_src_q == SRC_M80FP) begin
                         rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                        rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                        rf_top_we   = 1'b1;
                     end else if (!stk_is_masked_mem) begin
                         if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q)) begin
                             rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                            rf_top_we   = 1'b1;
                         end else begin
                             rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
-                            if (m_pop_cnt_q != 2'd0) begin
-                                rf_top_we = 1'b1; rf_top_wdata = top_q + {1'b0, m_pop_cnt_q};
-                            end
+                            if (m_pop_cnt_q != 2'd0) rf_top_we = 1'b1;
                         end
                     end
                 end
@@ -1348,11 +1350,11 @@ module p55c_fpu_mmx
                     end
                     XOP_FLD, XOP_FILD: begin
                         rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd1;
-                        rf_top_we  = 1'b1; rf_top_wdata = top_q - 3'd1;
+                        rf_top_we  = 1'b1;
                     end
                     XOP_FLD_CONST: begin
                         rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
-                        rf_top_we  = 1'b1; rf_top_wdata = top_q - 3'd1;
+                        rf_top_we  = 1'b1;
                     end
                     XOP_FCHS: begin
                         rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3; rf_a_wsgn = ~m_op_a_q[79];
@@ -1364,14 +1366,17 @@ module p55c_fpu_mmx
                         if (!m_has_mem_q) begin
                             if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q)) begin
                                 rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                                rf_top_we   = 1'b1;
                             end else begin
                                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
-                                if (m_pop_cnt_q == 2'd1) begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                                if (m_pop_cnt_q == 2'd1) begin
+                                    rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                                    rf_top_we   = 1'b1;
+                                end
                             end
                         end else if (m_src_q == SRC_M80FP) begin
                             rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                            rf_top_we   = 1'b1;
                         end
                     end
                     XOP_FRNDINT: begin
@@ -1393,7 +1398,7 @@ module p55c_fpu_mmx
                     XOP_FCOM, XOP_FUCOM: begin
                         if (m_pop_cnt_q != 2'd0) begin
                             rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                            rf_top_we   = 1'b1; rf_top_wdata  = top_q + {1'b0, m_pop_cnt_q};
+                            rf_top_we   = 1'b1;
                         end
                     end
                     XOP_FADD, XOP_FSUB, XOP_FSUBR: begin
@@ -1405,7 +1410,7 @@ module p55c_fpu_mmx
                         u_div_sqrt = (m_xop_q == XOP_FSQRT);
                         u_div_pop  = (m_pop_cnt_q == 2'd1) && (m_dst_phys_q == m_st0_phys_q);
                         if (m_pop_cnt_q == 2'd1) begin
-                            rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1;
+                            rf_top_we = 1'b1;
                             if (m_dst_phys_q != m_st0_phys_q) begin
                                 rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
                             end
@@ -1418,11 +1423,10 @@ module p55c_fpu_mmx
         end else if ((mst_q == M_WAIT_TRANS) && trans_done) begin
             if (!trans_no_write && !m_is_mem_q) begin
                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
-                if (m_is_push_q && (m_trans_op_q == 4'd10)) begin rf_top_we = 1'b1; rf_top_wdata = top_q - 3'd1; end
-                else if (m_pop_cnt_q == 2'd1)               begin rf_top_we = 1'b1; rf_top_wdata = top_q + 3'd1; end
+                if ((m_is_push_q && (m_trans_op_q == 4'd10)) || (m_pop_cnt_q == 2'd1)) rf_top_we = 1'b1;
             end else if (m_is_mem_q && (m_pop_cnt_q == 2'd1)) begin
                 rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
-                rf_top_we   = 1'b1; rf_top_wdata  = top_q + 3'd1;
+                rf_top_we   = 1'b1;
             end
         end else if (mst_q == M_PUSH2) begin
             if (m_pop_on_done_q) begin
@@ -1430,7 +1434,7 @@ module p55c_fpu_mmx
             end else begin
                 rf_data_we  = 1'b1; rf_data_phys = phys_push;
                 rf_wsel     = (m_xop_q == XOP_FXTRACT) ? 2'd3 : 2'd1;
-                rf_top_we   = 1'b1; rf_top_wdata = arch_push;
+                rf_top_we   = 1'b1;
             end
         end else if (mst_q == M_MMX_EXEC) begin
             mmx_req = 1'b1;

@@ -11,7 +11,9 @@ module superio_w83977tf
 (
     input  logic               clk_cpu,
     input  logic               pci_ce,
+    input  logic [1:0]         cfg_cpu_freq,
     input  logic               rst,
+    input  logic               por_rst,
     input  isa_req_t           isa_req,
     output isa_rsp_t           isa_rsp,
     input  blk_hps_i_t [1:0]   fdd_blk_i,    // [0]=Floppy A:, [1]=Floppy B:
@@ -33,7 +35,11 @@ module superio_w83977tf
     input  logic [15:0]        joy_a0,
     input  logic [15:0]        joy_a1,
     output logic signed [15:0] aux_pcm_l,
-    output logic signed [15:0] aux_pcm_r
+    output logic signed [15:0] aux_pcm_r,
+    input  logic               a20_state_i,
+    output logic               kbc_a20_gate,
+    output logic               kbc_a20_we,
+    output logic               kbc_rc_pulse
 );
 
     // -------------------------------------------------------------------------
@@ -91,7 +97,7 @@ module superio_w83977tf
         endcase
     end
 
-    wire        io_page0  = (isa_req.addr[15:12] == 4'h0);
+    wire        io_page0  = !isa_req.aen && (isa_req.addr[15:12] == 4'h0);
     wire [11:0] io_addr   = isa_req.addr[11:0];
     wire        io_active = !isa_req.aen && (isa_req.ior || isa_req.iow);
     wire        io_rd     = !isa_req.aen && isa_req.ior;
@@ -324,6 +330,7 @@ module superio_w83977tf
         .clk_cpu   (clk_cpu),
         .pci_ce    (pci_ce),
         .rst       (sub_rst),
+        .por_rst   (por_rst),
         .io_sel    (sel_fdc),
         .io_addr   (io_addr[2:0]),
         .io_rd     (io_rd),
@@ -348,6 +355,7 @@ module superio_w83977tf
     lpt_ieee1284 u_lpt (
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
+        .cfg_cpu_freq(cfg_cpu_freq),
         .rst         (sub_rst),
         .io_sel_base (sel_lpt_base),
         .io_sel_ecp  (sel_lpt_ecp),
@@ -373,16 +381,28 @@ module superio_w83977tf
     logic       com1_irq, com2_irq;
     logic       com2_txd_unused, com2_rts_unused, com2_dtr_unused;
 
-    // Shared 1.8432 MHz UART clock tick on 40 MHz pci_ce (40e6 * 144 / 3125 = 1,843,200 Hz).
-    logic [11:0] uart_std_dds_q;
-    wire  [12:0] uart_std_dds_next = {1'b0, uart_std_dds_q} + 13'd144;
-    wire         uart_18432_tick   = (uart_std_dds_next >= 13'd3125);
+    // Shared exact 1.8432 MHz UART clock tick on pci_ce (modulus 15625 across 40/37.5/30/33.33 MHz).
+    logic [13:0] uart_std_dds_q;
+    logic [14:0] uart_std_inc;
+    always_comb begin
+        case (cfg_cpu_freq)
+            2'd0: uart_std_inc = 15'd720; // 40.00 MHz * 720 / 15625 = 1,843,200.0 Hz
+            2'd1: uart_std_inc = 15'd768; // 37.50 MHz * 768 / 15625 = 1,843,200.0 Hz
+            2'd2: uart_std_inc = 15'd960; // 30.00 MHz * 960 / 15625 = 1,843,200.0 Hz
+            2'd3: uart_std_inc = 15'd864; // 33.33 MHz * 864 / 15625 = 1,843,200.0 Hz
+        endcase
+    end
+    wire  [14:0] uart_std_dds_next = {1'b0, uart_std_dds_q} + uart_std_inc;
+    wire         uart_18432_ovf    = (uart_std_dds_next >= 15'd15625);
+    logic        uart_18432_tick;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            uart_std_dds_q <= 12'd0;
+            uart_std_dds_q  <= 14'd0;
+            uart_18432_tick <= 1'b0;
         end else if (pci_ce) begin
-            uart_std_dds_q <= uart_18432_tick ? (uart_std_dds_next[11:0] - 12'd3125) : uart_std_dds_next[11:0];
+            uart_std_dds_q  <= uart_18432_ovf ? (uart_std_dds_next[13:0] - 14'd15625) : uart_std_dds_next[13:0];
+            uart_18432_tick <= uart_18432_ovf;
         end
     end
 
@@ -391,6 +411,7 @@ module superio_w83977tf
     ) u_com1 (
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
+        .cfg_cpu_freq   (cfg_cpu_freq),
         .std_18432_tick (uart_18432_tick),
         .rst            (sub_rst),
         .io_sel     (sel_com1),
@@ -414,6 +435,7 @@ module superio_w83977tf
     ) u_com2 (
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
+        .cfg_cpu_freq   (cfg_cpu_freq),
         .std_18432_tick (uart_18432_tick),
         .rst            (sub_rst),
         .io_sel     (sel_com2),
@@ -447,6 +469,10 @@ module superio_w83977tf
         .io_rdata      (kbc_rdata),
         .irq1_o        (kbc_irq1),
         .irq12_o       (kbc_irq12),
+        .a20_state_i   (a20_state_i),
+        .kbc_a20_gate  (kbc_a20_gate),
+        .kbc_a20_we    (kbc_a20_we),
+        .kbc_rc_pulse  (kbc_rc_pulse),
         .ps2_key       (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext)
@@ -461,6 +487,7 @@ module superio_w83977tf
     mpu401_game_lm78 u_mpu_game_lm78 (
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
+        .cfg_cpu_freq(cfg_cpu_freq),
         .rst         (rst),
         .io_sel_mpu  (sel_mpu),
         .io_sel_game (sel_game),

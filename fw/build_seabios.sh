@@ -22,6 +22,7 @@ fi
 
 cat > "${SRC_DIR}/.config" <<'EOF'
 CONFIG_ROM_SIZE=256
+CONFIG_MALLOC_UPPERMEMORY=n
 CONFIG_ATA=y
 CONFIG_ATA_DMA=y
 CONFIG_ATA_PIO32=y
@@ -31,6 +32,18 @@ CONFIG_KEYBOARD=y
 CONFIG_MOUSE=y
 CONFIG_SERIAL=y
 CONFIG_LPT=y
+CONFIG_USB=n
+CONFIG_TCGBIOS=n
+CONFIG_MPT_SCSI=n
+CONFIG_LSI_SCSI=n
+CONFIG_ESP_SCSI=n
+CONFIG_MEGASAS=n
+CONFIG_PVSCSI=n
+CONFIG_NVME=n
+CONFIG_SDCARD=n
+CONFIG_VIRTIO_BLK=n
+CONFIG_VIRTIO_SCSI=n
+CONFIG_AHCI=n
 CONFIG_DEBUG_LEVEL=1
 CONFIG_DEBUG_SERIAL=y
 CONFIG_DEBUG_SERIAL_PORT=0x3f8
@@ -42,8 +55,55 @@ CONFIG_VGA_DID=0x0519
 CONFIG_VBE=y
 EOF
 
-make -C "$SRC_DIR" olddefconfig
-make -C "$SRC_DIR" -j"$(nproc)" out/bios.bin out/vgabios.bin
+# Patch SeaBIOS ATA BM-DMA to fall back to PIO when invoked in Virtual-8086 /
+# protected mode (CR0.PE == 1 via unprivileged SMSW), where ES:BX is a paged
+# V86 linear address rather than a physical PRDT address, and honor VERSION
+# override in scripts/buildversion.py so local patches never embed hostnames.
+python3 - "${SRC_DIR}" <<'PY'
+import pathlib
+import sys
+
+src = pathlib.Path(sys.argv[1])
+
+ata_p = src / "src" / "hw" / "ata.c"
+ata_txt = ata_p.read_text()
+if "cr0_vm86_read() & CR0_PE" not in ata_txt:
+    needle = "    if (! CONFIG_ATA_DMA)\n        return -1;\n"
+    patch = (
+        needle
+        + "    if (cr0_vm86_read() & CR0_PE)\n"
+        + "        // Virtual-8086 callers pass paged linear addresses; use PIO.\n"
+        + "        return -1;\n"
+    )
+    if needle not in ata_txt:
+        raise SystemExit("ERROR: ata_try_dma anchor not found in src/hw/ata.c")
+    ata_p.write_text(ata_txt.replace(needle, patch, 1))
+
+bv_p = src / "scripts" / "buildversion.py"
+bv_txt = bv_p.read_text()
+if 'os.environ.get("VERSION")' not in bv_txt:
+    needle = "    cleanbuild, toolstr = tool_versions(options.tools)\n"
+    patch = (
+        needle
+        + '    env_ver = os.environ.get("VERSION")\n'
+        + "    if env_ver:\n"
+        + "        write_version(outfile, env_ver, toolstr)\n"
+        + "        return\n"
+    )
+    if needle not in bv_txt:
+        raise SystemExit("ERROR: tool_versions anchor not found in scripts/buildversion.py")
+    bv_p.write_text(bv_txt.replace(needle, patch, 1))
+PY
+
+rm -f "${SRC_DIR}/out/autoversion.h" "${SRC_DIR}/out/autovgaversion.h" \
+      "${SRC_DIR}/out/version.o" "${SRC_DIR}/out/vgaversion.o" \
+      "${SRC_DIR}/out/romlayout16.lds"
+
+SEABIOS_CLEAN_VER="rel-1.16.3-0-ga6ed6b7-1997-Socket7"
+make -C "$SRC_DIR" PYTHON=python3 olddefconfig
+VERSION="$SEABIOS_CLEAN_VER" make -C "$SRC_DIR" -j"$(nproc)" PYTHON=python3 \
+    VERSION="$SEABIOS_CLEAN_VER" EXTRAVERSION="-1997-Socket7" \
+    out/bios.bin out/vgabios.bin
 
 cp "${SRC_DIR}/out/bios.bin" "${ROM_DIR}/boot0.rom"
 cp "${SRC_DIR}/out/vgabios.bin" "${ROM_DIR}/boot1.rom"

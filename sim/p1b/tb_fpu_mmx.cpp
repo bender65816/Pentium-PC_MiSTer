@@ -285,19 +285,25 @@ struct Dut {
         cycles++;
     }
 
-    // Wait for ready, pulse cmd_valid for 1 cycle, then wait for wb_valid (returns cycles elapsed)
+    // Assert cmd_valid while waiting for rsp_ready (matching p55c_core ex_fpu_cmd_val_q),
+    // then wait for rsp_wb_valid on the issued command.
     int exec_cmd(int max_wait = 4000) {
         int guard = 0;
+        top->cmd_valid = 1;
         top->eval();
         while (!top->rsp_ready && guard++ < max_wait) {
+            if (top->rsp_fault_ud || top->rsp_fault_nm || top->rsp_fault_mf) {
+                top->cmd_valid = 0;
+                return guard;
+            }
             tick();
         }
         if (guard >= max_wait) {
+            top->cmd_valid = 0;
             std::fprintf(stderr, "TIMEOUT waiting for rsp_ready!\n");
             fail_count++;
             return -1;
         }
-        top->cmd_valid = 1;
         tick();
         top->cmd_valid = 0;
         int cyc = 1;
@@ -317,9 +323,9 @@ struct Dut {
     // Launch cmd without waiting for completion (used for non-blocking FDIV/FSQRT overlap)
     void launch_cmd() {
         int guard = 0;
+        top->cmd_valid = 1;
         top->eval();
         while (!top->rsp_ready && guard++ < 4000) tick();
-        top->cmd_valid = 1;
         tick();
         top->cmd_valid = 0;
     }
@@ -1358,6 +1364,210 @@ int main(int argc, char** argv) {
                         exp_st[i].exp_sign, (unsigned long long)exp_st[i].sig);
                     dut.fail_count++;
                 }
+            }
+
+            // Regression 1: FXCH rename preservation across FNSTENV + FLDENV (header-only)
+            // and across FRSTOR without an intervening FNSAVE/FNINIT.
+            dut.fninit();
+            dut.fldcw(0x007F); // PC=24
+            for (int i = 0; i < 6; ++i) dut.fld80(vals[i]); // TOP=2, 6 live regs + 2 empty
+            fp80_t live_st[6];
+            for (int i = 0; i < 6; ++i) live_st[i] = vals[5 - i];
+            const int swaps[5] = {1, 4, 2, 5, 3};
+            for (int s = 0; s < 5; ++s) {
+                dut.fxch(swaps[s], (s & 1) ? 5 : 1);
+                std::swap(live_st[0], live_st[swaps[s]]);
+            }
+            // Save environment via FNSTENV (D9 /6), mask exceptions in FCW, reload via FLDENV (D9 /4)
+            dut.clear_cmd();
+            dut.top->cmd_esc_op = 1; // D9 /6 FNSTENV
+            dut.top->cmd_modrm  = 0x30;
+            dut.top->cmd_has_mem = 1;
+            dut.top->cmd_env_mode_32 = m32;
+            dut.top->cmd_env_prot_mode = prot;
+            dut.exec_cmd();
+            int nhdr = m32 ? 7 : 4;
+            std::vector<uint32_t> hdr(nhdr);
+            for (int w = 0; w < nhdr; ++w) {
+                hdr[w] = dut.env_read(static_cast<uint8_t>(w), m32 != 0, prot != 0);
+            }
+            uint32_t orig_ftw = m32 ? (hdr[2] & 0xFFFFu) : (hdr[1] & 0xFFFFu);
+            hdr[0] |= 0x003Fu;
+            for (int w = 0; w < nhdr; ++w) {
+                dut.env_write(static_cast<uint8_t>(w), hdr[w], m32 != 0, prot != 0);
+            }
+            dut.clear_cmd(); dut.top->cmd_esc_op = 1; dut.top->cmd_modrm = 0x20; dut.top->cmd_has_mem = 1;
+            dut.exec_cmd();
+            uint32_t post_ftw = dut.env_read(m32 ? 2 : 1, m32 != 0, prot != 0) & 0xFFFFu;
+            dut.vec_count++;
+            if (post_ftw != orig_ftw || ((dut.fnstsw_ax() >> 11) & 7) != 2) {
+                std::fprintf(stderr, "FLDENV AFTER FXCH FTW/TOP FAIL m32=%d prot=%d ftw=%04x/%04x sw=%04x\n",
+                             m32, prot, post_ftw, orig_ftw, dut.fnstsw_ax());
+                dut.fail_count++;
+            }
+            // Verify all 6 FXCH-renamed live registers survived FLDENV intact
+            for (int i = 0; i < 6; ++i) {
+                fp80_t got = dut.fstp80();
+                dut.vec_count++;
+                if (!eq_fp80(got, live_st[i])) {
+                    std::fprintf(stderr, "FLDENV AFTER FXCH ST(%d) FAIL m32=%d prot=%d got=%04x:%016llx exp=%04x:%016llx\n",
+                                 i, m32, prot, got.exp_sign, (unsigned long long)got.sig,
+                                 live_st[i].exp_sign, (unsigned long long)live_st[i].sig);
+                    dut.fail_count++;
+                }
+            }
+            // Now test FRSTOR directly while rename_q is non-identity (without intervening FNINIT/FNSAVE)
+            for (int w = 0; w < nwords; ++w) {
+                dut.env_write(static_cast<uint8_t>(w), saved[w], m32 != 0, prot != 0);
+            }
+            dut.clear_cmd(); dut.top->cmd_esc_op = 5; dut.top->cmd_modrm = 0x20; dut.top->cmd_has_mem = 1;
+            dut.exec_cmd();
+            for (int i = 0; i < 8; ++i) {
+                fp80_t got = dut.fstp80();
+                dut.vec_count++;
+                if (!eq_fp80(got, exp_st[i])) {
+                    std::fprintf(stderr, "FRSTOR NON-IDENTITY RENAME ST(%d) FAIL m32=%d prot=%d\n", i, m32, prot);
+                    dut.fail_count++;
+                }
+            }
+        }
+    }
+
+    // Regression 2: Overlapped FDIV/FSQRT writeback collision sweep across all cycle offsets 0..42
+    // and precision modes (PC=24, PC=53, PC=64) against overlapped FLD, FMUL, FADD, FXCH, and FFREE.
+    {
+        const uint16_t pcs[3] = {0x007F, 0x027F, 0x037F};
+        const fp80_t v_num = ld_to_fp80(355.0L);
+        const fp80_t v_den = ld_to_fp80(113.0L);
+        const fp80_t v_c   = ld_to_fp80(6.25L);
+        const fp80_t v_d   = ld_to_fp80(2.5L);
+        for (uint16_t cw : pcs) {
+            fp80_t ref_q   = host_x87_binop(4, v_num, v_den, cw);
+            fp80_t ref_mul = host_x87_binop(3, v_c, v_d, cw);
+            fp80_t ref_add = host_x87_binop(0, v_c, v_d, cw);
+            for (int delay = 0; delay <= 42; ++delay) {
+                for (int mode = 0; mode < 4; ++mode) {
+                    dut.fninit();
+                    dut.fldcw(cw);
+                    dut.fld80(v_d);   // ST(3)
+                    dut.fld80(v_c);   // ST(2)
+                    dut.fld80(v_den); // ST(1)
+                    dut.fld80(v_num); // ST(0)
+                    // Launch FDIV ST(0), ST(1) in background, then FXCH ST(2) -> quotient targets ST(2)
+                    dut.clear_cmd(); dut.top->cmd_esc_op = 0; dut.top->cmd_modrm = 0xF1;
+                    dut.launch_cmd();
+                    dut.fxch(2);
+                    for (int t = 0; t < delay; ++t) dut.tick();
+
+                    if (mode == 0) {
+                        // Overlapped FLD32 (push onto stack right across div_wb_now)
+                        dut.fld32(0x41200000u); // 10.0f -> new ST(0), v_c->ST(1), v_den->ST(2), q->ST(3), v_d->ST(4)
+                        dut.clear_cmd(); dut.top->cmd_is_fwait = 1; dut.exec_cmd();
+                        fp80_t g0 = dut.fstp80();
+                        fp80_t g1 = dut.fstp80();
+                        fp80_t g2 = dut.fstp80();
+                        fp80_t g3 = dut.fstp80();
+                        fp80_t g4 = dut.fstp80();
+                        dut.vec_count++;
+                        if (!eq_fp80(g0, ld_to_fp80(10.0L)) || !eq_fp80(g1, v_c) ||
+                            !eq_fp80(g2, v_den) || !eq_fp80(g3, ref_q) || !eq_fp80(g4, v_d) ||
+                            (dut.env_read(2, true, true) & 0xFFFFu) != 0xFFFFu) {
+                            std::fprintf(stderr, "OVL FDIV+FLD COLLISION FAIL cw=%04x delay=%d\n", cw, delay);
+                            dut.fail_count++;
+                        }
+                    } else if (mode == 1) {
+                        // Overlapped FMUL ST(0), ST(3)
+                        dut.clear_cmd(); dut.top->cmd_esc_op = 0; dut.top->cmd_modrm = 0xCB;
+                        dut.exec_cmd();
+                        dut.clear_cmd(); dut.top->cmd_is_fwait = 1; dut.exec_cmd();
+                        fp80_t g0 = dut.fstp80();
+                        fp80_t g1 = dut.fstp80();
+                        fp80_t g2 = dut.fstp80();
+                        fp80_t g3 = dut.fstp80();
+                        dut.vec_count++;
+                        if (!eq_fp80(g0, ref_mul) || !eq_fp80(g1, v_den) ||
+                            !eq_fp80(g2, ref_q) || !eq_fp80(g3, v_d)) {
+                            std::fprintf(stderr, "OVL FDIV+FMUL COLLISION FAIL cw=%04x delay=%d\n", cw, delay);
+                            dut.fail_count++;
+                        }
+                    } else if (mode == 2) {
+                        // Overlapped FADD ST(0), ST(3)
+                        dut.clear_cmd(); dut.top->cmd_esc_op = 0; dut.top->cmd_modrm = 0xC3;
+                        dut.exec_cmd();
+                        dut.clear_cmd(); dut.top->cmd_is_fwait = 1; dut.exec_cmd();
+                        fp80_t g0 = dut.fstp80();
+                        fp80_t g1 = dut.fstp80();
+                        fp80_t g2 = dut.fstp80();
+                        fp80_t g3 = dut.fstp80();
+                        dut.vec_count++;
+                        if (!eq_fp80(g0, ref_add) || !eq_fp80(g1, v_den) ||
+                            !eq_fp80(g2, ref_q) || !eq_fp80(g3, v_d)) {
+                            std::fprintf(stderr, "OVL FDIV+FADD COLLISION FAIL cw=%04x delay=%d\n", cw, delay);
+                            dut.fail_count++;
+                        }
+                    } else {
+                        // Overlapped fast FXCH ST(3) + FFREE ST(0)
+                        dut.fxch(3);
+                        dut.clear_cmd(); dut.top->cmd_esc_op = 5; dut.top->cmd_modrm = 0xC0; // FFREE ST(0)
+                        dut.exec_cmd();
+                        dut.clear_cmd(); dut.top->cmd_is_fwait = 1; dut.exec_cmd();
+                        // Increment TOP past freed ST(0) via FINCSTP (D9 F7)
+                        dut.clear_cmd(); dut.top->cmd_esc_op = 1; dut.top->cmd_modrm = 0xF7;
+                        dut.exec_cmd();
+                        fp80_t g1 = dut.fstp80();
+                        fp80_t g2 = dut.fstp80();
+                        fp80_t g3 = dut.fstp80();
+                        dut.vec_count++;
+                        if (!eq_fp80(g1, v_den) || !eq_fp80(g2, ref_q) || !eq_fp80(g3, v_c) ||
+                            (dut.env_read(2, true, true) & 0xFFFFu) != 0xFFFFu) {
+                            std::fprintf(stderr, "OVL FDIV+FXCH+FFREE COLLISION FAIL cw=%04x delay=%d\n", cw, delay);
+                            dut.fail_count++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Regression 3: FSTP ST(1)..ST(7) (DD D9..DF and DF D1..DF) must mark popped ST(0) TAG_EMPTY
+    // so subsequent pushes across all 8 stack slots never trigger a false stack overflow.
+    {
+        for (int enc = 0; enc < 2; ++enc) {
+            uint8_t esc = (enc == 0) ? 5 : 7; // DD D8+i vs DF D0+i alias
+            uint8_t base_modrm = (enc == 0) ? 0xD8 : 0xD0;
+            for (int target = 1; target <= 7; ++target) {
+                dut.fninit();
+                for (int k = 0; k <= target; ++k) {
+                    dut.fld80(ld_to_fp80(static_cast<long double>(100 + k)));
+                }
+                // Top of stack holds (100 + target); FSTP ST(target) overwrites deepest live reg and pops ST(0)
+                dut.clear_cmd();
+                dut.top->cmd_esc_op = esc;
+                dut.top->cmd_modrm  = static_cast<uint8_t>(base_modrm + target);
+                dut.exec_cmd();
+                // Drain remaining `target` live entries -> stack must now be 100% empty (FTW=0xFFFF)
+                fp80_t deepest{};
+                for (int k = 0; k < target; ++k) {
+                    deepest = dut.fstp80();
+                }
+                uint32_t ftw_after = dut.env_read(2, true, true) & 0xFFFFu;
+                dut.vec_count++;
+                if (!eq_fp80(deepest, ld_to_fp80(static_cast<long double>(100 + target))) || ftw_after != 0xFFFFu) {
+                    std::fprintf(stderr, "FSTP ST(%d) ZOMBIE TAG FAIL enc=%d ftw=%04x\n", target, enc, ftw_after);
+                    dut.fail_count++;
+                }
+                // Push 8 fresh values onto the drained stack -> zero stack-overflow IE/SF flags allowed!
+                dut.fnclex();
+                for (int k = 0; k < 8; ++k) {
+                    dut.fld80(ld_to_fp80(static_cast<long double>(k + 1)));
+                }
+                uint16_t sw_full = dut.fnstsw_ax();
+                dut.vec_count++;
+                if ((sw_full & 0x0041u) != 0) {
+                    std::fprintf(stderr, "FSTP ST(%d) FALSE STACK OVERFLOW FAIL enc=%d sw=%04x\n", target, enc, sw_full);
+                    dut.fail_count++;
+                }
+                for (int k = 0; k < 8; ++k) (void)dut.fstp80();
             }
         }
     }

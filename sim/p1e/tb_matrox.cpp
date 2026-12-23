@@ -768,6 +768,19 @@ public:
         check(((pci_cfg_r(0x3C) >> 8) & 0xFF) == 0x01u, "PCI INT_PIN == INTA#");
         check(pci_cfg_r(0x40) == 0x402C1100u, "OPTION reset == 0x402C_1100");
 
+        // MGA-2064W CRTCEXT0..5 are implemented, while CRTCEXT6..7 are unimplemented
+        // (Matrox VBE 2.0 ROM probes CRTCEXT7 with 0xA5 and aborts 4F02h if it latches)
+        vga_ext_w(0x03, 0x81);
+        isa_out8(0x3DE, 0x03);
+        check(isa_in8(0x3DF) == 0x81u, "CRTCEXT3 readback == 0x81");
+        vga_ext_w(0x03, 0x00);
+        vga_ext_w(0x06, 0x5Au);
+        isa_out8(0x3DE, 0x06);
+        check(isa_in8(0x3DF) != 0x5Au, "CRTCEXT6 unimplemented (does not latch 0x5A)");
+        vga_ext_w(0x07, 0xA5u);
+        isa_out8(0x3DE, 0x07);
+        check(isa_in8(0x3DF) != 0xA5u, "CRTCEXT7 unimplemented (VBE 2.0 0xA5 probe passes)");
+
         // BAR sizing
         pci_cfg_w(0x10, 0xFFFFFFFFu);
         check(pci_cfg_r(0x10) == 0xFFFFC000u, "BAR0 sizing mask == 0xFFFF_C000 (16 KB)");

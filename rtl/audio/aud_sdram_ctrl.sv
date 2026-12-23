@@ -88,10 +88,12 @@ module aud_sdram_ctrl
     logic        slot_launch_aud_q;
     logic [5:0]  slot_idx_aud_q;
     logic [3:0]  op_valid_aud_q;
+    logic        any_valid_aud_q;
+    logic [1:0]  first_idx_aud_q;
     logic [3:0]  op_we_aud_q;
     logic [25:0] op_addr_aud_q  [0:3];
-    logic [15:0] op_wdata_aud_q [0:3];
-    logic [1:0]  op_be_aud_q    [0:3];
+    logic [15:0] op_wdata_aud_q [0:1];
+    logic [1:0]  op_be0_aud_q;
     logic        slot_is_ref_aud_q;
     logic        host_accepted_aud_q;
     logic        host_we_aud_q;
@@ -108,60 +110,68 @@ module aud_sdram_ctrl
             slot_launch_aud_q   <= 1'b0;
             slot_idx_aud_q      <= 6'd0;
             op_valid_aud_q      <= 4'd0;
+            any_valid_aud_q     <= 1'b0;
+            first_idx_aud_q     <= 2'd0;
             op_we_aud_q         <= 4'd0;
             slot_is_ref_aud_q   <= 1'b0;
             host_accepted_aud_q <= 1'b0;
             host_we_aud_q       <= 1'b0;
-            for (int i = 0; i < 4; i++) begin
-                op_addr_aud_q[i]  <= 26'd0;
-                op_wdata_aud_q[i] <= 16'd0;
-                op_be_aud_q[i]    <= 2'b11;
-            end
         end else if (slot_sub == 4'd1) begin
+            logic [3:0] nxt_val;
+            nxt_val             = 4'd0;
             slot_launch_aud_q   <= ~slot_launch_aud_q;
             slot_idx_aud_q      <= slot_idx;
-            op_valid_aud_q      <= 4'd0;
             op_we_aud_q         <= 4'd0;
             slot_is_ref_aud_q   <= 1'b0;
             host_accepted_aud_q <= 1'b0;
             host_we_aud_q       <= 1'b0;
-            for (int i = 0; i < 4; i++) begin
-                op_be_aud_q[i]    <= 2'b11;
-                op_wdata_aud_q[i] <= 16'd0;
-            end
 
             if (!init_done_aud_q) begin
                 // Hold off slot issue until SDRAM initialization completes
             end else if (slot_idx <= 6'(AUD_SLOT_EMU_VOICE_HI)) begin
-                op_valid_aud_q   <= {4{emu_v_valid}};
+                nxt_val = {4{emu_v_valid}};
+            end else if (slot_idx <= 6'(AUD_SLOT_EMU_FX_HI)) begin
+                nxt_val[0]     = fx_op0_valid;
+                op_we_aud_q[0] <= fx_op0_we;
+                nxt_val[1]     = fx_op1_valid;
+                op_we_aud_q[1] <= fx_op1_we;
+            end else if (slot_idx <= 6'(AUD_SLOT_GF1_VOICE_HI)) begin
+                nxt_val[0] = gf1_v_valid;
+                nxt_val[1] = gf1_v_valid;
+            end else if (slot_idx <= 6'(AUD_SLOT_HOST_IO_HI)) begin
+                host_accepted_aud_q <= host_req.valid;
+                host_we_aud_q       <= host_req.we;
+                nxt_val[0]          = host_req.valid && !host_wr_blocked;
+                op_we_aud_q[0]      <= host_req.we;
+            end else begin
+                slot_is_ref_aud_q <= 1'b1;
+            end
+            op_valid_aud_q  <= nxt_val;
+            any_valid_aud_q <= (nxt_val != 4'd0);
+            first_idx_aud_q <= nxt_val[0] ? 2'd0 : (nxt_val[1] ? 2'd1 : (nxt_val[2] ? 2'd2 : 2'd3));
+        end
+
+        if (slot_sub == 4'd1) begin
+            op_be0_aud_q      <= 2'b11;
+            op_wdata_aud_q[0] <= 16'd0;
+            op_wdata_aud_q[1] <= 16'd0;
+            if (slot_idx <= 6'(AUD_SLOT_EMU_VOICE_HI)) begin
                 op_addr_aud_q[0] <= emu_v_addr0;
                 op_addr_aud_q[1] <= emu_v_addr1;
                 op_addr_aud_q[2] <= emu_v_addr2;
                 op_addr_aud_q[3] <= emu_v_addr3;
             end else if (slot_idx <= 6'(AUD_SLOT_EMU_FX_HI)) begin
-                op_valid_aud_q[0] <= fx_op0_valid;
-                op_we_aud_q[0]    <= fx_op0_we;
                 op_addr_aud_q[0]  <= fx_op0_addr;
                 op_wdata_aud_q[0] <= fx_op0_wdata;
-                op_valid_aud_q[1] <= fx_op1_valid;
-                op_we_aud_q[1]    <= fx_op1_we;
                 op_addr_aud_q[1]  <= fx_op1_addr;
                 op_wdata_aud_q[1] <= fx_op1_wdata;
             end else if (slot_idx <= 6'(AUD_SLOT_GF1_VOICE_HI)) begin
-                op_valid_aud_q[0] <= gf1_v_valid;
-                op_addr_aud_q[0]  <= gf1_v_addr0;
-                op_valid_aud_q[1] <= gf1_v_valid;
-                op_addr_aud_q[1]  <= gf1_v_addr1;
+                op_addr_aud_q[0] <= gf1_v_addr0;
+                op_addr_aud_q[1] <= gf1_v_addr1;
             end else if (slot_idx <= 6'(AUD_SLOT_HOST_IO_HI)) begin
-                host_accepted_aud_q <= host_req.valid;
-                host_we_aud_q       <= host_req.we;
-                op_valid_aud_q[0]   <= host_req.valid && !host_wr_blocked;
-                op_we_aud_q[0]      <= host_req.we;
-                op_addr_aud_q[0]    <= host_req.word_addr;
-                op_wdata_aud_q[0]   <= host_req.wdata;
-                op_be_aud_q[0]      <= host_req.be;
-            end else begin
-                slot_is_ref_aud_q <= 1'b1;
+                op_addr_aud_q[0]  <= host_req.word_addr;
+                op_wdata_aud_q[0] <= host_req.wdata;
+                op_be0_aud_q      <= host_req.be;
             end
         end
     end
@@ -178,7 +188,8 @@ module aud_sdram_ctrl
         ST_RW        = 4'd7,
         ST_TRP       = 4'd8,
         ST_REF1      = 4'd9,
-        ST_REF2      = 4'd10
+        ST_REF2      = 4'd10,
+        ST_REF_PRE   = 4'd11
     } sdr_state_e;
 
     sdr_state_e  state_q;
@@ -187,12 +198,40 @@ module aud_sdram_ctrl
     logic        init_done_q;
     logic        launch_seen_q;
 
+    // Half-cycle negedge clk_sdram staging eliminates clk_aud->clk_sdram hold-delay routing
+    // with zero latency penalty (posedge clk_aud t=0 -> negedge t=5.5ns -> posedge t=11.1ns).
+    logic        launch_neg_q;
+    logic        ref_neg_q;
+    logic        any_valid_neg_q;
+    logic [1:0]  first_idx_neg_q;
+    logic [3:0]  valid_neg_q;
+    logic [3:0]  we_neg_q;
+    logic [25:0] addr_neg_q  [0:3];
+    logic [15:0] wdata_neg_q [0:1];
+    logic [1:0]  be0_neg_q;
+
+    always_ff @(negedge clk_sdram) begin
+        launch_neg_q    <= slot_launch_aud_q;
+        ref_neg_q       <= slot_is_ref_aud_q;
+        any_valid_neg_q <= any_valid_aud_q;
+        first_idx_neg_q <= first_idx_aud_q;
+        valid_neg_q     <= op_valid_aud_q;
+        we_neg_q        <= op_we_aud_q;
+        be0_neg_q       <= op_be0_aud_q;
+        wdata_neg_q[0]  <= op_wdata_aud_q[0];
+        wdata_neg_q[1]  <= op_wdata_aud_q[1];
+        for (int i = 0; i < 4; i++) begin
+            addr_neg_q[i] <= op_addr_aud_q[i];
+        end
+    end
+
     // Latched ops in clk_sdram domain
     logic [3:0]  s_op_valid_q;
     logic [3:0]  s_op_we_q;
     logic [25:0] s_op_addr_q  [0:3];
-    logic [15:0] s_op_wdata_q [0:3];
-    logic [1:0]  s_op_be_q    [0:3];
+    logic [15:0] s_op_wdata_q [0:1];
+    logic [15:0] cur_wdata_q;
+    logic [1:0]  s_op_be0_q;
     logic [1:0]  op_idx_q;
 
     // 4-stage read return pipeline (1 out reg + CL=2 + 1 in reg)
@@ -211,10 +250,11 @@ module aud_sdram_ctrl
     (* altera_attribute = "-name FAST_OUTPUT_REGISTER ON" *)        logic        dqmh_q;
     (* altera_attribute = "-name FAST_OUTPUT_REGISTER ON" *)        logic [3:0]  cmd_q;
 
-    // Address decomposition: compatible with both 64 MB (10b col) & 128 MB (11b col via A11)
+    // Address decomposition: MiSTer XS v2.2+ / XS-D 128 MB SDRAM wires {DQMH, DQML} to SDRAM_A[12:11]
     logic [25:0] cur_addr;
     logic [12:0] cur_row;
     logic [1:0]  cur_ba;
+    logic [1:0]  cur_dqm;
     logic [12:0] cur_col_a;
     logic        next_same_row;
     logic [1:0]  next_idx;
@@ -229,8 +269,9 @@ module aud_sdram_ctrl
                         (s_op_we_q[next_idx] == s_op_we_q[op_idx_q]) &&
                         !s_op_we_q[op_idx_q] &&
                         (s_op_addr_q[next_idx][24:10] == cur_addr[24:10]);
-        // Auto-precharge (A10=1) on last op in current open row or any write
-        cur_col_a     = {1'b0, cur_addr[25], ~next_same_row, cur_addr[9:0]};
+        cur_dqm       = (s_op_we_q[op_idx_q] && (op_idx_q == 2'd0)) ? ~s_op_be0_q : 2'b00;
+        // Auto-precharge (A10=1) on last op in current open row or any write; A[12:11]=DQM
+        cur_col_a     = {cur_dqm, ~next_same_row, cur_addr[9:0]};
     end
 
     always_ff @(posedge clk_sdram) begin
@@ -244,18 +285,12 @@ module aud_sdram_ctrl
             launch_seen_q <= 1'b0;
             s_op_valid_q  <= 4'd0;
             s_op_we_q     <= 4'd0;
+            cur_wdata_q   <= 16'd0;
             op_idx_q      <= 2'd0;
             rd_pipe_v_q   <= 4'd0;
-            for (int i = 0; i < 4; i++) begin
-                s_op_addr_q[i]   <= 26'd0;
-                s_op_wdata_q[i]  <= 16'd0;
-                s_op_be_q[i]     <= 2'b11;
-                rd_pipe_idx_q[i] <= 2'd0;
-                rdata_q[i]       <= 16'd0;
-            end
 
             cke_q   <= 1'b0;
-            a_q     <= 13'd0;
+            a_q     <= 13'h1800;
             ba_q    <= 2'd0;
             dq_o_q  <= 16'd0;
             dq_oe_q <= 1'b0;
@@ -282,8 +317,9 @@ module aud_sdram_ctrl
 
             case (state_q)
                 ST_INIT_WAIT: begin
-                    dqml_q <= 1'b1;
-                    dqmh_q <= 1'b1;
+                    a_q[12:11] <= 2'b11;
+                    dqml_q     <= 1'b1;
+                    dqmh_q     <= 1'b1;
                     if (wait_cnt_q == 16'd0) begin
                         cmd_q      <= CMD_PRE;
                         a_q        <= 13'h0400; // A10=1: Precharge All Banks
@@ -326,7 +362,7 @@ module aud_sdram_ctrl
                 ST_INIT_MRS: begin
                     if (wait_cnt_q == 16'd0) begin
                         init_done_q   <= 1'b1;
-                        launch_seen_q <= slot_launch_aud_q;
+                        launch_seen_q <= launch_neg_q;
                         state_q       <= ST_IDLE;
                     end else begin
                         wait_cnt_q <= wait_cnt_q - 16'd1;
@@ -334,27 +370,30 @@ module aud_sdram_ctrl
                 end
 
                 ST_IDLE: begin
-                    if (slot_launch_aud_q != launch_seen_q) begin
-                        launch_seen_q <= slot_launch_aud_q;
-                        if (slot_is_ref_aud_q) begin
-                            cmd_q      <= CMD_REF;
-                            wait_cnt_q <= 16'd9;
-                            state_q    <= ST_REF1;
-                        end else if (op_valid_aud_q != 4'd0) begin
-                            s_op_valid_q  <= op_valid_aud_q;
-                            s_op_we_q     <= op_we_aud_q;
-                            for (int i = 0; i < 4; i++) begin
-                                s_op_addr_q[i]  <= op_addr_aud_q[i];
-                                s_op_wdata_q[i] <= op_wdata_aud_q[i];
-                                s_op_be_q[i]    <= op_be_aud_q[i];
-                            end
-                            if (op_valid_aud_q[0])      op_idx_q <= 2'd0;
-                            else if (op_valid_aud_q[1]) op_idx_q <= 2'd1;
-                            else if (op_valid_aud_q[2]) op_idx_q <= 2'd2;
-                            else                        op_idx_q <= 2'd3;
+                    if (launch_neg_q != launch_seen_q) begin
+                        launch_seen_q   <= launch_neg_q;
+                        s_op_valid_q    <= valid_neg_q;
+                        s_op_we_q       <= we_neg_q;
+                        s_op_wdata_q[0] <= wdata_neg_q[0];
+                        s_op_wdata_q[1] <= wdata_neg_q[1];
+                        s_op_be0_q      <= be0_neg_q;
+                        for (int i = 0; i < 4; i++) begin
+                            s_op_addr_q[i] <= addr_neg_q[i];
+                        end
+                        op_idx_q    <= first_idx_neg_q;
+                        cur_wdata_q <= first_idx_neg_q[0] ? wdata_neg_q[1] : wdata_neg_q[0];
+                        if (ref_neg_q) begin
+                            state_q <= ST_REF_PRE;
+                        end else if (any_valid_neg_q) begin
                             state_q <= ST_ACT;
                         end
                     end
+                end
+
+                ST_REF_PRE: begin
+                    cmd_q      <= CMD_REF;
+                    wait_cnt_q <= 16'd9;
+                    state_q    <= ST_REF1;
                 end
 
                 ST_ACT: begin
@@ -366,6 +405,7 @@ module aud_sdram_ctrl
                 end
 
                 ST_TRCD: begin
+                    a_q[12:11] <= 2'b00;
                     if (wait_cnt_q == 16'd0) begin
                         state_q <= ST_RW;
                     end else begin
@@ -378,14 +418,15 @@ module aud_sdram_ctrl
                     a_q  <= cur_col_a;
                     if (s_op_we_q[op_idx_q]) begin
                         cmd_q   <= CMD_WR;
-                        dq_o_q  <= s_op_wdata_q[op_idx_q];
+                        dq_o_q  <= cur_wdata_q;
                         dq_oe_q <= 1'b1;
-                        dqml_q  <= ~s_op_be_q[op_idx_q][0];
-                        dqmh_q  <= ~s_op_be_q[op_idx_q][1];
+                        dqml_q  <= cur_dqm[0];
+                        dqmh_q  <= cur_dqm[1];
                         wait_cnt_q <= 16'd4; // tWR (2) + tRP (3)
                         if ((op_idx_q != 2'd3) && s_op_valid_q[next_idx]) begin
-                            op_idx_q <= next_idx;
-                            state_q  <= ST_TRP;
+                            op_idx_q    <= next_idx;
+                            cur_wdata_q <= next_idx[0] ? s_op_wdata_q[1] : s_op_wdata_q[0];
+                            state_q     <= ST_TRP;
                         end else begin
                             state_q  <= ST_IDLE;
                         end
@@ -394,12 +435,14 @@ module aud_sdram_ctrl
                         rd_pipe_v_q[0]   <= 1'b1;
                         rd_pipe_idx_q[0] <= op_idx_q;
                         if (next_same_row) begin
-                            op_idx_q <= next_idx;
-                            state_q  <= ST_RW;
+                            op_idx_q    <= next_idx;
+                            cur_wdata_q <= next_idx[0] ? s_op_wdata_q[1] : s_op_wdata_q[0];
+                            state_q     <= ST_RW;
                         end else if ((op_idx_q != 2'd3) && s_op_valid_q[next_idx]) begin
-                            op_idx_q   <= next_idx;
-                            wait_cnt_q <= 16'd3; // tRP after auto-precharge
-                            state_q    <= ST_TRP;
+                            op_idx_q    <= next_idx;
+                            cur_wdata_q <= next_idx[0] ? s_op_wdata_q[1] : s_op_wdata_q[0];
+                            wait_cnt_q  <= 16'd3; // tRP after auto-precharge
+                            state_q     <= ST_TRP;
                         end else begin
                             state_q    <= ST_IDLE;
                         end
@@ -437,14 +480,24 @@ module aud_sdram_ctrl
         end
     end
 
-    // Capture slot responses cleanly at slot_sub == 4'd15 in clk_aud domain
+    // Half-cycle negedge clk_sdram transfer buffer absorbs clk_sdram->clk_aud tree skew
+    // without serpentine hold-delay routing, feeding a shared 64-bit clk_aud response latch.
+    logic        init_done_neg_q;
+    logic [15:0] rdata_neg_q [0:3];
+
+    always_ff @(negedge clk_sdram) begin
+        init_done_neg_q <= init_done_q;
+        for (int i = 0; i < 4; i++) begin
+            rdata_neg_q[i] <= rdata_q[i];
+        end
+    end
+
     logic        emu_v_rvalid_q;
-    logic [15:0] emu_v_rdata_q [0:3];
     logic        fx_done_q;
-    logic [15:0] fx_rdata_q    [0:1];
     logic        gf1_v_rvalid_q;
-    logic [15:0] gf1_v_rdata_q [0:1];
-    aud_sdram_rsp_t host_rsp_q;
+    logic        host_ready_q;
+    logic        host_rvalid_q;
+    logic [15:0] aud_rdata_q [0:3];
 
     always_ff @(posedge clk_aud) begin
         if (rst_aud) begin
@@ -452,64 +505,52 @@ module aud_sdram_ctrl
             emu_v_rvalid_q  <= 1'b0;
             fx_done_q       <= 1'b0;
             gf1_v_rvalid_q  <= 1'b0;
-            host_rsp_q      <= AUD_SDRAM_RSP_IDLE;
-            for (int i = 0; i < 4; i++) emu_v_rdata_q[i] <= 16'd0;
-            for (int i = 0; i < 2; i++) begin
-                fx_rdata_q[i]    <= 16'd0;
-                gf1_v_rdata_q[i] <= 16'd0;
-            end
+            host_ready_q    <= 1'b0;
+            host_rvalid_q   <= 1'b0;
         end else begin
-            init_done_aud_q <= init_done_q;
+            init_done_aud_q <= init_done_neg_q;
             emu_v_rvalid_q  <= 1'b0;
             fx_done_q       <= 1'b0;
             gf1_v_rvalid_q  <= 1'b0;
-            host_rsp_q      <= AUD_SDRAM_RSP_IDLE;
+            host_ready_q    <= 1'b0;
+            host_rvalid_q   <= 1'b0;
 
             if (init_done_aud_q && (slot_sub == 4'd14)) begin
                 if (slot_idx_aud_q <= 6'(AUD_SLOT_EMU_VOICE_HI)) begin
-                    if (op_valid_aud_q[0]) begin
-                        emu_v_rvalid_q   <= 1'b1;
-                        emu_v_rdata_q[0] <= rdata_q[0];
-                        emu_v_rdata_q[1] <= rdata_q[1];
-                        emu_v_rdata_q[2] <= rdata_q[2];
-                        emu_v_rdata_q[3] <= rdata_q[3];
-                    end
+                    emu_v_rvalid_q <= op_valid_aud_q[0];
                 end else if (slot_idx_aud_q <= 6'(AUD_SLOT_EMU_FX_HI)) begin
-                    if (op_valid_aud_q[0] || op_valid_aud_q[1]) begin
-                        fx_done_q     <= 1'b1;
-                        fx_rdata_q[0] <= rdata_q[0];
-                        fx_rdata_q[1] <= rdata_q[1];
-                    end
+                    fx_done_q      <= op_valid_aud_q[0] || op_valid_aud_q[1];
                 end else if (slot_idx_aud_q <= 6'(AUD_SLOT_GF1_VOICE_HI)) begin
-                    if (op_valid_aud_q[0]) begin
-                        gf1_v_rvalid_q   <= 1'b1;
-                        gf1_v_rdata_q[0] <= rdata_q[0];
-                        gf1_v_rdata_q[1] <= rdata_q[1];
-                    end
+                    gf1_v_rvalid_q <= op_valid_aud_q[0];
                 end else if (slot_idx_aud_q <= 6'(AUD_SLOT_HOST_IO_HI)) begin
                     if (host_accepted_aud_q) begin
-                        host_rsp_q.ready  <= 1'b1;
-                        host_rsp_q.rvalid <= !host_we_aud_q;
-                        host_rsp_q.rdata  <= rdata_q[0];
+                        host_ready_q  <= 1'b1;
+                        host_rvalid_q <= !host_we_aud_q;
                     end
                 end
+            end
+        end
+
+        if (slot_sub == 4'd14) begin
+            for (int i = 0; i < 4; i++) begin
+                aud_rdata_q[i] <= rdata_neg_q[i];
             end
         end
     end
 
     assign init_done    = init_done_aud_q;
     assign emu_v_rvalid = emu_v_rvalid_q;
-    assign emu_v_rdata0 = emu_v_rdata_q[0];
-    assign emu_v_rdata1 = emu_v_rdata_q[1];
-    assign emu_v_rdata2 = emu_v_rdata_q[2];
-    assign emu_v_rdata3 = emu_v_rdata_q[3];
+    assign emu_v_rdata0 = aud_rdata_q[0];
+    assign emu_v_rdata1 = aud_rdata_q[1];
+    assign emu_v_rdata2 = aud_rdata_q[2];
+    assign emu_v_rdata3 = aud_rdata_q[3];
     assign fx_done      = fx_done_q;
-    assign fx_rdata0    = fx_rdata_q[0];
-    assign fx_rdata1    = fx_rdata_q[1];
+    assign fx_rdata0    = aud_rdata_q[0];
+    assign fx_rdata1    = aud_rdata_q[1];
     assign gf1_v_rvalid = gf1_v_rvalid_q;
-    assign gf1_v_rdata0 = gf1_v_rdata_q[0];
-    assign gf1_v_rdata1 = gf1_v_rdata_q[1];
-    assign host_rsp     = host_rsp_q;
+    assign gf1_v_rdata0 = aud_rdata_q[0];
+    assign gf1_v_rdata1 = aud_rdata_q[1];
+    assign host_rsp     = '{ready: host_ready_q, rvalid: host_rvalid_q, rdata: aud_rdata_q[0]};
 
     assign sdram_cke    = cke_q;
     assign sdram_a      = a_q;

@@ -18,6 +18,10 @@ module kbc_8042 (
     output logic [7:0]  io_rdata,
     output logic        irq1_o,
     output logic        irq12_o,
+    input  logic        a20_state_i,
+    output logic        kbc_a20_gate,
+    output logic        kbc_a20_we,
+    output logic        kbc_rc_pulse,
     input  logic [10:0] ps2_key,
     input  logic [24:0] ps2_mouse,
     input  logic [15:0] ps2_mouse_ext
@@ -29,6 +33,8 @@ module kbc_8042 (
     logic       obf_q;
     logic       auxb_q;
     logic [7:0] out_data_q;
+    logic       kbc_a20_we_q;
+    logic       kbc_rc_pulse_q;
 
     typedef enum logic [2:0] {
         PEND_NONE     = 3'd0,
@@ -72,9 +78,11 @@ module kbc_8042 (
     logic [7:0] aux_stg_q [0:4];
     logic [2:0] aux_stg_cnt_q;
 
-    wire cmd_wr_ev  = pci_ce && io_sel_cmd  && io_wr;
-    wire data_wr_ev = pci_ce && io_sel_data && io_wr;
-    wire data_rd_ev = pci_ce && io_sel_data && io_rd;
+    wire raw_cmd_wr  = pci_ce && io_sel_cmd  && io_wr;
+    wire raw_data_wr = pci_ce && io_sel_data && io_wr;
+    wire data_rd_ev  = pci_ce && io_sel_data && io_rd;
+    logic       cmd_wr_ev, data_wr_ev;
+    logic [7:0] wr_byte_q;
 
     // 16-byte M10K KBD and AUX FIFOs.
     logic [7:0] kbd_head, aux_head;
@@ -116,101 +124,45 @@ module kbc_8042 (
     );
 
     // Reset-free synchronous M10K ROM for IBM PS/2 Set-2 -> XT Set-1 translation.
-    (* romstyle = "M10K" *) logic [7:0] key_set1_q;
+    (* romstyle = "M10K" *) logic [7:0] set1_rom [0:255];
+    logic [7:0] key_set1_q;
+
+    initial begin
+        for (int i = 0; i < 256; i = i + 1) set1_rom[i] = i[7:0];
+        set1_rom[8'h01] = 8'h43; set1_rom[8'h03] = 8'h3F; set1_rom[8'h04] = 8'h3D;
+        set1_rom[8'h05] = 8'h3B; set1_rom[8'h06] = 8'h3C; set1_rom[8'h07] = 8'h58;
+        set1_rom[8'h09] = 8'h44; set1_rom[8'h0A] = 8'h42; set1_rom[8'h0B] = 8'h40;
+        set1_rom[8'h0C] = 8'h3E; set1_rom[8'h0D] = 8'h0F; set1_rom[8'h0E] = 8'h29;
+        set1_rom[8'h11] = 8'h38; set1_rom[8'h12] = 8'h2A; set1_rom[8'h14] = 8'h1D;
+        set1_rom[8'h15] = 8'h10; set1_rom[8'h16] = 8'h02; set1_rom[8'h1A] = 8'h2C;
+        set1_rom[8'h1B] = 8'h1F; set1_rom[8'h1C] = 8'h1E; set1_rom[8'h1D] = 8'h11;
+        set1_rom[8'h1E] = 8'h03; set1_rom[8'h1F] = 8'h5B; set1_rom[8'h21] = 8'h2E;
+        set1_rom[8'h22] = 8'h2D; set1_rom[8'h23] = 8'h20; set1_rom[8'h24] = 8'h12;
+        set1_rom[8'h25] = 8'h05; set1_rom[8'h26] = 8'h04; set1_rom[8'h27] = 8'h5C;
+        set1_rom[8'h29] = 8'h39; set1_rom[8'h2A] = 8'h2F; set1_rom[8'h2B] = 8'h21;
+        set1_rom[8'h2C] = 8'h14; set1_rom[8'h2D] = 8'h13; set1_rom[8'h2E] = 8'h06;
+        set1_rom[8'h2F] = 8'h5D; set1_rom[8'h31] = 8'h31; set1_rom[8'h32] = 8'h30;
+        set1_rom[8'h33] = 8'h23; set1_rom[8'h34] = 8'h22; set1_rom[8'h35] = 8'h15;
+        set1_rom[8'h36] = 8'h07; set1_rom[8'h3A] = 8'h32; set1_rom[8'h3B] = 8'h24;
+        set1_rom[8'h3C] = 8'h16; set1_rom[8'h3D] = 8'h08; set1_rom[8'h3E] = 8'h09;
+        set1_rom[8'h41] = 8'h33; set1_rom[8'h42] = 8'h25; set1_rom[8'h43] = 8'h17;
+        set1_rom[8'h44] = 8'h18; set1_rom[8'h45] = 8'h0B; set1_rom[8'h46] = 8'h0A;
+        set1_rom[8'h49] = 8'h34; set1_rom[8'h4A] = 8'h35; set1_rom[8'h4B] = 8'h26;
+        set1_rom[8'h4C] = 8'h27; set1_rom[8'h4D] = 8'h19; set1_rom[8'h4E] = 8'h0C;
+        set1_rom[8'h52] = 8'h28; set1_rom[8'h54] = 8'h1A; set1_rom[8'h55] = 8'h0D;
+        set1_rom[8'h58] = 8'h3A; set1_rom[8'h59] = 8'h36; set1_rom[8'h5A] = 8'h1C;
+        set1_rom[8'h5B] = 8'h1B; set1_rom[8'h5D] = 8'h2B; set1_rom[8'h61] = 8'h56;
+        set1_rom[8'h66] = 8'h0E; set1_rom[8'h69] = 8'h4F; set1_rom[8'h6B] = 8'h4B;
+        set1_rom[8'h6C] = 8'h47; set1_rom[8'h70] = 8'h52; set1_rom[8'h71] = 8'h53;
+        set1_rom[8'h72] = 8'h50; set1_rom[8'h73] = 8'h4C; set1_rom[8'h74] = 8'h4D;
+        set1_rom[8'h75] = 8'h48; set1_rom[8'h76] = 8'h01; set1_rom[8'h77] = 8'h45;
+        set1_rom[8'h78] = 8'h57; set1_rom[8'h79] = 8'h4E; set1_rom[8'h7A] = 8'h51;
+        set1_rom[8'h7B] = 8'h4A; set1_rom[8'h7C] = 8'h37; set1_rom[8'h7D] = 8'h49;
+        set1_rom[8'h7E] = 8'h46; set1_rom[8'h83] = 8'h41;
+    end
 
     always_ff @(posedge clk_cpu) begin
-        case (ps2_key[7:0])
-            8'h01: key_set1_q <= 8'h43;
-            8'h03: key_set1_q <= 8'h3F;
-            8'h04: key_set1_q <= 8'h3D;
-            8'h05: key_set1_q <= 8'h3B;
-            8'h06: key_set1_q <= 8'h3C;
-            8'h07: key_set1_q <= 8'h58;
-            8'h09: key_set1_q <= 8'h44;
-            8'h0A: key_set1_q <= 8'h42;
-            8'h0B: key_set1_q <= 8'h40;
-            8'h0C: key_set1_q <= 8'h3E;
-            8'h0D: key_set1_q <= 8'h0F;
-            8'h0E: key_set1_q <= 8'h29;
-            8'h11: key_set1_q <= 8'h38;
-            8'h12: key_set1_q <= 8'h2A;
-            8'h14: key_set1_q <= 8'h1D;
-            8'h15: key_set1_q <= 8'h10;
-            8'h16: key_set1_q <= 8'h02;
-            8'h1A: key_set1_q <= 8'h2C;
-            8'h1B: key_set1_q <= 8'h1F;
-            8'h1C: key_set1_q <= 8'h1E;
-            8'h1D: key_set1_q <= 8'h11;
-            8'h1E: key_set1_q <= 8'h03;
-            8'h1F: key_set1_q <= 8'h5B;
-            8'h21: key_set1_q <= 8'h2E;
-            8'h22: key_set1_q <= 8'h2D;
-            8'h23: key_set1_q <= 8'h20;
-            8'h24: key_set1_q <= 8'h12;
-            8'h25: key_set1_q <= 8'h05;
-            8'h26: key_set1_q <= 8'h04;
-            8'h27: key_set1_q <= 8'h5C;
-            8'h29: key_set1_q <= 8'h39;
-            8'h2A: key_set1_q <= 8'h2F;
-            8'h2B: key_set1_q <= 8'h21;
-            8'h2C: key_set1_q <= 8'h14;
-            8'h2D: key_set1_q <= 8'h13;
-            8'h2E: key_set1_q <= 8'h06;
-            8'h2F: key_set1_q <= 8'h5D;
-            8'h31: key_set1_q <= 8'h31;
-            8'h32: key_set1_q <= 8'h30;
-            8'h33: key_set1_q <= 8'h23;
-            8'h34: key_set1_q <= 8'h22;
-            8'h35: key_set1_q <= 8'h15;
-            8'h36: key_set1_q <= 8'h07;
-            8'h3A: key_set1_q <= 8'h32;
-            8'h3B: key_set1_q <= 8'h24;
-            8'h3C: key_set1_q <= 8'h16;
-            8'h3D: key_set1_q <= 8'h08;
-            8'h3E: key_set1_q <= 8'h09;
-            8'h41: key_set1_q <= 8'h33;
-            8'h42: key_set1_q <= 8'h25;
-            8'h43: key_set1_q <= 8'h17;
-            8'h44: key_set1_q <= 8'h18;
-            8'h45: key_set1_q <= 8'h0B;
-            8'h46: key_set1_q <= 8'h0A;
-            8'h49: key_set1_q <= 8'h34;
-            8'h4A: key_set1_q <= 8'h35;
-            8'h4B: key_set1_q <= 8'h26;
-            8'h4C: key_set1_q <= 8'h27;
-            8'h4D: key_set1_q <= 8'h19;
-            8'h4E: key_set1_q <= 8'h0C;
-            8'h52: key_set1_q <= 8'h28;
-            8'h54: key_set1_q <= 8'h1A;
-            8'h55: key_set1_q <= 8'h0D;
-            8'h58: key_set1_q <= 8'h3A;
-            8'h59: key_set1_q <= 8'h36;
-            8'h5A: key_set1_q <= 8'h1C;
-            8'h5B: key_set1_q <= 8'h1B;
-            8'h5D: key_set1_q <= 8'h2B;
-            8'h61: key_set1_q <= 8'h56;
-            8'h66: key_set1_q <= 8'h0E;
-            8'h69: key_set1_q <= 8'h4F;
-            8'h6B: key_set1_q <= 8'h4B;
-            8'h6C: key_set1_q <= 8'h47;
-            8'h70: key_set1_q <= 8'h52;
-            8'h71: key_set1_q <= 8'h53;
-            8'h72: key_set1_q <= 8'h50;
-            8'h73: key_set1_q <= 8'h4C;
-            8'h74: key_set1_q <= 8'h4D;
-            8'h75: key_set1_q <= 8'h48;
-            8'h76: key_set1_q <= 8'h01;
-            8'h77: key_set1_q <= 8'h45;
-            8'h78: key_set1_q <= 8'h57;
-            8'h79: key_set1_q <= 8'h4E;
-            8'h7A: key_set1_q <= 8'h51;
-            8'h7B: key_set1_q <= 8'h4A;
-            8'h7C: key_set1_q <= 8'h37;
-            8'h7D: key_set1_q <= 8'h49;
-            8'h7E: key_set1_q <= 8'h46;
-            8'h83: key_set1_q <= 8'h41;
-            default: key_set1_q <= ps2_key[7:0];
-        endcase
+        key_set1_q <= set1_rom[ps2_key[7:0]];
     end
 
     wire [7:0] status_val = {1'b0, 1'b0, auxb_q, 1'b1, status_a2_q, ccb_q[2], 1'b0, obf_q};
@@ -221,8 +173,11 @@ module kbc_8042 (
         else                  io_rdata = 8'hFF;
     end
 
-    assign irq1_o  = obf_q && !auxb_q && ccb_q[0];
-    assign irq12_o = obf_q &&  auxb_q && ccb_q[1];
+    assign irq1_o       = obf_q && !auxb_q && ccb_q[0];
+    assign irq12_o      = obf_q &&  auxb_q && ccb_q[1];
+    assign kbc_a20_gate = out_port_q[1];
+    assign kbc_a20_we   = kbc_a20_we_q;
+    assign kbc_rc_pulse = kbc_rc_pulse_q;
 
     wire [7:0] key_set1_mb_w = ps2_key_d1_q[9] ? key_set1_q : (key_set1_q | 8'h80);
     wire       ps2_key_ev    = (ps2_key_d1_q[10] != ps2_key_tog_q);
@@ -244,6 +199,8 @@ module kbc_8042 (
             obf_q             <= 1'b0;
             auxb_q            <= 1'b0;
             out_data_q        <= 8'h00;
+            kbc_a20_we_q      <= 1'b0;
+            kbc_rc_pulse_q    <= 1'b0;
             host_pend_q       <= PEND_NONE;
             kbd_scan_en_q     <= 1'b1;
             kbd_scset_q       <= 8'h02;
@@ -265,10 +222,18 @@ module kbc_8042 (
             ps2_mouse_tog_q   <= 1'b0;
             kbd_stg_cnt_q     <= 2'd0;
             aux_stg_cnt_q     <= 3'd0;
+            cmd_wr_ev         <= 1'b0;
+            data_wr_ev        <= 1'b0;
+            wr_byte_q         <= 8'h00;
             for (int i = 0; i < 3; i = i + 1) kbd_stg_q[i] <= 8'h00;
             for (int i = 0; i < 5; i = i + 1) aux_stg_q[i] <= 8'h00;
         end else begin
-            ps2_key_d1_q <= ps2_key;
+            ps2_key_d1_q   <= ps2_key;
+            kbc_a20_we_q   <= 1'b0;
+            kbc_rc_pulse_q <= 1'b0;
+            cmd_wr_ev      <= raw_cmd_wr;
+            data_wr_ev     <= raw_data_wr;
+            if (raw_cmd_wr || raw_data_wr) wr_byte_q <= io_wdata;
 
             // 1. Drain staging buffers into M10K FIFOs.
             if (kbd_push_ev) begin
@@ -303,62 +268,75 @@ module kbc_8042 (
             if (cmd_wr_ev) begin
                 status_a2_q <= 1'b1;
                 host_pend_q <= PEND_NONE;
-                case (io_wdata)
-                    8'h20: begin kbd_stg_q[0] <= ccb_q;      kbd_stg_cnt_q <= 2'd1; end
+                if ((wr_byte_q >= 8'h20 && wr_byte_q <= 8'h3F) ||
+                    (wr_byte_q == 8'hA1) || (wr_byte_q == 8'hA9) ||
+                    (wr_byte_q == 8'hAA) || (wr_byte_q == 8'hAB) ||
+                    (wr_byte_q == 8'hC0) || (wr_byte_q == 8'hD0)) begin
+                    kbd_stg_cnt_q <= 2'd1;
+                    kbd_stg_q[0]  <= (wr_byte_q == 8'h20) ? ccb_q :
+                                     (wr_byte_q == 8'hAA) ? 8'h55 :
+                                     (wr_byte_q == 8'hC0) ? 8'h80 :
+                                     (wr_byte_q == 8'hD0) ? {out_port_q[7:2], a20_state_i, 1'b1} :
+                                                            8'h00;
+                end
+                case (wr_byte_q)
                     8'h60: host_pend_q <= PEND_WR_CCB;
-                    8'hA1, 8'hA9, 8'hAB: begin kbd_stg_q[0] <= 8'h00; kbd_stg_cnt_q <= 2'd1; end
                     8'hA7: ccb_q[5] <= 1'b1;
                     8'hA8: ccb_q[5] <= 1'b0;
-                    8'hAA: begin ccb_q[2] <= 1'b1; kbd_stg_q[0] <= 8'h55; kbd_stg_cnt_q <= 2'd1; end
+                    8'hAA: ccb_q[2] <= 1'b1;
                     8'hAD: ccb_q[4] <= 1'b1;
                     8'hAE: ccb_q[4] <= 1'b0;
-                    8'hC0: begin kbd_stg_q[0] <= 8'h80;      kbd_stg_cnt_q <= 2'd1; end
-                    8'hD0: begin kbd_stg_q[0] <= out_port_q; kbd_stg_cnt_q <= 2'd1; end
                     8'hD1: host_pend_q <= PEND_WR_OUTP;
                     8'hD2: host_pend_q <= PEND_WR_KBD_O;
                     8'hD3: host_pend_q <= PEND_WR_AUX_O;
                     8'hD4: host_pend_q <= PEND_WR_AUX_D;
+                    8'hDD: begin out_port_q[1] <= 1'b0; kbc_a20_we_q <= 1'b1; end
+                    8'hDF: begin out_port_q[1] <= 1'b1; kbc_a20_we_q <= 1'b1; end
                     default: begin
-                        if ((io_wdata >= 8'h21) && (io_wdata <= 8'h3F)) begin
-                            kbd_stg_q[0]  <= 8'h00;
-                            kbd_stg_cnt_q <= 2'd1;
-                        end else if ((io_wdata >= 8'h61) && (io_wdata <= 8'h7F)) begin
+                        if ((wr_byte_q >= 8'h61) && (wr_byte_q <= 8'h7F)) begin
                             host_pend_q <= PEND_WR_RAM;
+                        end else if ((wr_byte_q[7:4] == 4'hF) && !wr_byte_q[0]) begin
+                            kbc_rc_pulse_q <= 1'b1;
                         end
                     end
                 endcase
             end else if (data_wr_ev) begin
                 status_a2_q <= 1'b0;
                 case (host_pend_q)
-                    PEND_WR_CCB:   begin ccb_q <= io_wdata; host_pend_q <= PEND_NONE; end
+                    PEND_WR_CCB:   begin ccb_q <= wr_byte_q; host_pend_q <= PEND_NONE; end
                     PEND_WR_RAM:   host_pend_q <= PEND_NONE;
-                    PEND_WR_OUTP:  begin out_port_q <= io_wdata; host_pend_q <= PEND_NONE; end
-                    PEND_WR_KBD_O: begin kbd_stg_q[0] <= io_wdata; kbd_stg_cnt_q <= 2'd1; host_pend_q <= PEND_NONE; end
-                    PEND_WR_AUX_O: begin aux_stg_q[0] <= io_wdata; aux_stg_cnt_q <= 3'd1; host_pend_q <= PEND_NONE; end
+                    PEND_WR_OUTP:  begin
+                        out_port_q   <= {wr_byte_q[7:1], 1'b1};
+                        kbc_a20_we_q <= 1'b1;
+                        if (!wr_byte_q[0]) kbc_rc_pulse_q <= 1'b1;
+                        host_pend_q  <= PEND_NONE;
+                    end
+                    PEND_WR_KBD_O: begin kbd_stg_q[0] <= wr_byte_q; kbd_stg_cnt_q <= 2'd1; host_pend_q <= PEND_NONE; end
+                    PEND_WR_AUX_O: begin aux_stg_q[0] <= wr_byte_q; aux_stg_cnt_q <= 3'd1; host_pend_q <= PEND_NONE; end
                     PEND_WR_AUX_D: begin
                         host_pend_q <= PEND_NONE;
                         ccb_q[5]    <= 1'b0;
                         if (mouse_arg_q == 2'd1) begin
                             mouse_arg_q     <= 2'd0;
-                            mouse_rate_q    <= io_wdata;
+                            mouse_rate_q    <= wr_byte_q;
                             mouse_rate_h1_q <= mouse_rate_h0_q;
-                            mouse_rate_h0_q <= io_wdata;
-                            if ((mouse_rate_h1_q == 8'd200) && (mouse_rate_h0_q == 8'd100) && (io_wdata == 8'd80)) begin
+                            mouse_rate_h0_q <= wr_byte_q;
+                            if ((mouse_rate_h1_q == 8'd200) && (mouse_rate_h0_q == 8'd100) && (wr_byte_q == 8'd80)) begin
                                 mouse_id_q <= 8'h03;
-                            end else if ((mouse_rate_h1_q == 8'd200) && (mouse_rate_h0_q == 8'd200) && (io_wdata == 8'd80)) begin
+                            end else if ((mouse_rate_h1_q == 8'd200) && (mouse_rate_h0_q == 8'd200) && (wr_byte_q == 8'd80)) begin
                                 mouse_id_q <= 8'h04;
                             end
                             aux_stg_q[0]  <= 8'hFA;
                             aux_stg_cnt_q <= 3'd1;
                         end else if (mouse_arg_q == 2'd2) begin
                             mouse_arg_q   <= 2'd0;
-                            mouse_res_q   <= io_wdata[1:0];
+                            mouse_res_q   <= wr_byte_q[1:0];
                             aux_stg_q[0]  <= 8'hFA;
                             aux_stg_cnt_q <= 3'd1;
                         end else begin
                             aux_stg_q[0]  <= 8'hFA;
                             aux_stg_cnt_q <= 3'd1;
-                            case (io_wdata)
+                            case (wr_byte_q)
                                 8'hE6: mouse_scale21_q <= 1'b0;
                                 8'hE7: mouse_scale21_q <= 1'b1;
                                 8'hE8: mouse_arg_q     <= 2'd2;
@@ -415,20 +393,20 @@ module kbc_8042 (
                         end else if (kbd_arg_q == 2'd2) begin
                             kbd_arg_q    <= 2'd0;
                             kbd_stg_q[0] <= 8'hFA;
-                            if (io_wdata == 8'h00) begin
+                            if (wr_byte_q == 8'h00) begin
                                 kbd_stg_q[1]  <= ccb_q[6] ?
                                                  ((kbd_scset_q == 8'h01) ? 8'h43 :
                                                   (kbd_scset_q == 8'h02) ? 8'h41 : 8'h3F) :
                                                  kbd_scset_q;
                                 kbd_stg_cnt_q <= 2'd2;
                             end else begin
-                                kbd_scset_q   <= io_wdata;
+                                kbd_scset_q   <= wr_byte_q;
                                 kbd_stg_cnt_q <= 2'd1;
                             end
                         end else begin
                             kbd_stg_q[0]  <= 8'hFA;
                             kbd_stg_cnt_q <= 2'd1;
-                            case (io_wdata)
+                            case (wr_byte_q)
                                 8'hED, 8'hF3: kbd_arg_q <= 2'd1;
                                 8'hEE: kbd_stg_q[0] <= 8'hEE;
                                 8'hF0: kbd_arg_q    <= 2'd2;
@@ -488,7 +466,7 @@ module kbc_8042 (
 
             // Consume MiSTer ps2_mouse[24:0] + ps2_mouse_ext[15:0] events.
             if (ps2_mouse_ev && (aux_stg_cnt_q == 3'd0) &&
-                !(data_wr_ev && (host_pend_q == PEND_WR_AUX_D || host_pend_q == PEND_WR_AUX_O))) begin
+                !((data_wr_ev || raw_data_wr) && (host_pend_q == PEND_WR_AUX_D || host_pend_q == PEND_WR_AUX_O))) begin
                 ps2_mouse_tog_q <= ps2_mouse[24];
                 mouse_btns_q    <= ps2_mouse[2:0];
                 if (mouse_report_en_q && mouse_stream_q && !ccb_q[5]) begin

@@ -13,10 +13,11 @@ module p1d_syn_top
     output logic [7:0] out_digest
 );
 
-    localparam int IN_W  = $bits(isa_req_t) + 2*$bits(blk_hps_i_t) + 1 + 11 + 25 + 16 + 32 + 3 + 64 + 32;
-    localparam int OUT_W = $bits(isa_rsp_t) + 2*$bits(blk_hps_o_t) + 4 + 32;
+    localparam int IN_W  = 2 + $bits(isa_req_t) + 2*$bits(blk_hps_i_t) + 1 + 11 + 25 + 16 + 32 + 3 + 64 + 32;
+    localparam int OUT_W = $bits(isa_rsp_t) + 2*$bits(blk_hps_o_t) + 4 + 32 + 3;
 
     logic [IN_W-1:0]      in_sr_q;
+    logic [1:0]           cfg_cpu_freq;
     isa_req_t             isa_req;
     blk_hps_i_t [1:0]     fdd_blk_i;
     logic                 awe_mfben;
@@ -32,6 +33,7 @@ module p1d_syn_top
     blk_hps_o_t [1:0]     fdd_blk_o;
     logic                 uart_txd, uart_rts, uart_dtr, midi_txd;
     logic signed [15:0]   aux_pcm_l, aux_pcm_r;
+    logic                 kbc_a20_gate, kbc_a20_we, kbc_rc_pulse;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
@@ -41,13 +43,15 @@ module p1d_syn_top
         end
     end
 
-    assign {isa_req, fdd_blk_i, awe_mfben, ps2_key, ps2_mouse, ps2_mouse_ext,
+    assign {cfg_cpu_freq, isa_req, fdd_blk_i, awe_mfben, ps2_key, ps2_mouse, ps2_mouse_ext,
             uart_speed, uart_rxd, uart_cts, uart_dsr, joy0, joy1, joy_a0, joy_a1} = in_sr_q;
 
     superio_w83977tf u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (1'b1),
+        .cfg_cpu_freq  (cfg_cpu_freq),
         .rst           (rst),
+        .por_rst       (rst),
         .isa_req       (isa_req),
         .isa_rsp       (isa_rsp),
         .fdd_blk_i     (fdd_blk_i),
@@ -69,12 +73,17 @@ module p1d_syn_top
         .joy_a0        (joy_a0),
         .joy_a1        (joy_a1),
         .aux_pcm_l     (aux_pcm_l),
-        .aux_pcm_r     (aux_pcm_r)
+        .aux_pcm_r     (aux_pcm_r),
+        .a20_state_i   (kbc_a20_gate),
+        .kbc_a20_gate  (kbc_a20_gate),
+        .kbc_a20_we    (kbc_a20_we),
+        .kbc_rc_pulse  (kbc_rc_pulse)
     );
 
     logic [OUT_W-1:0] out_bus;
     logic [7:0]       out_fold;
-    assign out_bus = {isa_rsp, fdd_blk_o, uart_txd, uart_rts, uart_dtr, midi_txd, aux_pcm_l, aux_pcm_r};
+    assign out_bus = {isa_rsp, fdd_blk_o, uart_txd, uart_rts, uart_dtr, midi_txd, aux_pcm_l, aux_pcm_r,
+                      kbc_a20_gate, kbc_a20_we, kbc_rc_pulse};
 
     always_comb begin
         out_fold = 8'd0;

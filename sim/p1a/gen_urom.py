@@ -546,9 +546,9 @@ def build_rom():
     u.emit(alu=ALU_SEG_LD, dst=R_T3, fl=FL_U, aux=SEGLD_IO_CHK, agu=AGU_PORT, sz=SZ_32)
     u.emit(br=BR_UBR_Z, tgt="io_in_go")
     u.emit(alu=ALU_PASS_B, dst=R_T4, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16) # IOBP base
-    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, imm=0, sz=SZ_32) # compute IOBP byte linear addr & check TSS limit
+    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=0, sz=SZ_32) # compute IOBP byte linear addr & check TSS limit
     u.emit(alu=ALU_PASS_B, dst=R_T6, a=R_T5, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16) # read 16b bitmap
-    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, imm=1) # test bitmap bits -> #GP(0) if 1
+    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=1) # test bitmap bits -> #GP(0) if 1
     u.label("io_in_go")
     u.emit(alu=ALU_PASS_B, dst=R_EAX, b=R_MEM, mem=MEM_IO, agu=AGU_PORT, aux=0, end=1)
 
@@ -557,9 +557,9 @@ def build_rom():
     u.emit(alu=ALU_SEG_LD, dst=R_T3, fl=FL_U, aux=SEGLD_IO_CHK, agu=AGU_PORT, sz=SZ_32)
     u.emit(br=BR_UBR_Z, tgt="io_out_go")
     u.emit(alu=ALU_PASS_B, dst=R_T4, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16)
-    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, imm=0, sz=SZ_32)
+    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=0, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T6, a=R_T5, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16)
-    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, imm=1)
+    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=1)
     u.label("io_out_go")
     u.emit(alu=ALU_PASS_B, b=R_EAX, mem=MEM_IO, agu=AGU_PORT, aux=1, end=1)
 
@@ -568,13 +568,14 @@ def build_rom():
     u.emit(alu=ALU_SEG_LD, dst=R_T3, fl=FL_U, aux=SEGLD_IO_CHK, agu=AGU_PORT, sz=SZ_32)
     u.emit(br=BR_UBR_Z, tgt="str_ins_chk")
     u.emit(alu=ALU_PASS_B, dst=R_T4, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16)
-    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, imm=0, sz=SZ_32)
+    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=0, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T6, a=R_T5, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16)
-    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, imm=1)
+    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=1)
     u.label("str_ins_chk")
     u.emit(alu=ALU_STR_STEP, aux=0, fl=FL_U)
     u.emit(br=BR_UBR_Z, tgt="str_ins_end")
     u.label("str_ins_lp")
+    u.emit(alu=ALU_NOP, seg=SEG_ES, mem=MEM_WR_SEG, agu=AGU_STR_DI, aux=14)
     u.emit(alu=ALU_PASS_B, dst=R_T0, b=R_MEM, mem=MEM_IO, agu=AGU_PORT, aux=0)
     u.emit(alu=ALU_PASS_B, b=R_T0, seg=SEG_ES, mem=MEM_WR_SEG, agu=AGU_STR_DI)
     u.emit(alu=ALU_STR_STEP, aux=2, fl=FL_U)
@@ -587,9 +588,9 @@ def build_rom():
     u.emit(alu=ALU_SEG_LD, dst=R_T3, fl=FL_U, aux=SEGLD_IO_CHK, agu=AGU_PORT, sz=SZ_32)
     u.emit(br=BR_UBR_Z, tgt="str_outs_chk")
     u.emit(alu=ALU_PASS_B, dst=R_T4, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16)
-    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, imm=0, sz=SZ_32)
+    u.emit(alu=ALU_SEG_LD, dst=R_T5, a=R_T4, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=0, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T6, a=R_T5, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_16)
-    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, imm=1)
+    u.emit(alu=ALU_SEG_LD, a=R_T6, aux=SEGLD_IOBP_CHK, agu=AGU_PORT, imm=1)
     u.label("str_outs_chk")
     u.emit(alu=ALU_STR_STEP, aux=0, fl=FL_U)
     u.emit(br=BR_UBR_Z, tgt="str_outs_end")
@@ -642,7 +643,7 @@ def build_rom():
     # 556: UROM_LLDT_LTR (0F 00 /2,/3)
     u.org(ENTRIES["UROM_LLDT_LTR"], "UROM_LLDT_LTR")
     u.emit(alu=ALU_PASS_B, dst=R_T2, b=R_MEM, mem=MEM_RD_SEG, agu=AGU_INST_EA, sz=SZ_16, aux=2)
-    u.emit(alu=ALU_SEG_LD, dst=R_T3, a=R_T2, fl=FL_U, aux=SEGLD_DESC_ADDR, imm=2, sz=SZ_32) # imm=2: GDT only, CPL==0 check
+    u.emit(alu=ALU_SEG_LD, dst=R_T3, a=R_T2, fl=FL_U, aux=SEGLD_DESC_ADDR, imm=6, sz=SZ_32) # imm=6: GDT only + CPL==0 check
     u.emit(br=BR_UBR_Z, tgt="lldt_null")
     u.emit(alu=ALU_PASS_B, dst=R_T0, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T1, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=4, sz=SZ_32)
@@ -1078,7 +1079,7 @@ def build_rom():
     u.emit(alu=ALU_SEG_LD, a=R_T0, b=R_T1, aux=SEGLD_TSS_CHK, imm=1, sz=SZ_32) # imm=1: install new TR, set CR0.TS=1
     # Load new CR3 (+28), EIP (+32 -> T4), EFLAGS (+36), GPRs (+40..68)
     u.emit(alu=ALU_PASS_B, dst=R_T0, a=R_T6, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=28, sz=SZ_32)
-    u.emit(alu=ALU_SYS_WR, a=R_T0, imm=SYS_CR3, sz=SZ_32)
+    u.emit(alu=ALU_SYS_WR, a=R_T0, imm=SYS_CR3, aux=14, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T7, a=R_T6, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=36, sz=SZ_32) # new EFLAGS
     u.emit(alu=ALU_DESC_CHK, a=R_T7, b=R_T5, imm=11, sz=SZ_32) # imm=11: load new EFLAGS (set NT if T5==1)
     for idx, reg in enumerate([R_EAX, R_ECX, R_EDX, R_EBX, R_ESP, R_EBP, R_ESI, R_EDI]):

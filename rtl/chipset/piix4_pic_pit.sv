@@ -10,6 +10,7 @@
 module piix4_pic_pit (
     input  logic        clk_cpu,
     input  logic        rst,
+    input  logic [1:0]  cfg_cpu_freq,
 
     input  logic        io_valid,
     input  logic        io_we,
@@ -30,6 +31,9 @@ module piix4_pic_pit (
     input  logic        acpi_sci,
     input  logic        isa_iochk_n,
     input  logic        nmi_mask_70,
+    input  logic        kbc_a20_gate,
+    input  logic        kbc_a20_we,
+    input  logic        kbc_rc_pulse,
 
     output logic        pmtmr_tick,
     output logic        pit_tick,
@@ -42,13 +46,23 @@ module piix4_pic_pit (
 );
 
     // -------------------------------------------------------------------------
-    // Shared 24-bit NCO: 80.000 MHz -> 3.579545 MHz (ACPI PMTMR) -> /3 = 1.193182 MHz (PIT)
+    // Shared 24-bit NCO: 80/75/90/100 MHz -> 3.579545 MHz (ACPI PMTMR) -> /3 = 1.193182 MHz (PIT)
     // -------------------------------------------------------------------------
     logic [23:0] nco_acc_q;
+    logic [24:0] pmtmr_nco_inc;
     logic [24:0] nco_next;
     logic [1:0]  pit_div3_q;
 
-    assign nco_next   = {1'b0, nco_acc_q} + 25'd750685;
+    always_comb begin
+        case (cfg_cpu_freq)
+            2'd0: pmtmr_nco_inc = 25'd750685; //  80.000 MHz
+            2'd1: pmtmr_nco_inc = 25'd800731; //  75.000 MHz
+            2'd2: pmtmr_nco_inc = 25'd667276; //  90.000 MHz
+            2'd3: pmtmr_nco_inc = 25'd600548; // 100.000 MHz
+        endcase
+    end
+
+    assign nco_next   = {1'b0, nco_acc_q} + pmtmr_nco_inc;
     assign pmtmr_tick = nco_next[24];
     assign pit_tick   = pmtmr_tick && (pit_div3_q == 2'd2);
 
@@ -80,11 +94,11 @@ module piix4_pic_pit (
     logic       iochk_lat_q;
     logic [7:0] port80_q;
     logic [7:0] port92_q;
-    logic       a20_en_q;
+    logic       kbc_a20_q;
     logic [3:0] init_cnt_q;
 
     assign port80_post = port80_q;
-    assign a20m_n_out  = a20_en_q;
+    assign a20m_n_out  = kbc_a20_q | port92_q[1];
     assign init_n_out  = (init_cnt_q == 4'd0);
     assign nmi_out     = iochk_lat_q && !nmi_mask_70;
 
@@ -139,7 +153,7 @@ module piix4_pic_pit (
                         if (sc_cnt == 16'd1) sc_next_out = 1'b1;
                     end
                     3'd2, 3'd6: begin
-                        if (sc_cnt <= 16'd1) begin
+                        if (sc_cnt == 16'd1) begin
                             sc_next_cnt = sc_rel;
                             sc_next_out = 1'b1;
                             if (sc == 2'd1) sc_ref_tog = 1'b1;
@@ -149,9 +163,9 @@ module piix4_pic_pit (
                         end
                     end
                     3'd3, 3'd7: begin
-                        if (sc_cnt <= 16'd2) begin
+                        if ((sc_cnt == 16'd1) || (sc_cnt == 16'd2)) begin
                             sc_next_out = ~sc_out;
-                            sc_next_cnt = {sc_rel[15:1], 1'b0};
+                            sc_next_cnt = (sc_rel == 16'd1) ? 16'd2 : {sc_rel[15:1], sc_rel[0] & ~sc_out};
                             if (sc == 2'd1) sc_ref_tog = 1'b1;
                         end else begin
                             sc_next_cnt = sc_cnt - 16'd2;
@@ -220,7 +234,7 @@ module piix4_pic_pit (
         return dbl[7:0];
     endfunction
 
-    // Slave PIC evaluation
+    // Slave PIC evaluation (s_prev_q is registered 1-cycle-sampled s_irq_in, cutting peripheral IRQ cones)
     logic [7:0] s_irq_in, s_eff_irr, s_cand;
     logic [3:0] s_rcand, s_risr;
     logic [2:0] s_hi_cand, s_hi_isr;
@@ -238,7 +252,7 @@ module piix4_pic_pit (
     };
 
     always_comb begin
-        s_eff_irr = (elcr2_q & s_irq_in) | (~elcr2_q & s_irr_q);
+        s_eff_irr = (elcr2_q & s_prev_q) | (~elcr2_q & s_irr_q);
         s_cand    = s_eff_irr & ~s_imr_q & (s_smm_q ? ~s_isr_q : 8'hFF);
         s_rcand   = enc8(ror8(s_cand, s_prio_q));
         s_risr    = enc8(ror8(s_isr_q, s_prio_q));
@@ -247,11 +261,16 @@ module piix4_pic_pit (
         s_int     = !s_rcand[3] && (s_smm_q || s_risr[3] || (s_rcand[2:0] < s_risr[2:0]));
     end
 
-    // Master PIC evaluation
+    // Master PIC evaluation (cascaded via registered s_int_q / s_hi_cand_q to halve 8259A priority cone)
+    logic       s_int_q, pic_s_wr_d1_q;
+    logic [2:0] s_hi_cand_q;
     logic [7:0] m_irq_in, m_eff_irr, m_cand;
     logic [3:0] m_rcand, m_risr;
     logic [2:0] m_hi_cand, m_hi_isr;
     logic       m_int;
+    logic       intr_out_q;
+    logic [7:0] inta_vec_comb, inta_vec_q;
+    logic [7:0] m_poll_byte_q, s_poll_byte_q;
 
     assign m_irq_in = {
         isa_irq[7] | pirq_irq[7],
@@ -259,14 +278,14 @@ module piix4_pic_pit (
         isa_irq[5] | pirq_irq[5],
         isa_irq[4] | pirq_irq[4],
         isa_irq[3] | pirq_irq[3],
-        s_int,
+        s_int_q,
         isa_irq[1],
         pit_out_q[0]
     };
 
     always_comb begin
-        m_eff_irr    = (elcr1_q & m_irq_in) | (~elcr1_q & m_irr_q);
-        m_eff_irr[2] = s_int; // IRQ2 cascade always level-sensitive
+        m_eff_irr    = (elcr1_q & m_prev_q) | (~elcr1_q & m_irr_q);
+        m_eff_irr[2] = s_int_q; // IRQ2 cascade always level-sensitive
         m_cand       = m_eff_irr & ~m_imr_q & (m_smm_q ? ~m_isr_q : 8'hFF);
         m_rcand      = enc8(ror8(m_cand, m_prio_q));
         m_risr       = enc8(ror8(m_isr_q, m_prio_q));
@@ -275,15 +294,16 @@ module piix4_pic_pit (
         m_int        = !m_rcand[3] && (m_smm_q || m_risr[3] || (m_rcand[2:0] < m_risr[2:0]));
     end
 
-    assign intr_out = m_int;
+    assign intr_out = intr_out_q;
+    assign inta_vec = inta_vec_q;
 
     always_comb begin
         if (m_int && (m_hi_cand == 3'd2)) begin
-            inta_vec = s_int ? {s_icw2_q, s_hi_cand} : {s_icw2_q, 3'd7};
+            inta_vec_comb = s_int_q ? {s_icw2_q, s_hi_cand_q} : {s_icw2_q, 3'd7};
         end else if (m_int) begin
-            inta_vec = {m_icw2_q, m_hi_cand};
+            inta_vec_comb = {m_icw2_q, m_hi_cand};
         end else begin
-            inta_vec = {m_icw2_q, 3'd7};
+            inta_vec_comb = {m_icw2_q, 3'd7};
         end
     end
 
@@ -305,31 +325,37 @@ module piix4_pic_pit (
     assign io_claim = sel_pic_m | sel_pic_s | sel_elcr1 | sel_elcr2 |
                       sel_pit | sel_port61 | sel_port80 | sel_port92;
 
+    logic [7:0] io_rdata_comb;
+    always_ff @(posedge clk_cpu) begin
+        if (rst)          io_rdata <= 8'hFF;
+        else if (!io_valid) io_rdata <= io_rdata_comb;
+    end
+
     always_comb begin
-        io_rdata = 8'hFF;
+        io_rdata_comb = 8'hFF;
         if (sel_pic_m) begin
-            if (!io_addr[0]) io_rdata = m_poll_q ? (m_int ? {1'b1, 4'b0000, m_hi_cand} : 8'h00) : (m_read_isr_q ? m_isr_q : m_eff_irr);
-            else             io_rdata = m_imr_q;
+            if (!io_addr[0]) io_rdata_comb = m_poll_q ? m_poll_byte_q : (m_read_isr_q ? m_isr_q : m_eff_irr);
+            else             io_rdata_comb = m_imr_q;
         end else if (sel_pic_s) begin
-            if (!io_addr[0]) io_rdata = s_poll_q ? (s_int ? {1'b1, 4'b0000, s_hi_cand} : 8'h00) : (s_read_isr_q ? s_isr_q : s_eff_irr);
-            else             io_rdata = s_imr_q;
+            if (!io_addr[0]) io_rdata_comb = s_poll_q ? s_poll_byte_q : (s_read_isr_q ? s_isr_q : s_eff_irr);
+            else             io_rdata_comb = s_imr_q;
         end else if (sel_elcr1) begin
-            io_rdata = elcr1_q;
+            io_rdata_comb = elcr1_q;
         end else if (sel_elcr2) begin
-            io_rdata = elcr2_q;
+            io_rdata_comb = elcr2_q;
         end else if (sel_pit && (io_addr[1:0] != 2'd3)) begin
             automatic logic [1:0]  ch     = io_addr[1:0];
             automatic logic [15:0] rd_val = pit_latched_q[ch] ? pit_latch_q[ch] : pit_cnt_q[ch];
-            if (pit_stat_lat_q[ch])      io_rdata = pit_stat_q[ch];
-            else if (pit_rw_q[ch] == 2'b01) io_rdata = rd_val[7:0];
-            else if (pit_rw_q[ch] == 2'b10) io_rdata = rd_val[15:8];
-            else                         io_rdata = pit_rd_hi_q[ch] ? rd_val[15:8] : rd_val[7:0];
+            if (pit_stat_lat_q[ch])         io_rdata_comb = pit_stat_q[ch];
+            else if (pit_rw_q[ch] == 2'b01) io_rdata_comb = rd_val[7:0];
+            else if (pit_rw_q[ch] == 2'b10) io_rdata_comb = rd_val[15:8];
+            else                            io_rdata_comb = pit_rd_hi_q[ch] ? rd_val[15:8] : rd_val[7:0];
         end else if (sel_port61) begin
-            io_rdata = {1'b0, iochk_lat_q, pit_out_q[2], refresh_tog_q, port61_q};
+            io_rdata_comb = {1'b0, iochk_lat_q, pit_out_q[2], refresh_tog_q, port61_q};
         end else if (sel_port80) begin
-            io_rdata = port80_q;
+            io_rdata_comb = port80_q;
         end else if (sel_port92) begin
-            io_rdata = {port92_q[7:2], a20_en_q, port92_q[0]};
+            io_rdata_comb = port92_q;
         end
     end
 
@@ -339,11 +365,15 @@ module piix4_pic_pit (
             refresh_tog_q <= 1'b0;
             iochk_lat_q   <= 1'b0;
             port80_q      <= 8'h00;
-            port92_q      <= 8'h00;
-            a20_en_q      <= 1'b1;
+            port92_q      <= 8'h02;
+            kbc_a20_q     <= 1'b0;
             init_cnt_q    <= 4'd0;
             elcr1_q       <= 8'h00;
             elcr2_q       <= 8'h00;
+            intr_out_q    <= 1'b0;
+            inta_vec_q    <= 8'h0F;
+            m_poll_byte_q <= 8'h00;
+            s_poll_byte_q <= 8'h00;
 
             m_irr_q <= 8'h00; m_isr_q <= 8'h00; m_imr_q <= 8'h00; m_prev_q <= 8'h00;
             m_icw2_q <= 5'h01; m_icw4_q <= 5'h01; m_icw_step_q <= 2'd0;
@@ -352,6 +382,7 @@ module piix4_pic_pit (
             s_irr_q <= 8'h00; s_isr_q <= 8'h00; s_imr_q <= 8'h00; s_prev_q <= 8'h00;
             s_icw2_q <= 5'h0E; s_icw4_q <= 5'h01; s_icw_step_q <= 2'd0;
             s_need_icw4_q <= 1'b0; s_read_isr_q <= 1'b0; s_poll_q <= 1'b0; s_smm_q <= 1'b0; s_prio_q <= 3'd0;
+            s_int_q <= 1'b0; s_hi_cand_q <= 3'd0; pic_s_wr_d1_q <= 1'b0;
 
             for (int c = 0; c < 3; c = c + 1) begin
                 pit_cnt_q[c]       <= (c == 1) ? 16'd18 : 16'd0;
@@ -372,20 +403,32 @@ module piix4_pic_pit (
                 pit_wr_lsb_q[c]    <= 8'h00;
             end
         end else begin
-            if (init_cnt_q != 4'd0) init_cnt_q <= init_cnt_q - 4'd1;
+            if (kbc_rc_pulse)            init_cnt_q <= 4'd15;
+            else if (init_cnt_q != 4'd0) init_cnt_q <= init_cnt_q - 4'd1;
+            if (kbc_a20_we)              kbc_a20_q  <= kbc_a20_gate;
             if (!isa_iochk_n && !port61_q[3]) iochk_lat_q <= 1'b1;
 
-            m_prev_q <= m_irq_in;
-            s_prev_q <= s_irq_in;
-            m_irr_q  <= m_irr_q | ((~elcr1_q & 8'hFB) & m_irq_in & ~m_prev_q);
-            s_irr_q  <= s_irr_q | (~elcr2_q & s_irq_in & ~s_prev_q);
+            s_int_q       <= !inta_req && s_int;
+            s_hi_cand_q   <= s_hi_cand;
+            pic_s_wr_d1_q <= io_valid && io_we && (sel_pic_s || sel_elcr2);
+            m_prev_q      <= {m_irq_in[7:3], 1'b0, m_irq_in[1:0]};
+            s_prev_q      <= s_irq_in;
+            m_irr_q       <= m_irr_q | ((~elcr1_q & 8'hFB) & {m_irq_in[7:3], 1'b0, m_irq_in[1:0]} & ~m_prev_q);
+            s_irr_q       <= s_irr_q | (~elcr2_q & s_irq_in & ~s_prev_q);
+            intr_out_q    <= (inta_req || pic_s_wr_d1_q ||
+                              (io_valid && (sel_pic_m || sel_pic_s || sel_elcr1 || sel_elcr2))) ? 1'b0 : m_int;
+            inta_vec_q    <= inta_vec_comb;
+            m_poll_byte_q <= m_int ? {1'b1, 4'b0000, m_hi_cand} : 8'h00;
+            s_poll_byte_q <= s_int_q ? {1'b1, 4'b0000, s_hi_cand_q} : 8'h00;
 
-            if (inta_req && m_int) begin
-                if (!m_icw4_q[1]) m_isr_q[m_hi_cand] <= 1'b1;
-                if ((m_hi_cand != 3'd2) && !elcr1_q[m_hi_cand]) m_irr_q[m_hi_cand] <= 1'b0;
-                if ((m_hi_cand == 3'd2) && s_int) begin
-                    if (!s_icw4_q[1]) s_isr_q[s_hi_cand] <= 1'b1;
-                    if (!elcr2_q[s_hi_cand]) s_irr_q[s_hi_cand] <= 1'b0;
+            if (inta_req && m_poll_byte_q[7]) begin
+                automatic logic [2:0] ack_m = m_poll_byte_q[2:0];
+                automatic logic [2:0] ack_s = s_poll_byte_q[2:0];
+                if (!m_icw4_q[1]) m_isr_q[ack_m] <= 1'b1;
+                if ((ack_m != 3'd2) && !elcr1_q[ack_m]) m_irr_q[ack_m] <= 1'b0;
+                if ((ack_m == 3'd2) && s_poll_byte_q[7]) begin
+                    if (!s_icw4_q[1]) s_isr_q[ack_s] <= 1'b1;
+                    if (!elcr2_q[ack_s]) s_irr_q[ack_s] <= 1'b0;
                 end
             end
 
@@ -511,7 +554,6 @@ module piix4_pic_pit (
                     if (sel_port80) port80_q <= io_wdata;
                     if (sel_port92) begin
                         if (io_wdata[0] && !port92_q[0]) init_cnt_q <= 4'd15;
-                        a20_en_q <= io_wdata[1];
                         port92_q <= io_wdata;
                     end
                 end else begin

@@ -238,12 +238,19 @@ module tb_motherboard_wrap
         ioctl_rom.wide_16   = aud_rom_wide16;
     end
 
-    pentium_pc_top u_soc (
+    pentium_pc_top #(
+        .L2_SIZE_KB   (256),
+        .ENABLE_AWE32 (1'b1),
+        .ENABLE_GUS   (1'b1)
+    ) u_soc (
         .clk_cpu       (clk_cpu),
         .clk_aud       (clk_aud),
         .clk_sdram     (clk_sdram),
         .clk_vga       (clk_vga),
         .rst           (rst),
+        .pc_rst        (1'b0),
+        .por_rst       (rst),
+        .cfg_cpu_freq  (2'd0),
         .cfg_pci_div3  (cfg_pci_div3),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
@@ -331,7 +338,9 @@ module tb_motherboard_wrap
     end
 
     always @(*) begin
-        force u_soc.cpu_l2_req = bfm_req;
+        force u_soc.u_p55c_core.rst = 1'b1;
+        force u_soc.cpu_l2_req      = bfm_req;
+        force u_soc.cpu_snoop_rsp   = '{ready: 1'b1, hit_dirty: 1'b0, wb_done: 1'b0};
     end
 
     assign h_ready   = u_soc.cpu_l2_rsp.ready;

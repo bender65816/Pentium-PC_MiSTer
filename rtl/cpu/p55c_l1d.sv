@@ -9,7 +9,9 @@
 
 module p55c_l1d
     import host_bus_pkg::*;
-(
+#(
+    parameter bit ALIGN_IO_BUS = 1'b0
+) (
     input  logic         clk_cpu,
     input  logic         rst,
     input  logic         cache_disable,  // CR0.CD
@@ -118,8 +120,11 @@ module p55c_l1d
     assign sb_full  = (sb_cnt_q == 2'd2);
     assign sb_empty = (sb_cnt_q == 2'd0);
 
-    // Shared 4-entry x 64-bit line buffer (evict-before-fill reuses lfb_q[0:3]).
-    (* ramstyle = "logic" *) logic [63:0] lfb_q [0:3];
+    // Shared 4-entry x 64-bit M10K line buffer (evict-before-fill reuses lfb_ram[0:3]).
+    (* ramstyle = "M10K, no_rw_check" *) logic [63:0] lfb_ram [0:3];
+    logic        lfb_we;
+    logic [1:0]  lfb_waddr, lfb_raddr;
+    logic [63:0] lfb_wdata, lfb_rdata_q;
 
     // Read pipeline registers for launched index lookup.
     logic        m1_val_q;
@@ -163,7 +168,9 @@ module p55c_l1d
         D_SPEC_EV_RD  = 6'd30,
         D_SPEC_EV_WR  = 6'd31,
         D_SPEC_ISS    = 6'd32,
-        D_SPEC_INTA   = 6'd33
+        D_SPEC_INTA   = 6'd33,
+        D_L1I_RD_TAG  = 6'd34,
+        D_L1I_TAG     = 6'd35
     } l1d_state_e;
 
     (* syn_encoding = "user" *) l1d_state_e st_q;
@@ -184,6 +191,7 @@ module p55c_l1d
     logic         uc_is_io_q;
     logic [7:0]   uc_be_q;
     logic         uc_lock_q;
+    logic         l1i_wb_q;
     logic         sb_pop;
 
     // Snoop registers.
@@ -237,19 +245,15 @@ module p55c_l1d
         else            return p[2] ? 2'd3 : 2'd2;
     endfunction
 
-    // Tag compare used only to latch cur_way_q/cur_meta_q in D_SB_TAG, D_PTW_TAG, D_SNP_TAG.
-    logic [3:0] tb_hit_vec;
-    logic [1:0] tb_hit_way;
+    // Tag compare used only to latch cur_way_q/cur_meta_q in D_SB_TAG, D_PTW_TAG, D_L1I_TAG, D_SNP_TAG.
+    logic [19:0] tb_cmp_tag_q;
+    logic [3:0]  tb_hit_vec;
+    logic [1:0]  tb_hit_way;
     always_comb begin
-        logic [19:0] t;
-        if (st_q == D_SNP_TAG)      t = snp_addr_q[31:12];
-        else if (st_q == D_PTW_TAG) t = cur_pa_q[31:12];
-        else                        t = sb_head_e.paddr[31:12];
-
-        tb_hit_vec[0] = meta_q[0] && (t0_q == t);
-        tb_hit_vec[1] = meta_q[1] && (t1_q == t);
-        tb_hit_vec[2] = meta_q[2] && (t2_q == t);
-        tb_hit_vec[3] = meta_q[3] && (t3_q == t);
+        tb_hit_vec[0] = meta_q[0] && (t0_q == tb_cmp_tag_q);
+        tb_hit_vec[1] = meta_q[1] && (t1_q == tb_cmp_tag_q);
+        tb_hit_vec[2] = meta_q[2] && (t2_q == tb_cmp_tag_q);
+        tb_hit_vec[3] = meta_q[3] && (t3_q == tb_cmp_tag_q);
 
         if (tb_hit_vec[0])      tb_hit_way = 2'd0;
         else if (tb_hit_vec[1]) tb_hit_way = 2'd1;
@@ -270,6 +274,52 @@ module p55c_l1d
     wire [3:0] cur_way_mask = 4'b0001 << cur_way_q;
     wire [3:0] cur_mv       = cur_meta_q[3:0];
     wire [3:0] cur_md       = cur_meta_q[7:4];
+
+    logic [63:0] cur_way_rdata;
+    always_comb begin
+        case (cur_way_q)
+            2'd0: cur_way_rdata = rd_w0_q;
+            2'd1: cur_way_rdata = rd_w1_q;
+            2'd2: cur_way_rdata = rd_w2_q;
+            default: cur_way_rdata = rd_w3_q;
+        endcase
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (lfb_we) lfb_ram[lfb_waddr] <= lfb_wdata;
+        lfb_rdata_q <= lfb_ram[lfb_raddr];
+    end
+
+    always_comb begin
+        lfb_we    = 1'b0;
+        lfb_waddr = beat_q;
+        lfb_wdata = cur_way_rdata;
+        lfb_raddr = 2'd0;
+
+        case (st_q)
+            D_EVICT_RD, D_SNP_RD, D_SPEC_EV_RD: begin
+                lfb_we    = 1'b1;
+                lfb_waddr = beat_q;
+                lfb_wdata = cur_way_rdata;
+                lfb_raddr = 2'd0;
+            end
+            D_EVICT_WR, D_SNP_WR, D_SPEC_EV_WR: begin
+                lfb_raddr = host_rsp.ready ? (beat_q + 2'd1) : beat_q;
+            end
+            D_FILL_WT: begin
+                lfb_raddr = cur_pa_q[4:3];
+                if (host_rsp.rvalid) begin
+                    lfb_we    = 1'b1;
+                    lfb_waddr = cur_pa_q[4:3] ^ beat_q;
+                    lfb_wdata = host_rsp.rdata;
+                end
+            end
+            D_FILL_WR: begin
+                lfb_raddr = cur_pa_q[4:3] ^ (beat_q + 2'd1);
+            end
+            default: ;
+        endcase
+    end
 
     always_comb begin
         d_addr   = a1_vaddr[11:3];
@@ -310,10 +360,10 @@ module p55c_l1d
                 end
             end
             D_FILL_WR: begin
-                d_addr  = {cur_pa_q[11:5], beat_q};
+                d_addr  = {cur_pa_q[11:5], cur_pa_q[4:3] ^ beat_q};
                 d_we    = cur_way_mask;
                 d_be    = 8'hFF;
-                d_wdata = lfb_q[beat_q];
+                d_wdata = lfb_rdata_q;
                 if (beat_q == 2'd3) begin
                     t_addr  = cur_pa_q[11:5];
                     t_we    = cur_way_mask;
@@ -340,6 +390,13 @@ module p55c_l1d
             D_PTW_RD_TAG, D_PTW_TAG: begin
                 t_addr = cur_pa_q[11:5];
                 d_addr = cur_pa_q[11:3];
+            end
+            D_L1I_RD_TAG: begin
+                t_addr = cur_pa_q[11:5];
+            end
+            D_L1I_TAG: begin
+                t_addr = cur_pa_q[11:5];
+                d_addr = {cur_pa_q[11:5], 2'd0};
             end
             D_PTW_HIT: begin
                 t_addr = cur_pa_q[11:5];
@@ -463,39 +520,31 @@ module p55c_l1d
     end
 
     // Physical tag compare + parallel 6-LUT Store Buffer byte-granular CAM bypass.
-    logic [3:0]  m1_hit_vec;
-    logic        m1_cache_qual;
-    logic [1:0]  m1_hit_way;
-    logic [63:0] m1_cache_data;
-    logic [63:0] m1_base_data;
-    logic [63:0] m1_merged_data;
-    logic        m1_uc_hit;
-    (* keep *) logic [1:0] sb_pa_eq;
+    logic [3:0]              m1_hit_vec;
+    (* keep = 1 *) logic     m1_cache_qual;
+    (* keep = 1 *) logic     m1_uc_hit;
+    logic                    host_bwr_act_q;
+    logic [63:0]             m1_merged_data;
+    (* keep *) logic [1:0]   sb_pa_eq;
 
     always_comb begin
+        logic        is_uc_rdy, use_01;
+        logic [63:0] w01_data, w23_data;
+
         m1_hit_vec[0] = meta_q[0] && (t0_q == m1_paddr[31:12]);
         m1_hit_vec[1] = meta_q[1] && (t1_q == m1_paddr[31:12]);
         m1_hit_vec[2] = meta_q[2] && (t2_q == m1_paddr[31:12]);
         m1_hit_vec[3] = meta_q[3] && (t3_q == m1_paddr[31:12]);
 
+        is_uc_rdy     = (st_q == D_UC_RDY);
         m1_cache_qual = m1_val_q && m1_tlb_ok && !m1_recheck_q && !m1_io_q && !m1_pcd &&
-                        !(!smiact_n && m1_paddr[31:17] == 15'h0005) && (st_q == D_IDLE);
-        m1_uc_hit     = m1_val_q && m1_tlb_ok && (st_q == D_UC_RDY) &&
+                        !(m1_paddr[31:17] == 15'h0005) && (st_q == D_IDLE);
+        m1_uc_hit     = m1_val_q && m1_tlb_ok && is_uc_rdy &&
                         !fill_aborted_q && (m1_paddr == cur_pa_q) && (m1_io_q == uc_is_io_q);
 
-        if (m1_hit_vec[0])      m1_hit_way = 2'd0;
-        else if (m1_hit_vec[1]) m1_hit_way = 2'd1;
-        else if (m1_hit_vec[2]) m1_hit_way = 2'd2;
-        else                    m1_hit_way = 2'd3;
-
-        case (m1_hit_way)
-            2'd0: m1_cache_data = rd_w0_q;
-            2'd1: m1_cache_data = rd_w1_q;
-            2'd2: m1_cache_data = rd_w2_q;
-            default: m1_cache_data = rd_w3_q;
-        endcase
-
-        m1_base_data = m1_uc_hit ? uc_rdata_q : m1_cache_data;
+        w01_data = m1_hit_vec[0] ? rd_w0_q : rd_w1_q;
+        w23_data = m1_hit_vec[2] ? rd_w2_q : rd_w3_q;
+        use_01   = m1_hit_vec[0] || m1_hit_vec[1];
 
         for (int k = 0; k < 2; k = k + 1) begin
             logic g0, g1, g2, g3, g4, g5, g6;
@@ -510,20 +559,28 @@ module p55c_l1d
         end
 
         for (int b = 0; b < 8; b = b + 1) begin
-            logic h1, h0;
-            h1 = sb_pa_eq[1] && sb_mem_be_q[1][b];
-            h0 = sb_pa_eq[0] && sb_mem_be_q[0][b];
-            m1_merged_data[b*8 +: 8] = h1 ? sb_q[1].data[b*8 +: 8] :
-                                       (h0 ? sb_q[0].data[b*8 +: 8] : m1_base_data[b*8 +: 8]);
+            logic       h1, h0, ov_en;
+            logic [7:0] ov_byte;
+            h1      = sb_pa_eq[1] && sb_mem_be_q[1][b];
+            h0      = sb_pa_eq[0] && sb_mem_be_q[0][b];
+            ov_en   = h1 || h0 || is_uc_rdy;
+            ov_byte = h1 ? sb_q[1].data[b*8 +: 8] :
+                      (h0 ? sb_q[0].data[b*8 +: 8] : uc_rdata_q[b*8 +: 8]);
+            m1_merged_data[b*8 +: 8] = ov_en ? ov_byte :
+                                       (use_01 ? w01_data[b*8 +: 8] : w23_data[b*8 +: 8]);
         end
 
         m1_hit   = m1_uc_hit || (m1_cache_qual && (|m1_hit_vec));
         m1_rdata = m1_merged_data;
     end
 
+    wire [63:0] ptw_wdata_c = cur_pa_q[2] ? {cur_wdata_q, 32'd0} : {32'd0, cur_wdata_q};
+
     always_comb begin
         host_req          = host_req_idle();
         host_req.smiact_n = smiact_n;
+        host_req.wdata    = host_bwr_act_q ? lfb_rdata_q :
+                            ((st_q == D_PTW_ISS) ? ptw_wdata_c : sb_head_e.data);
 
         ptw_rsp_ready  = 1'b0;
         ptw_rsp_rvalid = 1'b0;
@@ -552,21 +609,18 @@ module p55c_l1d
             l1i_snoop_is_smc = 1'b0;
         end
 
-        case (st_q)
+        if (host_bwr_act_q) begin
+            host_req.valid  = 1'b1;
+            host_req.we     = 1'b1;
+            host_req.burst4 = 1'b1;
+            host_req.addr   = {evict_tag_q, evict_set_q, beat_q, 3'b000};
+            host_req.be     = 8'hFF;
+        end else case (st_q)
             D_FILL_ISS: begin
                 host_req.valid  = 1'b1;
                 host_req.we     = 1'b0;
                 host_req.burst4 = 1'b1;
                 host_req.addr   = {cur_pa_q[31:3], 3'b000};
-                host_req.be     = 8'hFF;
-            end
-
-            D_EVICT_WR, D_SNP_WR, D_SPEC_EV_WR: begin
-                host_req.valid  = 1'b1;
-                host_req.we     = 1'b1;
-                host_req.burst4 = 1'b1;
-                host_req.addr   = {evict_tag_q, evict_set_q, beat_q, 3'b000};
-                host_req.wdata  = lfb_q[beat_q];
                 host_req.be     = 8'hFF;
             end
 
@@ -588,7 +642,6 @@ module p55c_l1d
                 host_req.burst4   = 1'b0;
                 host_req.smiact_n = sb_head_e.smiact_n;
                 host_req.addr     = sb_head_e.is_io ? sb_head_e.paddr : {sb_head_e.paddr[31:3], 3'b000};
-                host_req.wdata    = sb_head_e.data;
                 host_req.be       = sb_head_e.be;
             end
 
@@ -603,7 +656,6 @@ module p55c_l1d
                 host_req.we     = cur_we_q;
                 host_req.burst4 = 1'b0;
                 host_req.addr   = {cur_pa_q[31:3], 3'b000};
-                host_req.wdata  = cur_pa_q[2] ? {cur_wdata_q, 32'd0} : {32'd0, cur_wdata_q};
                 host_req.be     = cur_pa_q[2] ? 8'hF0 : 8'h0F;
                 ptw_rsp_ready   = host_rsp.ready;
             end
@@ -646,7 +698,7 @@ module p55c_l1d
         sb_pop = 1'b0;
         if (st_q == D_SB_WR_HIT) begin
             if (!(e_pop.is_io || e_pop.uncached || e_pop.lock || cache_disable ||
-                  (!e_pop.smiact_n && e_pop.paddr[31:17] == 15'h0005))) begin
+                  (e_pop.paddr[31:17] == 15'h0005))) begin
                 sb_pop = 1'b1;
             end
         end else if (st_q == D_SB_UC_WR) begin
@@ -659,22 +711,37 @@ module p55c_l1d
     sb_entry_t  sb_next_e  [0:1];
     logic [7:0] sb_next_be [0:1];
     logic [1:0] sb_next_cnt_c;
-    logic [1:0] sb_eq_new_c, sb_eq_old_c;
+    logic [1:0] sb_idx_eq_next_c;
     logic       m1_latch_c;
 
     always_comb begin
         logic       do_push;
         logic [1:0] eff_cnt;
+        logic       cmp_q0_a1, cmp_q1_a1, cmp_nw_a1;
+        logic       cmp_nw_m1;
+        logic       cmp_q0, cmp_q1, cmp_nw;
         sb_entry_t  new_e;
 
         do_push       = wb_st_valid && !sb_full;
         eff_cnt       = sb_pop ? (sb_cnt_q - 2'd1) : sb_cnt_q;
         sb_next_cnt_c = eff_cnt + (do_push ? 2'd1 : 2'd0);
+        m1_latch_c    = !m1_flush && !m1_hold && !(m1_val_q && m1_tlb_ok && !m1_hit);
+        cmp_q0_a1     = sb_q[0].valid && !sb_q[0].is_io && (sb_q[0].paddr[11:3] == a1_vaddr[11:3]);
+        cmp_q1_a1     = sb_q[1].valid && !sb_q[1].is_io && (sb_q[1].paddr[11:3] == a1_vaddr[11:3]);
+        cmp_nw_a1     = !wb_st_is_io && (wb_st_paddr[11:3] == a1_vaddr[11:3]);
+        cmp_nw_m1     = !wb_st_is_io && (wb_st_paddr[11:3] == {m1_set_q, m1_qw_q});
+        cmp_q0        = m1_latch_c ? cmp_q0_a1 : sb_idx_eq_q[0];
+        cmp_q1        = m1_latch_c ? cmp_q1_a1 : sb_idx_eq_q[1];
+        cmp_nw        = m1_latch_c ? cmp_nw_a1 : cmp_nw_m1;
 
         new_e.valid    = 1'b1;
         new_e.paddr    = wb_st_paddr;
-        new_e.data     = wb_st_wdata;
-        new_e.be       = wb_st_be;
+        new_e.data     = (ALIGN_IO_BUS && wb_st_is_io)
+                         ? ({32'd0, wb_st_wdata[31:0]} << {wb_st_paddr[2:0], 3'b000})
+                         : wb_st_wdata;
+        new_e.be       = (ALIGN_IO_BUS && wb_st_is_io)
+                         ? (wb_st_be << wb_st_paddr[2:0])
+                         : wb_st_be;
         new_e.uncached = wb_st_uncached;
         new_e.is_io    = wb_st_is_io;
         new_e.lock     = wb_st_lock;
@@ -682,25 +749,26 @@ module p55c_l1d
 
         for (int i = 0; i < 2; i = i + 1) begin
             if (do_push && (eff_cnt == i[1:0])) begin
-                sb_next_e[i]  = new_e;
-                sb_next_be[i] = wb_st_is_io ? 8'h00 : wb_st_be;
+                sb_next_e[i]        = new_e;
+                sb_next_be[i]       = wb_st_is_io ? 8'h00 : wb_st_be;
+                sb_idx_eq_next_c[i] = cmp_nw;
             end else if (sb_pop) begin
                 if (i == 0) begin
-                    sb_next_e[0]  = sb_q[1];
-                    sb_next_be[0] = sb_mem_be_q[1];
+                    sb_next_e[0]        = sb_q[1];
+                    sb_next_be[0]       = sb_mem_be_q[1];
+                    sb_idx_eq_next_c[0] = cmp_q1;
                 end else begin
-                    sb_next_e[1]       = sb_q[1];
-                    sb_next_e[1].valid = 1'b0;
-                    sb_next_be[1]      = 8'h00;
+                    sb_next_e[1]        = sb_q[1];
+                    sb_next_e[1].valid  = 1'b0;
+                    sb_next_be[1]       = 8'h00;
+                    sb_idx_eq_next_c[1] = 1'b0;
                 end
             end else begin
-                sb_next_e[i]  = sb_q[i];
-                sb_next_be[i] = sb_mem_be_q[i];
+                sb_next_e[i]        = sb_q[i];
+                sb_next_be[i]       = sb_mem_be_q[i];
+                sb_idx_eq_next_c[i] = (i == 0) ? cmp_q0 : cmp_q1;
             end
-            sb_eq_new_c[i] = (sb_next_e[i].paddr[11:3] == a1_vaddr[11:3]);
-            sb_eq_old_c[i] = (sb_next_e[i].paddr[11:3] == {m1_set_q, m1_qw_q});
         end
-        m1_latch_c = !m1_flush && !m1_hold && !(m1_val_q && m1_tlb_ok && !m1_hit);
     end
 
     always_ff @(posedge clk_cpu) begin
@@ -723,6 +791,8 @@ module p55c_l1d
             cur_meta_q      <= 11'd0;
             beat_q          <= 2'd0;
             evict_tag_q     <= 20'd0;
+            tb_cmp_tag_q    <= 20'd0;
+            host_bwr_act_q  <= 1'b0;
             evict_set_q     <= 7'd0;
             fill_ken_n_q    <= 1'b1;
             fill_aborted_q  <= 1'b0;
@@ -730,6 +800,7 @@ module p55c_l1d
             uc_is_io_q      <= 1'b0;
             uc_be_q         <= 8'h00;
             uc_lock_q       <= 1'b0;
+            l1i_wb_q        <= 1'b0;
             snp_addr_q      <= 27'd0;
             snp_inv_q       <= 1'b0;
             snp_done_q      <= 1'b0;
@@ -782,7 +853,8 @@ module p55c_l1d
                 end
 
                 D_IDLE: begin
-                    beat_q <= 2'd0;
+                    beat_q      <= 2'd0;
+                    evict_tag_q <= sel_tag20(pick_victim(meta_q[3:0], meta_q[10:8]), t0_q, t1_q, t2_q, t3_q);
                     if (snoop_req.valid && !snp_done_q) begin
                         snp_addr_q <= snoop_req.addr;
                         snp_inv_q  <= snoop_req.inv;
@@ -807,30 +879,30 @@ module p55c_l1d
                         st_q        <= D_PTW_RD_TAG;
                     end else if (m1_val_q && m1_recheck_q) begin
                         st_q <= D_IDLE;
-                    end else if (!sb_empty && (sb_full || m1_hold || !(m1_val_q && m1_tlb_ok && m1_hit))) begin
-                        st_q <= D_SB_RD_TAG;
+                    end else if (!sb_empty && (sb_full || m1_hold || l1i_req_valid || !(m1_val_q && m1_tlb_ok && m1_hit))) begin
+                        st_q <= sb_head_e.is_io ? D_SB_UC_WR : D_SB_RD_TAG;
                     end else if (m1_val_q && m1_tlb_ok && !m1_hit && !m1_flush) begin
                         fill_aborted_q <= 1'b0;
                         cur_pa_q       <= m1_paddr;
                         cur_meta_q <= meta_q;
                         uc_is_io_q <= m1_io_q;
-                        uc_be_q    <= m1_be;
+                        uc_be_q    <= (ALIGN_IO_BUS && m1_io_q) ? (m1_be << m1_paddr[2:0]) : m1_be;
                         uc_lock_q  <= m1_lock_q;
                         if (m1_io_q || m1_lock_q || m1_pcd || cache_disable ||
-                            (!smiact_n && m1_paddr[31:17] == 15'h0005)) begin
+                            (m1_paddr[31:17] == 15'h0005)) begin
                             st_q <= D_UC_RD_ISS;
                         end else begin
                             logic [1:0] vw;
                             vw          = pick_victim(meta_q[3:0], meta_q[10:8]);
                             cur_way_q   <= vw;
                             evict_set_q <= m1_set_q;
-                            evict_tag_q <= sel_tag20(vw, t0_q, t1_q, t2_q, t3_q);
+                            l1i_wb_q    <= 1'b0;
                             if (meta_v[vw] && meta_d[vw]) st_q <= D_EVICT_PRE;
                             else                          st_q <= D_FILL_ISS;
                         end
                     end else if (l1i_req_valid) begin
                         cur_pa_q <= l1i_req_paddr;
-                        st_q     <= D_L1I_ISS;
+                        st_q     <= D_L1I_RD_TAG;
                     end
                 end
 
@@ -840,15 +912,10 @@ module p55c_l1d
                 end
 
                 D_EVICT_RD: begin
-                    case (cur_way_q)
-                        2'd0: lfb_q[beat_q] <= rd_w0_q;
-                        2'd1: lfb_q[beat_q] <= rd_w1_q;
-                        2'd2: lfb_q[beat_q] <= rd_w2_q;
-                        2'd3: lfb_q[beat_q] <= rd_w3_q;
-                    endcase
                     if (beat_q == 2'd3) begin
-                        beat_q <= 2'd0;
-                        st_q   <= D_EVICT_WR;
+                        beat_q         <= 2'd0;
+                        host_bwr_act_q <= 1'b1;
+                        st_q           <= D_EVICT_WR;
                     end else begin
                         beat_q <= beat_q + 2'd1;
                     end
@@ -857,11 +924,13 @@ module p55c_l1d
                 D_EVICT_WR: begin
                     if (host_rsp.ready) begin
                         if (beat_q == 2'd3) begin
-                            beat_q     <= 2'd0;
+                            beat_q         <= 2'd0;
+                            host_bwr_act_q <= 1'b0;
                             cur_meta_q <= {cur_meta_q[10:8],
                                            cur_meta_q[7:4] & ~cur_way_mask,
                                            cur_meta_q[3:0] & ~cur_way_mask};
-                            st_q       <= D_FILL_ISS;
+                            l1i_wb_q   <= 1'b0;
+                            st_q       <= l1i_wb_q ? D_L1I_ISS : D_FILL_ISS;
                         end else begin
                             beat_q <= beat_q + 2'd1;
                         end
@@ -877,9 +946,6 @@ module p55c_l1d
 
                 D_FILL_WT: begin
                     if (host_rsp.rvalid) begin
-                        logic [1:0] qidx;
-                        qidx        = cur_pa_q[4:3] ^ beat_q;
-                        lfb_q[qidx] <= host_rsp.rdata;
                         if (beat_q == 2'd0) begin
                             fill_ken_n_q <= host_rsp.ken_n;
                             uc_rdata_q   <= host_rsp.rdata;
@@ -929,11 +995,12 @@ module p55c_l1d
                 end
 
                 D_SB_RD_TAG: begin
-                    st_q <= D_SB_TAG;
+                    tb_cmp_tag_q <= sb_head_e.paddr[31:12];
+                    st_q         <= D_SB_TAG;
                 end
 
                 D_SB_TAG: begin
-                    if (|tb_hit_vec) begin
+                    if (!sb_head_e.is_io && (|tb_hit_vec)) begin
                         cur_way_q  <= tb_hit_way;
                         cur_meta_q <= meta_q;
                         st_q       <= D_SB_WR_HIT;
@@ -946,7 +1013,7 @@ module p55c_l1d
                     sb_entry_t e;
                     e = sb_head_e;
                     if (e.is_io || e.uncached || e.lock || cache_disable ||
-                        (!e.smiact_n && e.paddr[31:17] == 15'h0005)) begin
+                        (e.paddr[31:17] == 15'h0005)) begin
                         st_q <= D_SB_UC_WR;
                     end else begin
                         st_q <= D_IDLE;
@@ -960,7 +1027,8 @@ module p55c_l1d
                 end
 
                 D_PTW_RD_TAG: begin
-                    st_q <= D_PTW_TAG;
+                    tb_cmp_tag_q <= cur_pa_q[31:12];
+                    st_q         <= D_PTW_TAG;
                 end
 
                 D_PTW_TAG: begin
@@ -998,6 +1066,25 @@ module p55c_l1d
                     end
                 end
 
+                D_L1I_RD_TAG: begin
+                    tb_cmp_tag_q <= cur_pa_q[31:12];
+                    st_q         <= D_L1I_TAG;
+                end
+
+                D_L1I_TAG: begin
+                    if ((|tb_hit_vec) && meta_d[tb_hit_way]) begin
+                        cur_way_q   <= tb_hit_way;
+                        cur_meta_q  <= meta_q;
+                        evict_set_q <= cur_pa_q[11:5];
+                        evict_tag_q <= cur_pa_q[31:12];
+                        beat_q      <= 2'd0;
+                        l1i_wb_q    <= 1'b1;
+                        st_q        <= D_EVICT_RD;
+                    end else begin
+                        st_q <= D_L1I_ISS;
+                    end
+                end
+
                 D_L1I_ISS: begin
                     if (host_rsp.ready) begin
                         beat_q <= 2'd0;
@@ -1017,7 +1104,8 @@ module p55c_l1d
                 end
 
                 D_SNP_RD_TAG: begin
-                    st_q <= D_SNP_TAG;
+                    tb_cmp_tag_q <= snp_addr_q[31:12];
+                    st_q         <= D_SNP_TAG;
                 end
 
                 D_SNP_TAG: begin
@@ -1048,15 +1136,10 @@ module p55c_l1d
                 end
 
                 D_SNP_RD: begin
-                    case (cur_way_q)
-                        2'd0: lfb_q[beat_q] <= rd_w0_q;
-                        2'd1: lfb_q[beat_q] <= rd_w1_q;
-                        2'd2: lfb_q[beat_q] <= rd_w2_q;
-                        2'd3: lfb_q[beat_q] <= rd_w3_q;
-                    endcase
                     if (beat_q == 2'd3) begin
-                        beat_q <= 2'd0;
-                        st_q   <= D_SNP_WR;
+                        beat_q         <= 2'd0;
+                        host_bwr_act_q <= 1'b1;
+                        st_q           <= D_SNP_WR;
                     end else begin
                         beat_q <= beat_q + 2'd1;
                     end
@@ -1066,6 +1149,7 @@ module p55c_l1d
                     if (host_rsp.ready) begin
                         if (beat_q == 2'd3) begin
                             beat_q          <= 2'd0;
+                            host_bwr_act_q  <= 1'b0;
                             snp_done_q      <= 1'b1;
                             snp_hit_dirty_q <= 1'b1;
                             snp_wb_done_q   <= 1'b1;
@@ -1108,15 +1192,10 @@ module p55c_l1d
                 end
 
                 D_SPEC_EV_RD: begin
-                    case (cur_way_q)
-                        2'd0: lfb_q[beat_q] <= rd_w0_q;
-                        2'd1: lfb_q[beat_q] <= rd_w1_q;
-                        2'd2: lfb_q[beat_q] <= rd_w2_q;
-                        2'd3: lfb_q[beat_q] <= rd_w3_q;
-                    endcase
                     if (beat_q == 2'd3) begin
-                        beat_q <= 2'd0;
-                        st_q   <= D_SPEC_EV_WR;
+                        beat_q         <= 2'd0;
+                        host_bwr_act_q <= 1'b1;
+                        st_q           <= D_SPEC_EV_WR;
                     end else begin
                         beat_q <= beat_q + 2'd1;
                     end
@@ -1125,7 +1204,8 @@ module p55c_l1d
                 D_SPEC_EV_WR: begin
                     if (host_rsp.ready) begin
                         if (beat_q == 2'd3) begin
-                            beat_q <= 2'd0;
+                            beat_q         <= 2'd0;
+                            host_bwr_act_q <= 1'b0;
                             st_q   <= D_SPEC_RD_TAG;
                         end else begin
                             beat_q <= beat_q + 2'd1;
@@ -1166,8 +1246,7 @@ module p55c_l1d
             for (int i = 0; i < 2; i = i + 1) begin
                 sb_q[i]        <= sb_next_e[i];
                 sb_mem_be_q[i] <= sb_next_be[i];
-                sb_idx_eq_q[i] <= sb_next_e[i].valid && !sb_next_e[i].is_io &&
-                                  (m1_latch_c ? sb_eq_new_c[i] : sb_eq_old_c[i]);
+                sb_idx_eq_q[i] <= sb_idx_eq_next_c[i];
             end
         end
     end

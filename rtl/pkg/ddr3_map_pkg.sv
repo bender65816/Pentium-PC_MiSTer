@@ -46,7 +46,7 @@ package ddr3_map_pkg;
     localparam ddr3_rsp_t DDR3_RSP_IDLE = '0;
 
     function automatic logic ddr3_addr_is_forbidden(input logic [28:0] addr);
-        return (addr >= DDR3_ASCAL_FORBIDDEN_LO) && (addr <= DDR3_ASCAL_FORBIDDEN_HI);
+        return (addr[28:20] == DDR3_ASCAL_FORBIDDEN_LO[28:20]);
     endfunction
 
 endpackage

@@ -104,10 +104,14 @@ module tb_superio_wrap
         fdd_blk_i[1].sd_buff_wr   = fdd_sd_buff_wr;
     end
 
+    logic kbc_a20_gate_unused, kbc_a20_we_unused, kbc_rc_pulse_unused;
+
     superio_w83977tf u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
+        .cfg_cpu_freq  (2'd0),
         .rst           (rst),
+        .por_rst       (rst),
         .isa_req       (isa_req),
         .isa_rsp       (isa_rsp),
         .fdd_blk_i     (fdd_blk_i),
@@ -129,7 +133,11 @@ module tb_superio_wrap
         .joy_a0        (joy_a0),
         .joy_a1        (joy_a1),
         .aux_pcm_l     (aux_pcm_l),
-        .aux_pcm_r     (aux_pcm_r)
+        .aux_pcm_r     (aux_pcm_r),
+        .a20_state_i   (kbc_a20_gate_unused),
+        .kbc_a20_gate  (kbc_a20_gate_unused),
+        .kbc_a20_we    (kbc_a20_we_unused),
+        .kbc_rc_pulse  (kbc_rc_pulse_unused)
     );
 
     assign isa_claim        = isa_rsp.claim;

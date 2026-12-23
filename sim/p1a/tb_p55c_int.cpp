@@ -22,6 +22,7 @@ struct MemSys {
     std::vector<uint8_t> ram;
     std::vector<uint8_t> rom;
     uint32_t io_scratch = 0;
+    uint32_t io_fifo_seq = 0;
     uint32_t dma_addr   = 0;
     uint32_t last_post  = 0;
     uint32_t smi_cnt    = 0;
@@ -286,6 +287,8 @@ int main(int argc, char** argv) {
                         sys.nmi_pulse = 3;
                     } else if (port == 0xF4) {
                         sys.io_scratch = wval;
+                    } else if (port == 0xF8) {
+                        sys.io_fifo_seq = wval;
                     }
                 } else {
                     uint32_t rval = 0xFFFFFFFFu;
@@ -297,6 +300,8 @@ int main(int argc, char** argv) {
                         rval = (uint32_t)(sys.read64(sys.dma_addr & ~7u) >> ((sys.dma_addr & 4u) * 8));
                     } else if (port == 0xF4) {
                         rval = sys.io_scratch;
+                    } else if (port == 0xF8) {
+                        rval = sys.io_fifo_seq++;
                     }
                     prd.active      = true;
                     prd.is_io       = true;

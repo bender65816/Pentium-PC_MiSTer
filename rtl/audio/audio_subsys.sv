@@ -10,7 +10,10 @@
 
 module audio_subsys
     import isa_pkg::*, aud_sdram_pkg::*;
-(
+#(
+    parameter bit ENABLE_AWE32 = 1'b1,
+    parameter bit ENABLE_GUS   = 1'b0
+) (
     input  logic           clk_cpu,
     input  logic           pci_ce,
     input  logic           clk_aud,
@@ -42,18 +45,35 @@ module audio_subsys
     // ------------------------------------------------------------------------
     logic rst_aud_meta1, rst_aud_meta2;
     logic rst_sdr_meta1, rst_sdr_meta2;
-    logic en_awe_cpu, en_gus_cpu;
-    logic en_awe_meta1, en_awe_meta2;
+    logic en_sb_cpu, en_emu_cpu, en_gus_cpu;
+    logic en_sb_meta1, en_sb_meta2;
+    logic en_emu_meta1, en_emu_meta2;
     logic en_gus_meta1, en_gus_meta2;
 
-    assign en_awe_cpu = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
-    assign en_gus_cpu = (aud_mode == AUD_GUS)   || (aud_mode == AUD_BOTH);
+    always_comb begin
+        en_sb_cpu  = 1'b0;
+        en_emu_cpu = 1'b0;
+        en_gus_cpu = 1'b0;
+        if (ENABLE_AWE32 && ENABLE_GUS) begin
+            en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
+            en_emu_cpu = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
+            en_gus_cpu = (aud_mode == AUD_GUS)   || (aud_mode == AUD_BOTH);
+        end else if (ENABLE_AWE32) begin
+            en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_GUS);
+            en_emu_cpu = (aud_mode == AUD_AWE32);
+        end else if (ENABLE_GUS) begin
+            en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
+            en_gus_cpu = (aud_mode == AUD_AWE32) || (aud_mode == AUD_GUS);
+        end
+    end
 
     always_ff @(posedge clk_aud) begin
         rst_aud_meta1 <= rst;
         rst_aud_meta2 <= rst_aud_meta1;
-        en_awe_meta1  <= en_awe_cpu;
-        en_awe_meta2  <= en_awe_meta1;
+        en_sb_meta1   <= en_sb_cpu;
+        en_sb_meta2   <= en_sb_meta1;
+        en_emu_meta1  <= en_emu_cpu;
+        en_emu_meta2  <= en_emu_meta1;
         en_gus_meta1  <= en_gus_cpu;
         en_gus_meta2  <= en_gus_meta1;
     end
@@ -63,9 +83,10 @@ module audio_subsys
         rst_sdr_meta2 <= rst_sdr_meta1;
     end
 
-    wire rst_aud   = rst_aud_meta2;
-    wire rst_sdram = rst_sdr_meta2;
-    wire en_awe_aud = en_awe_meta2;
+    wire rst_aud    = rst_aud_meta2;
+    wire rst_sdram  = rst_sdr_meta2;
+    wire en_sb_aud  = en_sb_meta2;
+    wire en_emu_aud = en_emu_meta2;
     wire en_gus_aud = en_gus_meta2;
 
     // ------------------------------------------------------------------------
@@ -110,34 +131,75 @@ module audio_subsys
     // ------------------------------------------------------------------------
     logic        pnp_claim;
     logic [7:0]  pnp_rdata;
-    logic        ldn0_active, ldn2_active;
-    logic [15:0] sb_base, opl_base, emu_base0, emu_base1, emu_base2;
+    logic        pnp_ldn0_active, pnp_ldn2_active;
+    logic [15:0] pnp_sb_base, pnp_opl_base, emu_base0, emu_base1, emu_base2;
     logic [3:0]  pnp_irq;
     logic [2:0]  pnp_dma8, pnp_dma16;
+    logic        pnp_irq_ovr, pnp_dma8_ovr, pnp_dma16_ovr;
 
-    sb16_awe_pnp u_pnp (
-        .clk_cpu     (clk_cpu),
-        .pci_ce      (pci_ce),
-        .rst         (rst),
-        .en_awe      (en_awe_cpu),
-        .ior         (isa_req.ior),
-        .iow         (isa_req.iow),
-        .aen         (isa_req.aen),
-        .addr        (isa_req.addr[15:0]),
-        .wdata       (isa_w16[7:0]),
-        .claim       (pnp_claim),
-        .rdata       (pnp_rdata),
-        .ldn0_active (ldn0_active),
-        .sb_base     (sb_base),
-        .opl_base    (opl_base),
-        .pnp_irq     (pnp_irq),
-        .pnp_dma8    (pnp_dma8),
-        .pnp_dma16   (pnp_dma16),
-        .ldn2_active (ldn2_active),
-        .emu_base0   (emu_base0),
-        .emu_base1   (emu_base1),
-        .emu_base2   (emu_base2)
-    );
+    generate
+        if (ENABLE_AWE32) begin : gen_pnp
+            sb16_awe_pnp u_pnp (
+                .clk_cpu       (clk_cpu),
+                .pci_ce        (pci_ce),
+                .rst           (rst),
+                .en_awe        (en_emu_cpu),
+                .ior           (isa_req.ior),
+                .iow           (isa_req.iow),
+                .aen           (isa_req.aen),
+                .addr          (isa_req.addr[15:0]),
+                .wdata         (isa_w16[7:0]),
+                .claim         (pnp_claim),
+                .rdata         (pnp_rdata),
+                .ldn0_active   (pnp_ldn0_active),
+                .sb_base       (pnp_sb_base),
+                .opl_base      (pnp_opl_base),
+                .pnp_irq       (pnp_irq),
+                .pnp_irq_ovr   (pnp_irq_ovr),
+                .pnp_dma8      (pnp_dma8),
+                .pnp_dma8_ovr  (pnp_dma8_ovr),
+                .pnp_dma16     (pnp_dma16),
+                .pnp_dma16_ovr (pnp_dma16_ovr),
+                .ldn2_active   (pnp_ldn2_active),
+                .emu_base0     (emu_base0),
+                .emu_base1     (emu_base1),
+                .emu_base2     (emu_base2)
+            );
+        end else begin : gen_no_pnp
+            assign pnp_claim       = 1'b0;
+            assign pnp_rdata       = 8'h00;
+            assign pnp_ldn0_active = 1'b0;
+            assign pnp_sb_base     = 16'h0220;
+            assign pnp_opl_base    = 16'h0388;
+            assign pnp_irq         = 4'd5;
+            assign pnp_irq_ovr     = 1'b0;
+            assign pnp_dma8        = 3'd1;
+            assign pnp_dma8_ovr    = 1'b0;
+            assign pnp_dma16       = 3'd5;
+            assign pnp_dma16_ovr   = 1'b0;
+            assign pnp_ldn2_active = 1'b0;
+            assign emu_base0       = 16'h0620;
+            assign emu_base1       = 16'h0A20;
+            assign emu_base2       = 16'h0E20;
+        end
+    endgenerate
+
+    wire        ldn0_active = en_emu_cpu ? pnp_ldn0_active : en_sb_cpu;
+    wire        ldn2_active = en_emu_cpu && pnp_ldn2_active;
+    wire [15:0] sb_base     = en_emu_cpu ? pnp_sb_base  : 16'h0220;
+    wire [15:0] opl_base    = en_emu_cpu ? pnp_opl_base : 16'h0388;
+
+    logic [15:0] emu_b0_r_q, emu_b0_p2_q;
+    logic [15:0] emu_b1_r_q, emu_b1_p2_q;
+    logic [15:0] emu_b2_r_q, emu_b2_p2_q;
+    always_ff @(posedge clk_cpu) begin
+        emu_b0_r_q  <= emu_base0;
+        emu_b0_p2_q <= emu_base0 + 16'd2;
+        emu_b1_r_q  <= emu_base1;
+        emu_b1_p2_q <= emu_base1 + 16'd2;
+        emu_b2_r_q  <= emu_base2;
+        emu_b2_p2_q <= emu_base2 + 16'd2;
+    end
 
     // ------------------------------------------------------------------------
     // ISA Address Decode (clk_cpu domain) -> Target Selection
@@ -183,17 +245,17 @@ module audio_subsys
                     end
                     default: ;
                 endcase
-            end else if (ldn2_active && (a == emu_base0)) begin
+            end else if (ldn2_active && (a == emu_b0_r_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd0; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == (emu_base0 + 16'd2))) begin
+            end else if (ldn2_active && (a == emu_b0_p2_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd1; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_base1)) begin
+            end else if (ldn2_active && (a == emu_b1_r_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd2; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == (emu_base1 + 16'd2))) begin
+            end else if (ldn2_active && (a == emu_b1_p2_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd3; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_base2)) begin
+            end else if (ldn2_active && (a == emu_b2_r_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd4; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == (emu_base2 + 16'd2))) begin
+            end else if (ldn2_active && (a == emu_b2_p2_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd5; dec_16port = 1'b1;
             end else if (en_gus_cpu && (a[15:4] == 12'h024)) begin
                 dec_tgt = TGT_GF1; dec_sub = {1'b0, a[3:0]};
@@ -319,6 +381,10 @@ module audio_subsys
     logic        gf1_irq_meta1, gf1_irq_meta2;
     logic        mfben_meta1, mfben_meta2;
 
+    wire [3:0] eff_sb_irq   = (en_emu_cpu && pnp_irq_ovr)   ? pnp_irq   : sb_irq_num_meta2;
+    wire [2:0] eff_sb_dma8  = (en_emu_cpu && pnp_dma8_ovr)  ? pnp_dma8  : sb_dma8_ch_meta2;
+    wire [2:0] eff_sb_dma16 = (en_emu_cpu && pnp_dma16_ovr) ? pnp_dma16 : sb_dma16_ch_meta2;
+
     always_ff @(posedge clk_cpu) begin
         aud_dma_req_meta1 <= aud_dma_req;
         aud_dma_req_meta2 <= aud_dma_req_meta1;
@@ -339,14 +405,14 @@ module audio_subsys
             for (int k = 0; k < 3; k++) dma_wdata_cpu_q[k] <= 16'd0;
         end else if (pci_ce) begin
             // Capture 8237A DMA acknowledges with zero wait states
-            if (ldn0_active && isa_req.dack[sb_dma8_ch_meta2] && (isa_req.iow || isa_req.ior) &&
+            if (ldn0_active && (eff_sb_dma8 != 3'd4) && isa_req.dack[eff_sb_dma8] && (isa_req.iow || isa_req.ior) &&
                 (dma_req_tog_cpu_q[0] == dma_ack_meta2[0])) begin
                 dma_req_tog_cpu_q[0] <= ~dma_req_tog_cpu_q[0];
                 dma_wdata_cpu_q[0]   <= {8'h00, isa_w16[7:0]};
                 dma_tc_cpu_q[0]      <= isa_req.tc;
             end
-            if (ldn0_active && isa_req.dack[sb_dma16_ch_meta2] && (isa_req.iow || isa_req.ior) &&
-                (sb_dma16_ch_meta2 != sb_dma8_ch_meta2) &&
+            if (ldn0_active && (eff_sb_dma16 != 3'd4) && isa_req.dack[eff_sb_dma16] && (isa_req.iow || isa_req.ior) &&
+                (eff_sb_dma16 != eff_sb_dma8) &&
                 (dma_req_tog_cpu_q[1] == dma_ack_meta2[1])) begin
                 dma_req_tog_cpu_q[1] <= ~dma_req_tog_cpu_q[1];
                 dma_wdata_cpu_q[1]   <= isa_req.wdata[15:0];
@@ -368,26 +434,38 @@ module audio_subsys
         isa_rsp = isa_rsp_idle();
 
         // Interrupts (gated by aud_mode)
-        if (en_awe_cpu && ldn0_active && sb_irq_meta2) begin
-            isa_rsp.irq[sb_irq_num_meta2] = 1'b1;
+        if (en_sb_cpu && ldn0_active && (eff_sb_irq != 4'd0) && sb_irq_meta2) begin
+            isa_rsp.irq[eff_sb_irq] = 1'b1;
         end
         if (en_gus_cpu && gf1_irq_meta2) begin
             isa_rsp.irq[gf1_irq_num_meta2] = 1'b1;
         end
 
         // DMA Requests (asserted only when channel toggle bridge is idle)
-        if (en_awe_cpu && ldn0_active && aud_dma_req_meta2[0] && (dma_req_tog_cpu_q[0] == dma_ack_meta2[0])) begin
-            isa_rsp.drq[sb_dma8_ch_meta2] = 1'b1;
+        if (en_sb_cpu && ldn0_active && (eff_sb_dma8 != 3'd4) && aud_dma_req_meta2[0] &&
+            (dma_req_tog_cpu_q[0] == dma_ack_meta2[0])) begin
+            isa_rsp.drq[eff_sb_dma8] = 1'b1;
         end
-        if (en_awe_cpu && ldn0_active && aud_dma_req_meta2[1] && (dma_req_tog_cpu_q[1] == dma_ack_meta2[1])) begin
-            isa_rsp.drq[sb_dma16_ch_meta2] = 1'b1;
+        if (en_sb_cpu && ldn0_active && (eff_sb_dma16 != 3'd4) && aud_dma_req_meta2[1] &&
+            (dma_req_tog_cpu_q[1] == dma_ack_meta2[1])) begin
+            isa_rsp.drq[eff_sb_dma16] = 1'b1;
         end
         if (en_gus_cpu && aud_dma_req_meta2[2] && (dma_req_tog_cpu_q[2] == dma_ack_meta2[2])) begin
             isa_rsp.drq[gf1_dma_ch_meta2] = 1'b1;
         end
 
-        // I/O & DMA Read Responses
-        if (pnp_claim) begin
+        // I/O & DMA Read Responses (DMA branch isolated from I/O decode cones)
+        if (isa_req.aen) begin
+            if (ldn0_active && (eff_sb_dma8 != 3'd4) && isa_req.dack[eff_sb_dma8] && isa_req.ior) begin
+                isa_rsp.claim   = 1'b1;
+                isa_rsp.iochrdy = 1'b1;
+                isa_rsp.rdata   = {4{sb_dma8_rdata_aud}};
+            end else if (en_gus_cpu && isa_req.dack[gf1_dma_ch_meta2] && isa_req.ior) begin
+                isa_rsp.claim   = 1'b1;
+                isa_rsp.iochrdy = 1'b1;
+                isa_rsp.rdata   = {gf1_dma_rdata_aud, gf1_dma_rdata_aud};
+            end
+        end else if (pnp_claim) begin
             isa_rsp.claim   = 1'b1;
             isa_rsp.iochrdy = 1'b1;
             isa_rsp.rdata   = {4{pnp_rdata}};
@@ -398,18 +476,10 @@ module audio_subsys
         end else if (dec_tgt != TGT_NONE) begin
             isa_rsp.claim   = 1'b1;
             isa_rsp.iochrdy = 1'b0;
-        end else if (ldn0_active && isa_req.dack[sb_dma8_ch_meta2] && isa_req.ior) begin
-            isa_rsp.claim   = 1'b1;
-            isa_rsp.iochrdy = 1'b1;
-            isa_rsp.rdata   = {4{sb_dma8_rdata_aud}};
-        end else if (en_gus_cpu && isa_req.dack[gf1_dma_ch_meta2] && isa_req.ior) begin
-            isa_rsp.claim   = 1'b1;
-            isa_rsp.iochrdy = 1'b1;
-            isa_rsp.rdata   = {gf1_dma_rdata_aud, gf1_dma_rdata_aud};
         end
     end
 
-    assign awe_mfben = en_awe_cpu && mfben_meta2;
+    assign awe_mfben = en_emu_cpu && mfben_meta2;
 
     // ------------------------------------------------------------------------
     // clk_aud Domain: Submodule Wiring & CDC Dispatch
@@ -640,7 +710,7 @@ module audio_subsys
     sb16_dsp u_sb16 (
         .clk_aud      (clk_aud),
         .rst_aud      (rst_aud),
-        .en_awe       (en_awe_aud),
+        .en_awe       (en_sb_aud),
         .reg_rd       (sb_reg_rd),
         .reg_wr       (sb_reg_wr),
         .reg_off      (io_sub_cpu_q[3:0]),
@@ -678,7 +748,7 @@ module audio_subsys
     ymf262_opl3 u_opl3 (
         .clk_aud   (clk_aud),
         .rst_aud   (rst_aud),
-        .en_awe    (en_awe_aud),
+        .en_awe    (en_sb_aud),
         .reg_rd    (opl_reg_rd),
         .reg_wr    (opl_reg_wr),
         .port_off  (io_sub_cpu_q[1:0]),
@@ -694,89 +764,133 @@ module audio_subsys
     logic               fm_passthrough_active;
     logic signed [23:0] emu_pcm_l, emu_pcm_r;
 
-    emu8000 u_emu8000 (
-        .clk_aud               (clk_aud),
-        .rst_aud               (rst_aud),
-        .en_awe                (en_awe_aud),
-        .slot_idx              (slot_idx),
-        .slot_sub              (slot_sub),
-        .frame_end             (frame_end),
-        .reg_req               (emu_reg_req),
-        .reg_wr                (io_wr_cpu_q),
-        .port_sel              (io_sub_cpu_q[2:0]),
-        .reg_wdata             (io_wdata_cpu_q),
-        .reg_ready             (emu_reg_ready),
-        .reg_rdata             (emu_reg_rdata),
-        .opl3_l                (opl3_l),
-        .opl3_r                (opl3_r),
-        .fm_passthrough_active (fm_passthrough_active),
-        .v_sdram_valid         (emu_v_valid),
-        .v_sdram_addr0         (emu_v_a0),
-        .v_sdram_addr1         (emu_v_a1),
-        .v_sdram_addr2         (emu_v_a2),
-        .v_sdram_addr3         (emu_v_a3),
-        .v_sdram_rvalid        (emu_v_rvalid),
-        .v_sdram_rdata0        (emu_v_d0),
-        .v_sdram_rdata1        (emu_v_d1),
-        .v_sdram_rdata2        (emu_v_d2),
-        .v_sdram_rdata3        (emu_v_d3),
-        .fx_op0_valid          (fx_op0_valid),
-        .fx_op0_we             (fx_op0_we),
-        .fx_op0_addr           (fx_op0_addr),
-        .fx_op0_wdata          (fx_op0_wdata),
-        .fx_op1_valid          (fx_op1_valid),
-        .fx_op1_we             (fx_op1_we),
-        .fx_op1_addr           (fx_op1_addr),
-        .fx_op1_wdata          (fx_op1_wdata),
-        .fx_done               (fx_done),
-        .fx_rdata0             (fx_rdata0),
-        .fx_rdata1             (fx_rdata1),
-        .sm_sdram_req          (emu_sm_req),
-        .sm_sdram_rsp          (emu_sm_rsp),
-        .pcm_l                 (emu_pcm_l),
-        .pcm_r                 (emu_pcm_r)
-    );
+    generate
+        if (ENABLE_AWE32) begin : gen_emu8000
+            emu8000 u_emu8000 (
+                .clk_aud               (clk_aud),
+                .rst_aud               (rst_aud),
+                .en_awe                (en_emu_aud),
+                .slot_idx              (slot_idx),
+                .slot_sub              (slot_sub),
+                .frame_end             (frame_end),
+                .reg_req               (emu_reg_req),
+                .reg_wr                (io_wr_cpu_q),
+                .port_sel              (io_sub_cpu_q[2:0]),
+                .reg_wdata             (io_wdata_cpu_q),
+                .reg_ready             (emu_reg_ready),
+                .reg_rdata             (emu_reg_rdata),
+                .opl3_l                (opl3_l),
+                .opl3_r                (opl3_r),
+                .fm_passthrough_active (fm_passthrough_active),
+                .v_sdram_valid         (emu_v_valid),
+                .v_sdram_addr0         (emu_v_a0),
+                .v_sdram_addr1         (emu_v_a1),
+                .v_sdram_addr2         (emu_v_a2),
+                .v_sdram_addr3         (emu_v_a3),
+                .v_sdram_rvalid        (emu_v_rvalid),
+                .v_sdram_rdata0        (emu_v_d0),
+                .v_sdram_rdata1        (emu_v_d1),
+                .v_sdram_rdata2        (emu_v_d2),
+                .v_sdram_rdata3        (emu_v_d3),
+                .fx_op0_valid          (fx_op0_valid),
+                .fx_op0_we             (fx_op0_we),
+                .fx_op0_addr           (fx_op0_addr),
+                .fx_op0_wdata          (fx_op0_wdata),
+                .fx_op1_valid          (fx_op1_valid),
+                .fx_op1_we             (fx_op1_we),
+                .fx_op1_addr           (fx_op1_addr),
+                .fx_op1_wdata          (fx_op1_wdata),
+                .fx_done               (fx_done),
+                .fx_rdata0             (fx_rdata0),
+                .fx_rdata1             (fx_rdata1),
+                .sm_sdram_req          (emu_sm_req),
+                .sm_sdram_rsp          (emu_sm_rsp),
+                .pcm_l                 (emu_pcm_l),
+                .pcm_r                 (emu_pcm_r)
+            );
+        end else begin : gen_no_emu8000
+            assign emu_reg_ready         = 1'b1;
+            assign emu_reg_rdata         = 16'hFFFF;
+            assign fm_passthrough_active = 1'b0;
+            assign emu_v_valid           = 1'b0;
+            assign emu_v_a0              = 26'd0;
+            assign emu_v_a1              = 26'd0;
+            assign emu_v_a2              = 26'd0;
+            assign emu_v_a3              = 26'd0;
+            assign fx_op0_valid          = 1'b0;
+            assign fx_op0_we             = 1'b0;
+            assign fx_op0_addr           = 26'd0;
+            assign fx_op0_wdata          = 16'd0;
+            assign fx_op1_valid          = 1'b0;
+            assign fx_op1_we             = 1'b0;
+            assign fx_op1_addr           = 26'd0;
+            assign fx_op1_wdata          = 16'd0;
+            assign emu_sm_req            = AUD_SDRAM_REQ_IDLE;
+            assign emu_pcm_l             = 24'sd0;
+            assign emu_pcm_r             = 24'sd0;
+        end
+    endgenerate
 
     // ------------------------------------------------------------------------
     // Submodule 5: Gravis UltraSound Classic (ICS GF1)
     // ------------------------------------------------------------------------
     logic signed [23:0] gf1_pcm_l, gf1_pcm_r;
 
-    gus_gf1 u_gf1 (
-        .clk_aud        (clk_aud),
-        .rst_aud        (rst_aud),
-        .en_gus         (en_gus_aud),
-        .slot_idx       (slot_idx),
-        .slot_sub       (slot_sub),
-        .reg_req        (gf1_reg_req),
-        .reg_wr         (io_wr_cpu_q),
-        .port_hi        (io_sub_cpu_q[4]),
-        .port_off       (io_sub_cpu_q[3:0]),
-        .is_16bit       (io_is16_cpu_q),
-        .reg_wdata      (io_wdata_cpu_q),
-        .reg_ready      (gf1_reg_ready),
-        .reg_rdata      (gf1_reg_rdata),
-        .dma_req        (aud_dma_req[2]),
-        .dma_is_read    (gf1_dma_is_rd_aud),
-        .dma_is_16bit   (gf1_dma_is16_aud),
-        .dma_rdata      (gf1_dma_rdata_aud),
-        .dma_ack        (dma_ack_pulse[2]),
-        .dma_tc         (dma_tc_cpu_q[2]),
-        .dma_wdata      (dma_wdata_cpu_q[2]),
-        .irq_pending    (gf1_irq_pend_aud),
-        .irq_num        (gf1_irq_num_aud),
-        .dma_ch         (gf1_dma_ch_aud),
-        .v_sdram_valid  (gf1_v_valid),
-        .v_sdram_addr0  (gf1_v_a0),
-        .v_sdram_addr1  (gf1_v_a1),
-        .v_sdram_rvalid (gf1_v_rvalid),
-        .v_sdram_rdata0 (gf1_v_d0),
-        .v_sdram_rdata1 (gf1_v_d1),
-        .dram_sdram_req (gf1_dram_req),
-        .dram_sdram_rsp (gf1_dram_rsp),
-        .pcm_l          (gf1_pcm_l),
-        .pcm_r          (gf1_pcm_r)
-    );
+    generate
+        if (ENABLE_GUS) begin : gen_gf1
+            gus_gf1 u_gf1 (
+                .clk_aud        (clk_aud),
+                .rst_aud        (rst_aud),
+                .en_gus         (en_gus_aud),
+                .slot_idx       (slot_idx),
+                .slot_sub       (slot_sub),
+                .reg_req        (gf1_reg_req),
+                .reg_wr         (io_wr_cpu_q),
+                .port_hi        (io_sub_cpu_q[4]),
+                .port_off       (io_sub_cpu_q[3:0]),
+                .is_16bit       (io_is16_cpu_q),
+                .reg_wdata      (io_wdata_cpu_q),
+                .reg_ready      (gf1_reg_ready),
+                .reg_rdata      (gf1_reg_rdata),
+                .dma_req        (aud_dma_req[2]),
+                .dma_is_read    (gf1_dma_is_rd_aud),
+                .dma_is_16bit   (gf1_dma_is16_aud),
+                .dma_rdata      (gf1_dma_rdata_aud),
+                .dma_ack        (dma_ack_pulse[2]),
+                .dma_tc         (dma_tc_cpu_q[2]),
+                .dma_wdata      (dma_wdata_cpu_q[2]),
+                .irq_pending    (gf1_irq_pend_aud),
+                .irq_num        (gf1_irq_num_aud),
+                .dma_ch         (gf1_dma_ch_aud),
+                .v_sdram_valid  (gf1_v_valid),
+                .v_sdram_addr0  (gf1_v_a0),
+                .v_sdram_addr1  (gf1_v_a1),
+                .v_sdram_rvalid (gf1_v_rvalid),
+                .v_sdram_rdata0 (gf1_v_d0),
+                .v_sdram_rdata1 (gf1_v_d1),
+                .dram_sdram_req (gf1_dram_req),
+                .dram_sdram_rsp (gf1_dram_rsp),
+                .pcm_l          (gf1_pcm_l),
+                .pcm_r          (gf1_pcm_r)
+            );
+        end else begin : gen_no_gf1
+            assign gf1_reg_ready     = 1'b1;
+            assign gf1_reg_rdata     = 16'hFFFF;
+            assign aud_dma_req[2]    = 1'b0;
+            assign gf1_dma_is_rd_aud = 1'b0;
+            assign gf1_dma_is16_aud  = 1'b0;
+            assign gf1_dma_rdata_aud = 16'd0;
+            assign gf1_irq_pend_aud  = 1'b0;
+            assign gf1_irq_num_aud   = 4'd0;
+            assign gf1_dma_ch_aud    = 3'd0;
+            assign gf1_v_valid       = 1'b0;
+            assign gf1_v_a0          = 26'd0;
+            assign gf1_v_a1          = 26'd0;
+            assign gf1_dram_req      = AUD_SDRAM_REQ_IDLE;
+            assign gf1_pcm_l         = 24'sd0;
+            assign gf1_pcm_r         = 24'sd0;
+        end
+    endgenerate
 
     // ------------------------------------------------------------------------
     // 24-Bit Signed Stereo 44.1 kHz Master Mixer (0 DSPs via 5-bit shift-add)
@@ -815,14 +929,14 @@ module audio_subsys
                 fm_l24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_l, mix_midi_l);
                 fm_r24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_r, mix_midi_r);
 
-                mix_l = (en_awe_aud ? ({{2{sb_l24[23]}}, sb_l24} +
-                                       {{2{fm_l24[23]}}, fm_l24} +
-                                       {{2{emu_pcm_l[23]}}, emu_pcm_l}) : 26'sd0) +
+                mix_l = (en_sb_aud  ? ({{2{sb_l24[23]}}, sb_l24} +
+                                       {{2{fm_l24[23]}}, fm_l24}) : 26'sd0) +
+                        (en_emu_aud ? {{2{emu_pcm_l[23]}}, emu_pcm_l} : 26'sd0) +
                         (en_gus_aud ? {{2{gf1_pcm_l[23]}}, gf1_pcm_l} : 26'sd0);
 
-                mix_r = (en_awe_aud ? ({{2{sb_r24[23]}}, sb_r24} +
-                                       {{2{fm_r24[23]}}, fm_r24} +
-                                       {{2{emu_pcm_r[23]}}, emu_pcm_r}) : 26'sd0) +
+                mix_r = (en_sb_aud  ? ({{2{sb_r24[23]}}, sb_r24} +
+                                       {{2{fm_r24[23]}}, fm_r24}) : 26'sd0) +
+                        (en_emu_aud ? {{2{emu_pcm_r[23]}}, emu_pcm_r} : 26'sd0) +
                         (en_gus_aud ? {{2{gf1_pcm_r[23]}}, gf1_pcm_r} : 26'sd0);
 
                 if (mix_l > 26'sd8388607)       pcm_l_out_q <= 24'sd8388607;

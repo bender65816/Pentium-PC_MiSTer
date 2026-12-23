@@ -441,6 +441,7 @@ module fpu_trans
     logic [14:0] rsh_e_c, small_exp_c;
     logic [5:0]  x16_c, kt_c;
     logic [4:0]  k_mag_next_c, k_mag_q, small_top5_c;
+    logic        opa_ge_16379_q;
     logic        small_zero_c;
 
     always_comb begin
@@ -596,7 +597,7 @@ module fpu_trans
                                     rom_addr_q <= ROM_HALF; sgn_q <= 1'b1; flag_q <= 1'b1; st_q <= S_DONE_ROM;
                                 end else begin
                                     exc_q.de <= (ca_q == CLS_DENORM); exc_q.pe <= 1'b1;
-                                    if (opa[78:64] < 15'd16379) begin
+                                    if (!opa_ge_16379_q) begin
                                         flag_q <= 1'b0; pc_q <= 8'd79; st_q <= S_INIT_W1;
                                     end else begin
                                         logic [7:0] k_idx;
@@ -985,7 +986,7 @@ module fpu_trans
                             end
                         end
                         4'd4: begin
-                            if (opa[78:64] < 15'd16379) begin
+                            if (!opa_ge_16379_q) begin
                                 flag_q <= 1'b0; pc_q <= pc_q + 8'd1; st_q <= S_FETCH;
                             end else begin
                                 flag_q <= 1'b1; dyn_rom_q <= ROM_ATANT_BASE + {3'd0, k_mag_q};
@@ -1248,7 +1249,7 @@ module fpu_trans
             S_DISPATCH: begin
                 if ((op_q <= TOP_FPREM1) && any_nan_q) begin
                     t_opa_nan = 1'b1;
-                end else if (op_q == TOP_F2XM1 && !(ca_q == CLS_ZERO || ca_q == CLS_INF || a_one_q || opa[78:64] < 15'd16379)) begin
+                end else if (op_q == TOP_F2XM1 && !(ca_q == CLS_ZERO || ca_q == CLS_INF || a_one_q || !opa_ge_16379_q)) begin
                     t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
                     pack_exp = small_exp_c; pack_sgn = opa[79];
                 end else if ((op_q == TOP_FPREM || op_q == TOP_FPREM1) && !(ca_q == CLS_INF || cb_q == CLS_ZERO || ca_q == CLS_ZERO || cb_q == CLS_INF)) begin
@@ -1349,7 +1350,7 @@ module fpu_trans
                         pack_sgn     = opb[79] ^ cos_s;
                         pack_exp     = opb[78:64];
                     end
-                end else if (u_arg[3:0] == 4'd4 && opa[78:64] >= 15'd16379) begin
+                end else if (u_arg[3:0] == 4'd4 && opa_ge_16379_q) begin
                     t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
                     pack_exp     = small_exp_c - 15'd3; pack_sgn = 1'b0;
                 end else if (u_arg[3:0] == 4'd5) begin
@@ -1467,7 +1468,10 @@ module fpu_trans
     // Reset-free datapath register updates
     always_ff @(posedge clk_cpu) begin
         div_q <= div_next;
-        if ((st_q == S_PREP) || (st_q == S_SPEC_RD)) k_mag_q <= k_mag_next_c;
+        if ((st_q == S_PREP) || (st_q == S_SPEC_RD && sub_step_q == 2'd0)) begin
+            k_mag_q        <= k_mag_next_c;
+            opa_ge_16379_q <= (km_src_c[78:64] >= 15'd16379);
+        end
 
         case (sh_hi_op)
             3'd1: sh_q[193:64] <= 130'd0;

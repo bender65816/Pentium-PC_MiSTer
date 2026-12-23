@@ -43,6 +43,11 @@ struct SdramModel {
     int  read_count    = 0;
 
     SdramModel() : mem(MAX_WORDS, 0) {
+        // Pre-fill EMU8000 16K-word FX delay tank (0x1000000..0x1003FFF) with
+        // non-zero garbage to model uninitialized power-on external SDRAM.
+        for (uint32_t i = 0; i < 0x4000; ++i) {
+            mem[0x1000000u + i] = (i & 1u) ? 0x7FFFu : 0xDEADu;
+        }
         for (int b = 0; b < 4; ++b) { open_row[b] = 0; row_open[b] = false; }
         cl_pipe[0] = cl_pipe[1] = 0;
         cl_valid[0] = cl_valid[1] = false;
@@ -613,21 +618,96 @@ int main(int argc, char** argv) {
     tb.io_write8(0x279, 0x03); tb.io_write8(0xA79, 0x00);
     tb.io_write8(0x279, 0x01); // Serial Isolation
     uint64_t serial_lo = 0;
+    uint8_t  serial_csum = 0;
+    uint8_t  exp_csum = 0x6A;
     for (int bit = 0; bit < 72; ++bit) {
-        uint8_t b0 = tb.io_read8(0x20B);
-        uint8_t b1 = tb.io_read8(0x20B);
-        if (b0 == 0x55 && b1 == 0xAA && bit < 64) serial_lo |= (1ULL << bit);
+        bool c0 = false, c1 = false;
+        uint8_t b0 = tb.io_read8(0x20B, &c0);
+        uint8_t b1 = tb.io_read8(0x20B, &c1);
+        uint8_t bit_val = (b0 == 0x55 && b1 == 0xAA) ? 1 : 0;
+        if (bit_val) {
+            CHECK(c0 && c1, "PnP 1-bit must claim ISA bus during isolation");
+        } else {
+            CHECK(!c0 && !c1, "PnP 0-bit must float open-bus (claim=0) during isolation");
+        }
+        if (bit < 64) {
+            if (bit_val) serial_lo |= (1ULL << bit);
+            exp_csum = (uint8_t)(((((exp_csum ^ (exp_csum >> 1)) & 1) ^ bit_val) << 7) | (exp_csum >> 1));
+        } else {
+            if (bit_val) serial_csum |= (uint8_t)(1U << (bit - 64));
+        }
     }
     uint32_t vendor_prod = (uint32_t)(serial_lo & 0xFFFFFFFFULL);
     CHECK(vendor_prod == 0x44008C0E, "ISA PnP Serial ID mismatch: 0x%08X", vendor_prod);
-    // Assign CSN 1, read Resource ROM header & LDN 0/2 tags, then Wait-For-Key
+    CHECK(serial_csum == exp_csum, "ISA PnP Serial LFSR checksum mismatch: got 0x%02X expected 0x%02X",
+          serial_csum, exp_csum);
+
+    // Assign CSN 1; Resource Data (0x04) must immediately start at PnP Version tag (0x0A 0x10 0x10)
     tb.io_write8(0x279, 0x06); tb.io_write8(0xA79, 0x01);
     tb.io_write8(0x279, 0x04);
-    uint8_t res0 = tb.io_read8(0x20B);
-    uint8_t res1 = tb.io_read8(0x20B);
-    CHECK(res0 == 0x0E && res1 == 0x8C, "PnP Resource ROM header mismatch: %02X %02X", res0, res1);
+    uint8_t ver_tag = tb.io_read8(0x20B);
+    uint8_t ver_bcd = tb.io_read8(0x20B);
+    CHECK(ver_tag == 0x0A && ver_bcd == 0x10,
+          "PnP Resource Data after Set CSN must start at tag 0x0A 0x10, got %02X %02X", ver_tag, ver_bcd);
+
+    // Wake[0] must put CSN 1 to sleep (no response on 0x01), then Wake[1] resets Resource Data to tag 0x0A
+    tb.io_write8(0x279, 0x03); tb.io_write8(0xA79, 0x00);
+    tb.io_write8(0x279, 0x01);
+    bool c_sleep = true;
+    tb.io_read8(0x20B, &c_sleep);
+    CHECK(!c_sleep, "Assigned CSN 1 card must sleep on Wake[0]");
+
+    tb.io_write8(0x279, 0x03); tb.io_write8(0xA79, 0x01);
+    tb.io_write8(0x279, 0x04);
+    std::vector<uint8_t> res_bytes;
+    uint8_t res_sum = 0;
+    while (res_bytes.size() < 128) {
+        uint8_t b = tb.io_read8(0x20B);
+        res_bytes.push_back(b);
+        res_sum = (uint8_t)(res_sum + b);
+        if (b == 0x79) {
+            uint8_t csum_b = tb.io_read8(0x20B);
+            res_bytes.push_back(csum_b);
+            res_sum = (uint8_t)(res_sum + csum_b);
+            break;
+        }
+    }
+    CHECK(res_bytes.size() == 95 && res_bytes[0] == 0x0A && res_bytes[93] == 0x79,
+          "PnP Resource Data stream length/end-tag mismatch (len=%zu)", res_bytes.size());
+    CHECK(res_sum == 0x00, "PnP Resource Data End-Tag checksum sum != 0x00 (got 0x%02X)", res_sum);
+
+    // Verify LDN 1 (CTL7001, 0 I/O descriptors) returns 0x00 on 0x60..0x65 and LDN 0/2 return defaults
+    tb.io_write8(0x279, 0x07); tb.io_write8(0xA79, 0x01);
+    for (uint8_t r = 0x60; r <= 0x65; ++r) {
+        tb.io_write8(0x279, r);
+        CHECK(tb.io_read8(0x20B) == 0x00, "LDN 1 reg 0x%02X leaked non-zero value", r);
+    }
+    tb.io_write8(0x279, 0x07); tb.io_write8(0xA79, 0x00);
+    tb.io_write8(0x279, 0x71);
+    CHECK(tb.io_read8(0x20B) == 0x02, "LDN 0 IRQ Type (0x71) expected 0x02 (+Edge)");
+
     tb.io_write8(0x279, 0x02); tb.io_write8(0xA79, 0x02); // Return to Wait-for-Key
-    std::printf("  PASS: SDRAM init (PRE/REF=%d/MRS CL=2), PnP CTL0044, AUD_OFF/AUD_BOTH\n",
+
+    // Verify authentic EMU8000 power-on HWCF1/HWCF2/HWCF3 reset values & dirty-SDRAM idle silence
+    uint16_t por_id    = tb.emu_r16_d3(7, 0);
+    uint16_t por_hwcf1 = tb.emu_r16_d1(1, 29);
+    uint16_t por_hwcf2 = tb.emu_r16_d1(1, 30);
+    uint16_t por_hwcf3 = tb.emu_r16_d1(1, 31);
+    CHECK((por_id & 0x000F) == 0x000C, "EMU8000 POR Chip ID mismatch: 0x%04X", por_id);
+    CHECK((por_hwcf1 & 0x0058) == 0x0058, "EMU8000 POR HWCF1 mismatch: 0x%04X", por_hwcf1);
+    CHECK((por_hwcf2 & 0x0003) == 0x0003, "EMU8000 POR HWCF2 must have bits[1:0]==3 for AWE_Detect, got 0x%04X", por_hwcf2);
+    CHECK(por_hwcf3 == 0x0000, "EMU8000 POR HWCF3 must reset muted (0x0000), got 0x%04X", por_hwcf3);
+    tb.emu_w16_d1(1, 31, 0x0004); // Unmute early against dirty SDRAM FX tank
+    tb.clear_cap();
+    tb.run_frames(32);
+    for (size_t i = 0; i < tb.cap_l.size(); ++i) {
+        CHECK(tb.cap_l[i] == 0 && tb.cap_r[i] == 0,
+              "Dirty-SDRAM idle FX DC leak at frame %zu: L=%d R=%d", i, tb.cap_l[i], tb.cap_r[i]);
+    }
+    tb.emu_w16_d1(1, 30, 0x0020); // Standard driver init writes HWCF2=0x0020
+    tb.emu_w16_d1(1, 31, 0x0000); // Re-mute until TEST 4
+
+    std::printf("  PASS: SDRAM init (PRE/REF=%d/MRS CL=2), PnP CTL0044, EMU8000 POR/dirty-SDRAM silence, AUD_OFF/AUD_BOTH\n",
                 tb.sdram.ref_count);
 
     // ------------------------------------------------------------------------

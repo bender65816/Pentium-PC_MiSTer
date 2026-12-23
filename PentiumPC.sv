@@ -29,6 +29,14 @@ assign LED_DISK  = {1'b1, (|sd_rd) | (|sd_wr)};
 assign BUTTONS   = 2'b00;
 assign USER_OUT  = {6'h3F, midi_txd};
 
+`ifdef PENTIUM_SOUND_GUS
+localparam bit CFG_ENABLE_AWE32 = 1'b0;
+localparam bit CFG_ENABLE_GUS   = 1'b1;
+`else
+localparam bit CFG_ENABLE_AWE32 = 1'b1;
+localparam bit CFG_ENABLE_GUS   = 1'b0;
+`endif
+
 `include "build_id.v"
 localparam CONF_STR = {
     "Pentium-PC;UART115200:230400:460800,MIDI;",
@@ -40,10 +48,15 @@ localparam CONF_STR = {
     "SC4,ISOCUEBINCHD,IDE 1 Master (CD-ROM);",
     "SC5,VHDIMG,IDE 1 Slave (HDD);",
     "-;",
-    "O[2:1],Audio Card,AWE32,GUS,Both,Off;",
+`ifdef PENTIUM_SOUND_GUS
+    "O[2:1],Audio Card,GUS + SB16,GUS Only,SB16 + OPL3 Only,Off;",
+`else
+    "O[2:1],Audio Card,AWE32 + SB16,SB16 + OPL3 Only,Off;",
+`endif
+    "O[14:13],CPU Frequency,80 MHz,75 MHz,90 MHz (Turbo),100 MHz (Turbo);",
     "O[6:4],Memory,256MB,128MB,64MB,32MB,16MB;",
-    "O[3],Chipset ID,430TX (7100),440FX (1237);",
-    "O[7],PCI Ratio,2:1 (40 MHz),3:1 (26.7 MHz);",
+    "O[3],Chipset ID,440FX (1237),430TX (7100);",
+    "O[7],PCI Ratio,2:1 (Auto),Force 3:1;",
     "O[12:10],Ethernet Link,Shared (eth0),Off,Dedicated (eth1),MACVLAN,TAP;",
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
@@ -52,29 +65,25 @@ localparam CONF_STR = {
     "V,v",`BUILD_DATE
 };
 
-wire clk_cpu;
-wire clk_aud;
-wire clk_sdram;
-wire sdram_clk_pin;
-wire clk_vga;
-wire pll_sys_locked;
-wire pll_aud_locked;
-wire pll_vga_locked;
+wire        clk_cpu;
+wire        clk_aud;
+wire        clk_sdram;
+wire        sdram_clk_pin;
+wire        clk_vga;
+wire        pll_sys_locked;
+wire        pll_aud_locked;
+wire        pll_vga_locked;
+wire [63:0] pll_sys_reconfig_to;
+wire [63:0] pll_sys_reconfig_from;
+wire        pll_reconfig_rst;
 
 pll_sys pll_sys_inst (
-    .refclk   (CLK_50M),
-    .rst      (1'b0),
-    .outclk_0 (clk_cpu),
-    .locked   (pll_sys_locked)
-);
-
-pll_aud pll_aud_inst (
-    .refclk   (clk_cpu),
-    .rst      (~pll_sys_locked),
-    .outclk_0 (clk_aud),
-    .outclk_1 (clk_sdram),
-    .outclk_2 (sdram_clk_pin),
-    .locked   (pll_aud_locked)
+    .refclk            (CLK_50M),
+    .rst               (1'b0),
+    .reconfig_to_pll   (pll_sys_reconfig_to),
+    .reconfig_from_pll (pll_sys_reconfig_from),
+    .outclk_0          (clk_cpu),
+    .locked            (pll_sys_locked)
 );
 
 pll_vga pll_vga_inst (
@@ -82,6 +91,15 @@ pll_vga pll_vga_inst (
     .rst      (1'b0),
     .outclk_0 (clk_vga),
     .locked   (pll_vga_locked)
+);
+
+pll_aud pll_aud_inst (
+    .refclk   (clk_vga),
+    .rst      (~pll_vga_locked),
+    .outclk_0 (clk_aud),
+    .outclk_1 (clk_sdram),
+    .outclk_2 (sdram_clk_pin),
+    .locked   (pll_aud_locked)
 );
 
 assign SDRAM_CLK = sdram_clk_pin;
@@ -129,10 +147,19 @@ blk_hps_o_t [1:0] fdd_blk_o;
 blk_hps_i_t [3:0] ide_blk_i;
 blk_hps_o_t [3:0] ide_blk_o;
 
+// hps_io runs directly on clk_cpu (sys_top synchronizes h2f_gp into clk_sys)
+logic [VDNUM-1:0] img_mounted_prev_q;
+
+always_ff @(posedge clk_cpu) begin
+    img_mounted_prev_q <= img_mounted;
+end
+
+wire [VDNUM-1:0] img_mounted_pulse = img_mounted & ~img_mounted_prev_q;
+
 genvar g;
 generate
     for (g = 0; g < 2; g = g + 1) begin : gen_fdd_blk
-        assign fdd_blk_i[g].img_mounted  = img_mounted[g];
+        assign fdd_blk_i[g].img_mounted  = img_mounted_pulse[g];
         assign fdd_blk_i[g].img_readonly = img_readonly;
         assign fdd_blk_i[g].img_size     = img_size;
         assign fdd_blk_i[g].sd_ack       = sd_ack[g];
@@ -147,7 +174,7 @@ generate
         assign sd_buff_din[g] = fdd_blk_o[g].sd_buff_din;
     end
     for (g = 0; g < 4; g = g + 1) begin : gen_ide_blk
-        assign ide_blk_i[g].img_mounted  = img_mounted[g + 2];
+        assign ide_blk_i[g].img_mounted  = img_mounted_pulse[g + 2];
         assign ide_blk_i[g].img_readonly = img_readonly;
         assign ide_blk_i[g].img_size     = img_size;
         assign ide_blk_i[g].sd_ack       = sd_ack[g + 2];
@@ -209,7 +236,32 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hp
     .ioctl_wait         (ioctl_wait)
 );
 
-wire sys_rst = RESET | ~pll_sys_locked | ~pll_aud_locked | ~pll_vga_locked | status[0] | buttons[1];
+wire [1:0] cfg_cpu_freq = status[14:13];
+wire       cfg_pci_div3 = status[7] | cfg_cpu_freq[1];
+
+cpu_pll_reconfig u_cpu_pll_reconfig (
+    .clk_50m           (CLK_50M),
+    .rst               (RESET),
+    .cfg_cpu_freq      (cfg_cpu_freq),
+    .pll_locked        (pll_sys_locked),
+    .reconfig_to_pll   (pll_sys_reconfig_to),
+    .reconfig_from_pll (pll_sys_reconfig_from),
+    .reconfig_rst      (pll_reconfig_rst)
+);
+
+wire  raw_async_rst = RESET | ~pll_sys_locked | ~pll_aud_locked | ~pll_vga_locked | pll_reconfig_rst;
+logic rst_sync_meta1_q, rst_sync_meta2_q;
+logic por_sync_meta1_q, por_sync_meta2_q;
+always_ff @(posedge clk_cpu) begin
+    rst_sync_meta1_q <= raw_async_rst;
+    rst_sync_meta2_q <= rst_sync_meta1_q;
+    por_sync_meta1_q <= RESET;
+    por_sync_meta2_q <= por_sync_meta1_q;
+end
+
+wire hard_rst = raw_async_rst | rst_sync_meta2_q;
+wire pc_rst   = status[0] | buttons[1];
+wire por_rst  = RESET | por_sync_meta2_q;
 
 wire [1:0] ar = status[9:8];
 assign VIDEO_ARX = (!ar) ? 13'd4 : {11'd0, ar - 2'd1};
@@ -232,8 +284,8 @@ assign DDRAM_ADDR     = soc_ddr3_req.addr;
 assign DDRAM_BURSTCNT = soc_ddr3_req.burstcnt;
 assign DDRAM_DIN      = soc_ddr3_req.wdata;
 assign DDRAM_BE       = soc_ddr3_req.be;
-assign DDRAM_WE       = soc_ddr3_req.valid &&  soc_ddr3_req.we && !ddr3_addr_is_forbidden(soc_ddr3_req.addr);
-assign DDRAM_RD       = soc_ddr3_req.valid && !soc_ddr3_req.we && !ddr3_addr_is_forbidden(soc_ddr3_req.addr);
+assign DDRAM_WE       = soc_ddr3_req.valid &&  soc_ddr3_req.we;
+assign DDRAM_RD       = soc_ddr3_req.valid && !soc_ddr3_req.we;
 
 assign soc_ddr3_rsp.ready  = ~DDRAM_BUSY;
 assign soc_ddr3_rsp.rvalid = DDRAM_DOUT_READY;
@@ -251,14 +303,21 @@ assign aud_ioctl_rom.byte_addr = ioctl_addr[19:0];
 assign aud_ioctl_rom.wdata     = ioctl_dout;
 assign aud_ioctl_rom.wide_16   = 1'b1;
 
-pentium_pc_top u_pentium_pc (
+pentium_pc_top #(
+    .L2_SIZE_KB   (256),
+    .ENABLE_AWE32 (CFG_ENABLE_AWE32),
+    .ENABLE_GUS   (CFG_ENABLE_GUS)
+) u_pentium_pc (
     .clk_cpu       (clk_cpu),
     .clk_aud       (clk_aud),
     .clk_sdram     (clk_sdram),
     .clk_vga       (clk_vga),
-    .rst           (sys_rst),
-    .cfg_pci_div3  (status[7]),
-    .cfg_id_440fx  (status[3]),
+    .rst           (hard_rst),
+    .pc_rst        (pc_rst),
+    .por_rst       (por_rst),
+    .cfg_cpu_freq  (cfg_cpu_freq),
+    .cfg_pci_div3  (cfg_pci_div3),
+    .cfg_id_440fx  (~status[3]),
     .cfg_ram_sz    (status[6:4]),
     .aud_mode      (aud_mode_e'(status[2:1])),
     .hps_rtc       (hps_rtc),
@@ -323,15 +382,21 @@ pentium_pc_top u_pentium_pc (
 
 assign SDRAM_DQ = sdram_dq_oe ? sdram_dq_o : 16'hZZZZ;
 
+`ifdef PENTIUM_SOUND_GUS
+wire aud_card_off = (status[2:1] == 2'd3);
+`else
+wire aud_card_off = (status[2:1] >= 2'd2);
+`endif
+
 audio_out_resampler u_audio_out_resampler (
     .clk_aud     (clk_aud),
     .clk_cpu     (clk_cpu),
     .clk_audio   (CLK_AUDIO),
-    .rst         (sys_rst),
+    .rst         (hard_rst | pc_rst),
     .soc_pcm     (soc_pcm),
     .pc_spkr_out (pc_spkr_out),
-    .aux_pcm_l   (aux_pcm_l),
-    .aux_pcm_r   (aux_pcm_r),
+    .aux_pcm_l   (aud_card_off ? 16'sd0 : aux_pcm_l),
+    .aux_pcm_r   (aud_card_off ? 16'sd0 : aux_pcm_r),
     .audio_l     (AUDIO_L),
     .audio_r     (AUDIO_R)
 );

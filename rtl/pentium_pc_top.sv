@@ -6,13 +6,18 @@
 module pentium_pc_top
     import ddr3_map_pkg::*, p55c_fpu_mmx_pkg::*, host_bus_pkg::*, pci_pkg::*, isa_pkg::*, aud_sdram_pkg::*;
 #(
-    parameter int L2_SIZE_KB = 256
+    parameter int L2_SIZE_KB   = 256,
+    parameter bit ENABLE_AWE32 = 1'b1,
+    parameter bit ENABLE_GUS   = 1'b0
 ) (
     input  logic             clk_cpu,
     input  logic             clk_aud,
     input  logic             clk_sdram,
     input  logic             clk_vga,
     input  logic             rst,
+    input  logic             pc_rst,
+    input  logic             por_rst,
+    input  logic [1:0]       cfg_cpu_freq,
     input  logic             cfg_pci_div3,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,
@@ -84,13 +89,30 @@ module pentium_pc_top
     output logic [7:0]       port80_post
 );
 
+    // Register quasi-static HPS OSD/serial configuration inputs into clk_cpu domain
+    logic [1:0]  cfg_cpu_freq_q;
+    logic        cfg_pci_div3_q;
+    logic        cfg_id_440fx_q;
+    logic [2:0]  cfg_ram_sz_q;
+    aud_mode_e   aud_mode_q;
+    logic [31:0] uart_speed_q;
+
+    always_ff @(posedge clk_cpu) begin
+        cfg_cpu_freq_q <= cfg_cpu_freq;
+        cfg_pci_div3_q <= cfg_pci_div3;
+        cfg_id_440fx_q <= cfg_id_440fx;
+        cfg_ram_sz_q   <= cfg_ram_sz;
+        aud_mode_q     <= aud_mode;
+        uart_speed_q   <= uart_speed;
+    end
+
     logic [1:0] pci_div_q;
     logic       pci_ce;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
             pci_div_q <= 2'd0;
-        end else if (pci_div_q == (cfg_pci_div3 ? 2'd2 : 2'd1)) begin
+        end else if (pci_div_q == (cfg_pci_div3_q ? 2'd2 : 2'd1)) begin
             pci_div_q <= 2'd0;
         end else begin
             pci_div_q <= pci_div_q + 2'd1;
@@ -99,10 +121,14 @@ module pentium_pc_top
 
     assign pci_ce = (pci_div_q == 2'd0);
 
-    host_req_t     cpu_l2_req, l2_host_req;
-    host_rsp_t     cpu_l2_rsp, l2_host_rsp;
-    snoop_req_t    host_snoop_req;
+    host_req_t     cpu_core_req, cpu_l2_req, l2_host_req;
+    host_rsp_t     cpu_core_rsp, cpu_l2_rsp, l2_host_rsp;
+    logic          io_rd_pend_q, io_rd_rvalid_q;
+    logic [2:0]    io_rd_sh_q;
+    logic [31:0]   io_rd_data_q;
+    snoop_req_t    host_snoop_req, cpu_snoop_req, l2_snoop_req;
     snoop_rsp_t    l2_snoop_rsp, cpu_snoop_rsp, snoop_rsp_all;
+    logic          cpu_snp_done_q, cpu_snp_dirty_q;
     cpu_sideband_t cpu_sideband;
 
     fpu_cmd_t      fpu_cmd;
@@ -119,18 +145,60 @@ module pentium_pc_top
     isa_rsp_t      isa_rsp_sio, isa_rsp_vga, isa_rsp_aud, isa_rsp_merged;
     logic          awe_mfben;
     logic          bios_wait, vbe_wait, aud_wait;
+    logic          kbc_a20_gate, kbc_a20_we, kbc_rc_pulse;
+
+    // Hold CPU/L2 in reset while HPS downloads BIOS/VBE/Wave ROMs, while keeping
+    // DDR3/SDRAM download targets active even when Main_MiSTer asserts status[0]=1.
+    wire        dl_active = rom_ioctl.download | ioctl_rom.download;
+    wire        dl_busy   = dl_active | ioctl_wait;
+    logic       dl_prev_q;
+    logic [3:0] post_dl_rst_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            dl_prev_q     <= 1'b0;
+            post_dl_rst_q <= 4'd0;
+        end else begin
+            dl_prev_q <= dl_busy;
+            if (!dl_busy && dl_prev_q) begin
+                post_dl_rst_q <= 4'd15;
+            end else if (dl_busy) begin
+                post_dl_rst_q <= 4'd0;
+            end else if (post_dl_rst_q != 4'd0) begin
+                post_dl_rst_q <= post_dl_rst_q - 4'd1;
+            end
+        end
+    end
+
+    // Replicate synchronous resets per physical block so combinational HPS download
+    // nets never fan out across 6,000+ sclr pins in a single clk_cpu cycle.
+    (* dont_merge *) logic core_rst_cpu_q;
+    (* dont_merge *) logic core_rst_fpu_q;
+    (* dont_merge *) logic core_rst_l2_q;
+    (* dont_merge *) logic dev_rst_chip_q;
+    (* dont_merge *) logic sub_rst_other_q;
+
+    always_ff @(posedge clk_cpu) begin
+        core_rst_cpu_q  <= rst | pc_rst | dl_busy | (post_dl_rst_q != 4'd0);
+        core_rst_fpu_q  <= rst | pc_rst | dl_busy | (post_dl_rst_q != 4'd0);
+        core_rst_l2_q   <= rst | pc_rst | dl_busy | (post_dl_rst_q != 4'd0);
+        dev_rst_chip_q  <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
+        sub_rst_other_q <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
+    end
 
     ddr3_req_t     ddr3_req_scan, ddr3_req_chipset, ddr3_req_draw, ddr3_req_nic;
     ddr3_rsp_t     ddr3_rsp_scan, ddr3_rsp_chipset, ddr3_rsp_draw, ddr3_rsp_nic;
 
     logic [31:0]   dbg_eip;
 
-    p55c_core u_p55c_core (
+    p55c_core #(
+        .ALIGN_IO_BUS (1'b1)
+    ) u_p55c_core (
         .clk_cpu   (clk_cpu),
-        .rst       (rst),
-        .host_req  (cpu_l2_req),
-        .host_rsp  (cpu_l2_rsp),
-        .snoop_req (host_snoop_req),
+        .rst       (core_rst_cpu_q),
+        .host_req  (cpu_core_req),
+        .host_rsp  (cpu_core_rsp),
+        .snoop_req (cpu_snoop_req),
         .snoop_rsp (cpu_snoop_rsp),
         .sideband  (cpu_sideband),
         .fpu_cmd   (fpu_cmd),
@@ -138,9 +206,48 @@ module pentium_pc_top
         .dbg_eip   (dbg_eip)
     );
 
+    function automatic host_req_t gate_l2_req(input host_req_t r, input logic hold_off);
+        host_req_t o;
+        o       = r;
+        o.valid = r.valid && !hold_off;
+        return o;
+    endfunction
+
+    assign cpu_l2_req = gate_l2_req(cpu_core_req, io_rd_rvalid_q);
+
+    always_comb begin
+        cpu_core_rsp        = cpu_l2_rsp;
+        cpu_core_rsp.ready  = cpu_l2_rsp.ready && !io_rd_rvalid_q;
+        cpu_core_rsp.rvalid = io_rd_rvalid_q || (cpu_l2_rsp.rvalid && !io_rd_pend_q);
+        if (io_rd_rvalid_q) begin
+            cpu_core_rsp.rdata = {32'd0, io_rd_data_q};
+            cpu_core_rsp.ken_n = 1'b1;
+        end
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (core_rst_cpu_q) begin
+            io_rd_pend_q   <= 1'b0;
+            io_rd_rvalid_q <= 1'b0;
+            io_rd_sh_q     <= 3'd0;
+            io_rd_data_q   <= 32'd0;
+        end else begin
+            io_rd_rvalid_q <= 1'b0;
+            if (io_rd_pend_q && cpu_l2_rsp.rvalid) begin
+                automatic logic [63:0] io_sh_rdata = cpu_l2_rsp.rdata >> {io_rd_sh_q, 3'b000};
+                io_rd_data_q   <= io_sh_rdata[31:0];
+                io_rd_rvalid_q <= 1'b1;
+                io_rd_pend_q   <= 1'b0;
+            end else if (cpu_core_req.valid && !io_rd_rvalid_q && !cpu_core_req.we && cpu_l2_rsp.ready) begin
+                io_rd_pend_q <= cpu_core_req.is_io && !cpu_core_req.is_special;
+                io_rd_sh_q   <= cpu_core_req.addr[2:0];
+            end
+        end
+    end
+
     p55c_fpu_mmx u_p55c_fpu_mmx (
         .clk_cpu (clk_cpu),
-        .rst     (rst),
+        .rst     (core_rst_fpu_q),
         .cmd     (fpu_cmd),
         .rsp     (fpu_rsp)
     );
@@ -149,33 +256,78 @@ module pentium_pc_top
         .L2_SIZE_KB (L2_SIZE_KB)
     ) u_l2_cache (
         .clk_cpu   (clk_cpu),
-        .rst       (rst),
+        .rst       (core_rst_l2_q),
         .cpu_req   (cpu_l2_req),
         .cpu_rsp   (cpu_l2_rsp),
         .mem_req   (l2_host_req),
         .mem_rsp   (l2_host_rsp),
-        .snoop_req (host_snoop_req),
+        .snoop_req (l2_snoop_req),
         .snoop_rsp (l2_snoop_rsp)
     );
 
-    assign pirq_n         = {2'b11, nic_intb_n, mga_inta_n};
+    isa_rsp_t      isa_rsp_sio_lat;
+    logic          sio_claim_lat_q;
+    logic [31:0]   sio_rdata_lat_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (sub_rst_other_q) begin
+            sio_claim_lat_q <= 1'b0;
+            sio_rdata_lat_q <= 32'd0;
+        end else if (!pci_ce) begin
+            sio_claim_lat_q <= isa_rsp_sio.claim;
+            sio_rdata_lat_q <= isa_rsp_sio.rdata;
+        end
+    end
+
+    always_comb begin
+        isa_rsp_sio_lat       = isa_rsp_sio;
+        isa_rsp_sio_lat.claim = sio_claim_lat_q;
+        isa_rsp_sio_lat.rdata = sio_rdata_lat_q;
+    end
+
+    assign pirq_n         = {nic_intb_n, 2'b11, mga_inta_n};
     assign pci_t2m_merged = pci_t2m_merge(pci_t2m_mga, pci_t2m_nic);
-    assign isa_rsp_merged = isa_rsp_merge(isa_rsp_merge(isa_rsp_sio, isa_rsp_vga), isa_rsp_aud);
+    assign isa_rsp_merged = isa_rsp_merge(isa_rsp_merge(isa_rsp_sio_lat, isa_rsp_vga), isa_rsp_aud);
     assign pci_bm_req     = PCI_BM_REQ_IDLE;
     assign ioctl_wait     = bios_wait | vbe_wait | aud_wait;
 
+    // Hierarchical L1D -> L2 DMA snoop sequencer: flush/invalidate L1D into L2 first,
+    // then snoop/flush/invalidate L2 to DDR3 before releasing DMA to DDR3.
+    always_ff @(posedge clk_cpu) begin
+        if (core_rst_l2_q || !host_snoop_req.valid) begin
+            cpu_snp_done_q  <= 1'b0;
+            cpu_snp_dirty_q <= 1'b0;
+        end else if (!cpu_snp_done_q && cpu_snoop_rsp.ready &&
+                     (!cpu_snoop_rsp.hit_dirty || cpu_snoop_rsp.wb_done)) begin
+            cpu_snp_done_q  <= 1'b1;
+            cpu_snp_dirty_q <= cpu_snoop_rsp.hit_dirty;
+        end
+    end
+
     always_comb begin
-        snoop_rsp_all.ready     = l2_snoop_rsp.ready & cpu_snoop_rsp.ready;
-        snoop_rsp_all.hit_dirty = l2_snoop_rsp.hit_dirty | cpu_snoop_rsp.hit_dirty;
-        snoop_rsp_all.wb_done   = l2_snoop_rsp.wb_done | cpu_snoop_rsp.wb_done;
+        cpu_snoop_req       = host_snoop_req;
+        cpu_snoop_req.valid = host_snoop_req.valid && !cpu_snp_done_q;
+
+        l2_snoop_req        = host_snoop_req;
+        l2_snoop_req.valid  = host_snoop_req.valid &&  cpu_snp_done_q;
+
+        snoop_rsp_all       = SNOOP_RSP_IDLE;
+        if (cpu_snp_done_q && l2_snoop_rsp.ready &&
+            (!l2_snoop_rsp.hit_dirty || l2_snoop_rsp.wb_done)) begin
+            snoop_rsp_all.ready     = 1'b1;
+            snoop_rsp_all.hit_dirty = cpu_snp_dirty_q | l2_snoop_rsp.hit_dirty;
+            snoop_rsp_all.wb_done   = cpu_snp_dirty_q | l2_snoop_rsp.wb_done;
+        end
     end
 
     chipset_430tx_piix4 u_chipset (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
-        .rst           (rst),
-        .cfg_id_440fx  (cfg_id_440fx),
-        .cfg_ram_sz    (cfg_ram_sz),
+        .rst           (dev_rst_chip_q),
+        .por_rst       (por_rst),
+        .cfg_cpu_freq  (cfg_cpu_freq_q),
+        .cfg_id_440fx  (cfg_id_440fx_q),
+        .cfg_ram_sz    (cfg_ram_sz_q),
         .hps_rtc       (hps_rtc),
         .bios_ioctl    (rom_ioctl),
         .bios_wait     (bios_wait),
@@ -195,6 +347,9 @@ module pentium_pc_top
         .isa_rsp       (isa_rsp_merged),
         .ddr3_req      (ddr3_req_chipset),
         .ddr3_rsp      (ddr3_rsp_chipset),
+        .kbc_a20_gate  (kbc_a20_gate),
+        .kbc_a20_we    (kbc_a20_we),
+        .kbc_rc_pulse  (kbc_rc_pulse),
         .pc_spkr_out   (pc_spkr_out),
         .acpi_soft_off (acpi_soft_off),
         .port80_post   (port80_post)
@@ -203,7 +358,9 @@ module pentium_pc_top
     superio_w83977tf u_superio (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
-        .rst           (rst),
+        .cfg_cpu_freq  (cfg_cpu_freq_q),
+        .rst           (sub_rst_other_q),
+        .por_rst       (por_rst),
         .isa_req       (isa_req),
         .isa_rsp       (isa_rsp_sio),
         .fdd_blk_i     (fdd_blk_i),
@@ -212,7 +369,7 @@ module pentium_pc_top
         .ps2_key       (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),
-        .uart_speed    (uart_speed),
+        .uart_speed    (uart_speed_q),
         .uart_rxd      (uart_rxd),
         .uart_txd      (uart_txd),
         .uart_cts      (uart_cts),
@@ -225,14 +382,18 @@ module pentium_pc_top
         .joy_a0        (joy_a0),
         .joy_a1        (joy_a1),
         .aux_pcm_l     (aux_pcm_l),
-        .aux_pcm_r     (aux_pcm_r)
+        .aux_pcm_r     (aux_pcm_r),
+        .a20_state_i   (cpu_sideband.a20m_n),
+        .kbc_a20_gate  (kbc_a20_gate),
+        .kbc_a20_we    (kbc_a20_we),
+        .kbc_rc_pulse  (kbc_rc_pulse)
     );
 
     mga2064w_top u_matrox (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .clk_vga       (clk_vga),
-        .rst           (rst),
+        .rst           (sub_rst_other_q),
         .vbe_ioctl     (rom_ioctl),
         .vbe_wait      (vbe_wait),
         .pci_m2t       (pci_m2t),
@@ -253,13 +414,16 @@ module pentium_pc_top
         .vga_de        (vga_de)
     );
 
-    audio_subsys u_audio (
+    audio_subsys #(
+        .ENABLE_AWE32 (ENABLE_AWE32),
+        .ENABLE_GUS   (ENABLE_GUS)
+    ) u_audio (
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
         .clk_aud     (clk_aud),
         .clk_sdram   (clk_sdram),
         .rst         (rst),
-        .aud_mode    (aud_mode),
+        .aud_mode    (aud_mode_q),
         .isa_req     (isa_req),
         .isa_rsp     (isa_rsp_aud),
         .ioctl_rom   (ioctl_rom),
@@ -283,7 +447,7 @@ module pentium_pc_top
     rtl8029_pci u_rtl8029 (
         .clk_cpu  (clk_cpu),
         .pci_ce   (pci_ce),
-        .rst      (rst),
+        .rst      (sub_rst_other_q),
         .pci_m2t  (pci_m2t),
         .pci_t2m  (pci_t2m_nic),
         .intb_n   (nic_intb_n),

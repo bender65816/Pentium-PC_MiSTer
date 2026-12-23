@@ -1509,10 +1509,24 @@ int main(int argc, char** argv) {
     }
     env.check(prom_buf[0] == host_mac[0] && prom_buf[1] == host_mac[0] &&
               prom_buf[10] == host_mac[5] && prom_buf[28] == 0x57u && prom_buf[30] == 0x57u,
-              "T6b: NE2000 PROM RDMA read returns doubled HOST_PMAC + 0x57 signature");
+              "T6b: NE2000 PROM 16-bit RDMA read returns doubled HOST_PMAC + 0x57 signature");
 
-    // 6c) Route PIIX4 PIRQB# (00:07.0 reg 0x61) -> IRQ10 (level-triggered in ELCR2 0x4D1 bit 2)
-    env.pci_cfg_wr8(7, 0, 0x61, 0x0Au); // PIRQB# -> IRQ10
+    // Verify DP8390/RTL8029AS DCR.WTS=1 8-bit PIO RDMA steps RSAR/RBCR by 2 (16 x IN AL -> 6 MAC bytes + RDC)
+    env.nic_w8(0x00, 0x21); // Page 0, STOP
+    env.nic_w8(0x07, 0x7F); // Clear ISR
+    env.nic_w8(0x0E, 0x49); // DCR: WTS=1 (16-bit), LS=1
+    env.nic_w8(0x08, 0x00); env.nic_w8(0x09, 0x00); // RSAR = 0x0000
+    env.nic_w8(0x0A, 32);   env.nic_w8(0x0B, 0);    // RBCR = 32
+    env.nic_w8(0x00, 0x0A); // Start + Remote Read
+    uint8_t prom8[16];
+    for (int i = 0; i < 16; ++i) prom8[i] = env.nic_r8(0x10);
+    env.check(prom8[0] == host_mac[0] && prom8[1] == host_mac[1] && prom8[2] == host_mac[2] &&
+              prom8[3] == host_mac[3] && prom8[4] == host_mac[4] && prom8[5] == host_mac[5] &&
+              prom8[14] == 0x57u && prom8[15] == 0x57u && ((env.nic_r8(0x07) & 0x40u) != 0),
+              "T6b: NE2000 PROM 8-bit RDMA w/ DCR.WTS=1 steps by 2 (undoubled MAC + 0x5757 + ISR.RDC)");
+
+    // 6c) Route PIIX4 PIRQD# (00:07.0 reg 0x63) -> IRQ10 (level-triggered in ELCR2 0x4D1 bit 2)
+    env.pci_cfg_wr8(7, 0, 0x63, 0x0Au); // PIRQD# -> IRQ10
     env.io_outb(0x4D1, 0x04u);          // IRQ10 level-triggered
 
     // Configure RTL8029AS ring (PSTART=0x46, PSTOP=0x80, BNRY=0x46, CURR=0x47), IMR=PRX|PTX

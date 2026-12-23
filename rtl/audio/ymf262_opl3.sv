@@ -215,15 +215,30 @@ module ymf262_opl3 (
     logic [13:0] eg_cnt_q;
     logic [22:0] lfsr_q;         // 23-bit YMF262 rhythm noise LFSR
 
-    // 16-entry host register write register FIFO (prevents drops during active 36-op pass)
-    (* ramstyle = "logic" *) logic [16:0] hw_fifo_q [0:15];
-    logic [3:0]  hw_wr_q, hw_rd_q;
+    // 16-entry host register write M10K FIFO (prevents drops during active 36-op pass)
+    logic        hw_push_c, hw_pop_c;
+    logic [16:0] hw_push_val_c;
     logic [4:0]  hw_cnt_q;
+    logic        hw_empty_unused, hw_full_unused;
     logic        hw_bank_cur;
     logic [7:0]  hw_reg_cur;
     logic [7:0]  hw_data_cur;
 
-    assign {hw_bank_cur, hw_reg_cur, hw_data_cur} = hw_fifo_q[hw_rd_q];
+    sio_fifo_m10k #(
+        .WIDTH (17)
+    ) u_hw_fifo (
+        .clk         (clk_aud),
+        .rst         (rst_aud),
+        .clr         (1'b0),
+        .single_mode (1'b0),
+        .push        (hw_push_c),
+        .wdata       (hw_push_val_c),
+        .pop         (hw_pop_c),
+        .rdata       ({hw_bank_cur, hw_reg_cur, hw_data_cur}),
+        .cnt         (hw_cnt_q),
+        .empty       (hw_empty_unused),
+        .full        (hw_full_unused)
+    );
 
     // Reset sweep counter for M10K initialization
     logic        rst_sweep_q;
@@ -334,6 +349,21 @@ module ymf262_opl3 (
 
     opl_st_e     st_q;
     logic        hw_return_run_q;
+
+    always_comb begin
+        hw_push_c     = 1'b0;
+        hw_push_val_c = 17'd0;
+        if (!rst_aud && reg_wr && port_off[0]) begin
+            automatic logic       b = (port_off == 2'd3) ? 1'b1 : sel_bank1_q;
+            automatic logic [7:0] r = b ? idx_bank1_q : idx_bank0_q;
+            if (!((!b && ((r == 8'h02) || (r == 8'h03) || (r == 8'h04) || (r == 8'h08) || (r == 8'hBD))) ||
+                  ( b && ((r == 8'h04) || (r == 8'h05)))) && (hw_cnt_q < 5'd16)) begin
+                hw_push_c     = 1'b1;
+                hw_push_val_c = {b, r, reg_wdata};
+            end
+        end
+        hw_pop_c = !rst_aud && !rst_sweep_q && (st_q == OPL_HW_WR);
+    end
     logic [5:0]  slot_q;
     logic [4:0]  cur_ch_q;
     logic [5:0]  cur_op_q;
@@ -348,7 +378,7 @@ module ymf262_opl3 (
     logic [9:0]  ph10_q;
     logic        sign_q;
     logic        zero_wave_q;
-    logic [12:0] total_att_q;
+    logic [13:0] total_att_q;
     logic [8:0]  new_att_q;
     logic [1:0]  new_eg_st_q;
     logic [19:0] new_phase_q;
@@ -384,12 +414,12 @@ module ymf262_opl3 (
     always_comb begin
         logic [2:0]  ws;
         logic [7:0]  qidx;
-        logic [12:0] wave_att;
-        logic [12:0] att_sum;
+        logic [13:0] wave_att;
+        logic [13:0] att_sum;
         ws       = 3'd0;
         qidx     = 8'd0;
-        wave_att = 13'd0;
-        att_sum  = 13'd0;
+        wave_att = 14'd0;
+        att_sum  = 14'd0;
         op_raddr = 8'd0;
         op_waddr = 8'd0;
         op_we    = 1'b0;
@@ -456,9 +486,9 @@ module ymf262_opl3 (
                 end
                 OPL_LOGSIN: begin
                     ws = opl3_new_q ? w_op1_q[20:18] : {1'b0, w_op1_q[19:18]};
-                    if (ws == 3'd6)      wave_att = 13'd0;
-                    else if (ws == 3'd7) wave_att = {1'b0, (ph10_q[9] ? ~ph10_q[8:0] : ph10_q[8:0]), 3'd0};
-                    else                 wave_att = {1'b0, lut_q};
+                    if (ws == 3'd6)      wave_att = 14'd0;
+                    else if (ws == 3'd7) wave_att = {2'd0, (ph10_q[9] ? ~ph10_q[8:0] : ph10_q[8:0]), 3'd0};
+                    else                 wave_att = {2'd0, lut_q};
                     att_sum  = total_att_q + wave_att;
                     lut_addr = {1'b1, att_sum[7:0]};
                 end
@@ -509,9 +539,6 @@ module ymf262_opl3 (
             tick_pend_q     <= 1'b0;
             eg_cnt_q        <= 14'd0;
             lfsr_q          <= 23'h000001;
-            hw_wr_q         <= 4'd0;
-            hw_rd_q         <= 4'd0;
-            hw_cnt_q        <= 5'd0;
             st_q            <= OPL_IDLE;
             hw_return_run_q <= 1'b0;
             slot_q          <= 6'd0;
@@ -519,32 +546,13 @@ module ymf262_opl3 (
             cur_op_q        <= 6'd0;
             cur_is_4op_q    <= 1'b0;
             cur_pos4_q      <= 2'd0;
-            w_op0_q         <= 32'd0;
-            w_op1_q         <= 32'd0;
-            w_op2_q         <= 32'd0;
-            w_op3_q         <= 32'd0;
-            w_ch_q          <= 32'd0;
-            ch_a_cache_q    <= 32'd0;
             prev_op_out_q   <= 16'sd0;
             op_out_q        <= 16'sd0;
-            ph10_q          <= 10'd0;
-            sign_q          <= 1'b0;
-            zero_wave_q     <= 1'b0;
-            total_att_q     <= 13'd0;
-            new_att_q       <= 9'd511;
-            new_eg_st_q     <= 2'd3;
-            new_phase_q     <= 20'd0;
-            cur_kon_q       <= 1'b0;
             acc_l_q         <= 22'sd0;
             acc_r_q         <= 22'sd0;
             fm_l_q          <= 16'sd0;
             fm_r_q          <= 16'sd0;
         end else begin
-            logic hw_push, hw_pop;
-            logic [16:0] hw_push_val;
-            hw_push     = 1'b0;
-            hw_pop      = 1'b0;
-            hw_push_val = 17'd0;
 
             if (rst_sweep_q) begin
                 if (rst_idx_q == 8'hFF) rst_sweep_q <= 1'b0;
@@ -617,9 +625,6 @@ module ymf262_opl3 (
                             conn4_q <= reg_wdata[5:0];
                         end else if (b && (r == 8'h05)) begin
                             opl3_new_q <= reg_wdata[0];
-                        end else if (hw_cnt_q < 5'd16) begin
-                            hw_push     = 1'b1;
-                            hw_push_val = {b, r, reg_wdata};
                         end
                     end
                 endcase
@@ -648,8 +653,7 @@ module ymf262_opl3 (
 
                     OPL_HW_RD: st_q <= OPL_HW_WR;
                     OPL_HW_WR: begin
-                        hw_pop = 1'b1;
-                        st_q   <= hw_return_run_q ? OPL_RD0 : OPL_IDLE;
+                        st_q <= hw_return_run_q ? OPL_RD0 : OPL_IDLE;
                     end
 
                     OPL_RD0: st_q <= OPL_RD1;
@@ -844,7 +848,7 @@ module ymf262_opl3 (
                             else if (ksl == 2'd2)                    ksl_att = {1'b0, ksl_tmp[6:0]} >> 2;
                             else                                     ksl_att = {1'b0, ksl_tmp[6:0]};
                             am_att = am_en ? (reg_bd_q[7] ? {eg_cnt_q[12:9], 1'b0} : {2'd0, eg_cnt_q[12:10]}) : 5'd0;
-                            total_att_q <= {1'b0, eg_att, 3'd0} + {2'd0, tl, 5'd0} + {3'd0, ksl_att, 2'd0} + {5'd0, am_att, 3'd0};
+                            total_att_q <= {2'd0, eg_att, 3'd0} + {3'd0, tl, 5'd0} + {4'd0, ksl_att, 2'd0} + {6'd0, am_att, 3'd0};
                         end
 
                         st_q <= OPL_SIN_REQ;
@@ -854,11 +858,11 @@ module ymf262_opl3 (
 
                     OPL_LOGSIN: begin
                         logic [2:0]  ws;
-                        logic [12:0] wave_att;
+                        logic [13:0] wave_att;
                         ws = opl3_new_q ? w_op1_q[20:18] : {1'b0, w_op1_q[19:18]};
-                        if (ws == 3'd6)      wave_att = 13'd0;
-                        else if (ws == 3'd7) wave_att = {1'b0, (ph10_q[9] ? ~ph10_q[8:0] : ph10_q[8:0]), 3'd0};
-                        else                 wave_att = {1'b0, lut_q};
+                        if (ws == 3'd6)      wave_att = 14'd0;
+                        else if (ws == 3'd7) wave_att = {2'd0, (ph10_q[9] ? ~ph10_q[8:0] : ph10_q[8:0]), 3'd0};
+                        else                 wave_att = {2'd0, lut_q};
                         total_att_q <= total_att_q + wave_att;
                         st_q        <= OPL_EXP;
                     end
@@ -866,10 +870,10 @@ module ymf262_opl3 (
                     OPL_EXP: begin
                         logic [12:0] lin;
                         logic signed [15:0] val;
-                        if (zero_wave_q || (total_att_q[12:8] >= 5'd13)) begin
+                        if (zero_wave_q || (total_att_q[13:8] >= 6'd13)) begin
                             val = 16'sd0;
                         end else begin
-                            lin = ({1'b0, 1'b1, lut_q[9:0], 1'b0}) >> total_att_q[12:8];
+                            lin = ({1'b0, 1'b1, lut_q[9:0], 1'b0}) >> total_att_q[11:8];
                             val = sign_q ? -$signed({3'd0, lin}) : $signed({3'd0, lin});
                         end
                         op_out_q <= val;
@@ -943,16 +947,6 @@ module ymf262_opl3 (
                     default: st_q <= OPL_IDLE;
                 endcase
             end
-
-            // Update host write FIFO
-            if (hw_push) begin
-                hw_fifo_q[hw_wr_q] <= hw_push_val;
-                hw_wr_q            <= hw_wr_q + 4'd1;
-            end
-            if (hw_pop) begin
-                hw_rd_q <= hw_rd_q + 4'd1;
-            end
-            hw_cnt_q <= hw_cnt_q + (hw_push ? 5'd1 : 5'd0) - (hw_pop ? 5'd1 : 5'd0);
         end
     end
 

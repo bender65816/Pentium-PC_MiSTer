@@ -13,8 +13,28 @@ P2B_SV := \
 	$(ROOT)/rtl/pkg/pci_pkg.sv \
 	$(ROOT)/rtl/pkg/isa_pkg.sv \
 	$(ROOT)/rtl/pkg/aud_sdram_pkg.sv \
+	$(ROOT)/rtl/cpu/cpu_p55c_pkg.sv \
+	$(ROOT)/rtl/cpu/p55c_btb.sv \
+	$(ROOT)/rtl/cpu/p55c_tlb_ptw.sv \
+	$(ROOT)/rtl/cpu/p55c_l1i.sv \
+	$(ROOT)/rtl/cpu/p55c_l1d.sv \
+	$(ROOT)/rtl/cpu/p55c_alu.sv \
+	$(ROOT)/rtl/cpu/p55c_muldiv.sv \
+	$(ROOT)/rtl/cpu/p55c_decode.sv \
+	$(ROOT)/rtl/cpu/p55c_urom.sv \
+	$(ROOT)/rtl/cpu/p55c_sys_exec.sv \
 	$(ROOT)/rtl/cpu/p55c_core.sv \
 	$(ROOT)/rtl/cache/l2_cache.sv \
+	$(ROOT)/rtl/fpu/fpu_00_pkg.sv \
+	$(ROOT)/rtl/fpu/fpu_regfile.sv \
+	$(ROOT)/rtl/fpu/fpu_round.sv \
+	$(ROOT)/rtl/fpu/fpu_addsub.sv \
+	$(ROOT)/rtl/fpu/fpu_mul64.sv \
+	$(ROOT)/rtl/fpu/fpu_divsqrt.sv \
+	$(ROOT)/rtl/fpu/fpu_trans_rom.sv \
+	$(ROOT)/rtl/fpu/fpu_trans_ucode.sv \
+	$(ROOT)/rtl/fpu/fpu_trans.sv \
+	$(ROOT)/rtl/fpu/mmx_alu.sv \
 	$(ROOT)/rtl/fpu/p55c_fpu_mmx.sv \
 	$(ROOT)/rtl/chipset/chipset_bios_flash.sv \
 	$(ROOT)/rtl/chipset/piix4_pic_pit.sv \

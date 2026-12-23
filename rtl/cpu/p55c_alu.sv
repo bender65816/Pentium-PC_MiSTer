@@ -25,6 +25,7 @@ module p55c_alu
     input  logic [1:0]  logic_sel_i,
     input  logic [31:0] a,
     input  logic [31:0] b,
+    input  logic [4:0]  sh_cnt_i,
     input  logic [31:0] shd_src,   // 3rd operand for SHLD/SHRD (reg)
     input  logic [31:0] flags_in,
     input  logic [3:0]  cc,        // Condition code for SETcc
@@ -134,10 +135,10 @@ module p55c_alu
     (* keep = 1 *) wire add_zf_h0   = (sum33[20:16] == 5'd0);
     (* keep = 1 *) wire add_zf_h1   = (sum33[26:21] == 6'd0);
     (* keep = 1 *) wire add_zf_h2   = (sum33[31:27] == 5'd0);
-    wire        logic_zf  = (r_logic == 32'd0);
-    wire        zf_pre_hi = is_logic_i ? logic_zf : ((sz == OSZ_8) ? add_zf_lo8 : (add_zf_lo8 && add_zf_mid8));
-    wire        need_hi16 = !is_logic_i && (sz == OSZ_32);
-    wire [31:0] r_zsp     = is_logic_i ? r_logic : (sum33[31:0] & wmask);
+    (* keep = 1 *) wire logic_zf  = (r_logic == 32'd0);
+    wire        add_zf_lo16 = (sz == OSZ_8) ? add_zf_lo8 : (add_zf_lo8 && add_zf_mid8);
+    wire        add_zf_all  = add_zf_lo16 && ((sz != OSZ_32) || (add_zf_h0 && add_zf_h1 && add_zf_h2));
+    wire [31:0] r_zsp       = is_logic_i ? r_logic : (sum33[31:0] & wmask);
 
     always_comb begin
         logic [31:0] r, fl;
@@ -189,7 +190,7 @@ module p55c_alu
             default:     r = a;
         endcase
 
-        zf_r = zf_pre_hi && (!need_hi16 || (add_zf_h0 && add_zf_h1 && add_zf_h2));
+        zf_r = is_logic_i ? logic_zf : add_zf_all;
         if (upd_zsp) begin
             zf = zf_r;
             sf = (sz == OSZ_8) ? r_zsp[7] : (sz == OSZ_16) ? r_zsp[15] : r_zsp[31];
@@ -221,7 +222,7 @@ module p55c_alu
         logic [79:0] fun_pad;
         logic [5:0]  fun_amt;
 
-        cnt5    = b[4:0];
+        cnt5    = sh_cnt_i;
         msb_a   = (sz == OSZ_8) ? am[7] : (sz == OSZ_16) ? am[15] : am[31];
         fun_in  = 66'd0;
         fun_amt = 6'd0;
@@ -332,7 +333,7 @@ module p55c_alu
             s1_a_hi_q      <= a[31:8];
             s1_sh_coarse_q <= sh_coarse_c;
             s1_sh_amt_lo_q <= sh_amt_lo_c;
-            s1_cnt_nz_q    <= (b[4:0] != 5'd0);
+            s1_cnt_nz_q    <= (sh_cnt_i != 5'd0);
         end
     end
 

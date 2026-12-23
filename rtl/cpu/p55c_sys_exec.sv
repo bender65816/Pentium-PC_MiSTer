@@ -30,6 +30,8 @@ module p55c_sys_exec
 
     input  logic [31:0] op_a,
     input  logic [31:0] op_b,
+    input  logic [31:0] bnd_lo,
+    input  logic [31:0] bnd_hi,
     input  logic [31:0] tmp_t2,       // Latched selector / vector (committed tmp_q[2])
     input  logic [31:0] tmp_t5,       // Committed tmp_q[5]
     input  logic [31:0] inst_reg_val, // Committed gpr_q[modrm[5:3]]
@@ -133,13 +135,14 @@ module p55c_sys_exec
             lim_lhs17_c = lin_off_c[16:0] + 17'd5;
             lim_rhs_c   = segs[SEG_TR].limit;
         end else if (aux_op == SEGLD_IOBP_CHK) begin
+            automatic logic [17:0] iobp_p1 = {1'b0, op_a[15:0], 1'b1} + {4'd0, port_addr[15:3], 1'b1};
             lin_base_c  = segs[SEG_TR].base;
-            lin_off_c   = {16'd0, op_a[15:0]} + {19'd0, port_addr[15:3]};
-            lim_lhs17_c = lin_off_c[16:0] + 17'd1;
+            lin_off_c   = {15'd0, ({1'b0, op_a[15:0]} + {4'd0, port_addr[15:3]})};
+            lim_lhs17_c = iobp_p1[17:1];
             lim_rhs_c   = segs[SEG_TR].limit;
         end else if (aux_op == SEGLD_VME_CHK) begin
             lin_base_c  = segs[SEG_TR].base;
-            lin_off_c   = {16'd0, op_a[15:0]} - 32'd32 + {27'd0, op_b[7:3]};
+            lin_off_c   = {16'd0, op_a[15:0]} + {27'h7FF_FFFF, op_b[7:3]};
             lim_lhs17_c = lin_off_c[16:0];
             lim_rhs_c   = segs[SEG_TR].limit;
         end
@@ -147,31 +150,51 @@ module p55c_sys_exec
 
     logic [31:0] s1_op_a_q, s1_op_b_q, s1_lin_base_q, s1_lin_off_q;
     wire  [31:0] s1_lin_sum_q = s1_lin_base_q + s1_lin_off_q;
-    logic [16:0] s1_lim_lhs17_q, s1_lim_rhs17_q;
-    logic        s1_lim_rhs_hi_nz_q;
+    logic        s1_lim_gt_q;
+    logic        s1_tr_vme_bad_q;
+    logic        s1_bound_fail_q;
+    logic        s1_is_ltr_q;
+    logic        s1_is_verr_q;
+    logic [2:0]  s1_eff_seg_q;
+    logic        s1_is_ss_q;
+    logic        s1_is_cs_q;
+    logic [3:0]  s1_u_imm4_q;
+    logic [3:0]  s1_aux_op_q;
     seg_desc_t   s1_cur_seg_q;
-    wire         s1_lim_gt_q = !s1_lim_rhs_hi_nz_q && (s1_lim_lhs17_q > s1_lim_rhs17_q);
 
     assign s1_seg_dsc_o = s1_cur_seg_q;
 
+    logic bnd_fail_c;
+    always_comb begin
+        logic signed [31:0] bv_c, blo_c, bhi_c;
+        if (dec_op32) begin
+            bv_c  = inst_reg_val;
+            blo_c = bnd_lo;
+            bhi_c = bnd_hi;
+        end else begin
+            bv_c  = {{16{inst_reg_val[15]}}, inst_reg_val[15:0]};
+            blo_c = {{16{bnd_lo[15]}}, bnd_lo[15:0]};
+            bhi_c = {{16{bnd_hi[15]}}, bnd_hi[15:0]};
+        end
+        bnd_fail_c = (bv_c < blo_c) || (bv_c > bhi_c);
+    end
+
     always_ff @(posedge clk_cpu) begin
-        if (rst) begin
-            s1_op_a_q          <= 32'd0;
-            s1_op_b_q          <= 32'd0;
-            s1_lin_base_q      <= 32'd0;
-            s1_lin_off_q       <= 32'd0;
-            s1_lim_lhs17_q     <= 17'd0;
-            s1_lim_rhs17_q     <= 17'd0;
-            s1_lim_rhs_hi_nz_q <= 1'b0;
-            s1_cur_seg_q       <= '0;
-        end else if (s1_latch) begin
+        if (s1_latch) begin
             s1_op_a_q          <= op_a;
             s1_op_b_q          <= op_b;
             s1_lin_base_q      <= lin_base_c;
             s1_lin_off_q       <= lin_off_c;
-            s1_lim_lhs17_q     <= lim_lhs17_c;
-            s1_lim_rhs17_q     <= lim_rhs_c[16:0];
-            s1_lim_rhs_hi_nz_q <= (lim_rhs_c[31:17] != 15'd0);
+            s1_lim_gt_q        <= (lim_rhs_c[31:17] == 15'd0) && (lim_lhs17_c > lim_rhs_c[16:0]);
+            s1_tr_vme_bad_q    <= !segs[SEG_TR].usable || (segs[SEG_TR].limit < 32'd103);
+            s1_bound_fail_q    <= bnd_fail_c;
+            s1_is_ltr_q        <= !u_imm[0] && dec_modrm[3];
+            s1_is_verr_q       <= (dec_modrm[5:3] == 3'd4);
+            s1_eff_seg_q       <= eff_seg;
+            s1_is_ss_q         <= (eff_seg == SEG_SS);
+            s1_is_cs_q         <= (eff_seg == SEG_CS);
+            s1_u_imm4_q        <= u_imm[3:0];
+            s1_aux_op_q        <= aux_op;
             s1_cur_seg_q       <= segs[seg_mux_idx];
         end
     end
@@ -196,7 +219,7 @@ module p55c_sys_exec
         fault_has_err    = 1'b1;
 
         seg_wr_en        = 1'b0;
-        seg_wr_idx       = eff_seg;
+        seg_wr_idx       = s1_eff_seg_q;
         seg_wr_val       = s1_cur_seg_q;
         cpl_wr_en        = 1'b0;
         cpl_wr_val       = cpl;
@@ -230,7 +253,7 @@ module p55c_sys_exec
 
         case (alu_op)
             ALU_FLAG_OP: begin
-                case (u_imm[3:0])
+                case (s1_u_imm4_q)
                     4'd0: begin fl_new[FL_CF] = 1'b0; flags_wr_en = 1'b1; end
                     4'd1: begin fl_new[FL_CF] = 1'b1; flags_wr_en = 1'b1; end
                     4'd2: begin fl_new[FL_CF] = ~eflags[FL_CF]; flags_wr_en = 1'b1; end
@@ -371,10 +394,10 @@ module p55c_sys_exec
             end
 
             ALU_SEG_LD: begin
-                case (aux_op)
+                case (s1_aux_op_q)
                     SEGLD_REAL: begin
                         seg_wr_en         = 1'b1;
-                        seg_wr_idx        = eff_seg;
+                        seg_wr_idx        = s1_eff_seg_q;
                         seg_wr_val        = s1_cur_seg_q;
                         seg_wr_val.sel    = s1_op_a_q[15:0];
                         seg_wr_val.base   = {12'd0, s1_op_a_q[15:0], 4'd0};
@@ -382,9 +405,9 @@ module p55c_sys_exec
                         if (vm) begin
                             seg_wr_val.limit = 32'h0000_FFFF;
                             seg_wr_val.d_b   = 1'b0;
-                            seg_wr_val.ar    = (eff_seg == SEG_CS) ? 8'hFB : 8'hF3;
+                            seg_wr_val.ar    = s1_is_cs_q ? 8'hFB : 8'hF3;
                         end
-                        if (eff_seg == SEG_SS && !u_imm[0]) begin
+                        if (s1_is_ss_q && !s1_u_imm4_q[0]) begin
                             set_int_shadow = 1'b1;
                         end
                     end
@@ -395,19 +418,19 @@ module p55c_sys_exec
                         logic [7:0]  fvec;
                         s_in    = s1_op_a_q[15:0];
                         use_ldt = s_in[2];
-                        fvec    = (u_imm[1:0] == 2'd3) ? EXC_TS : EXC_GP;
+                        fvec    = (s1_u_imm4_q[1:0] == 2'd3) ? EXC_TS : EXC_GP;
 
-                        if (u_imm[1:0] == 2'd2 && cpl != 2'd0) begin
+                        if (s1_u_imm4_q[2] && cpl != 2'd0) begin
                             fault_valid = 1'b1;
                         end else if (s_in[15:2] == 14'd0) begin
-                            if (u_imm[1:0] == 2'd1) begin
+                            if (s1_u_imm4_q[1:0] == 2'd1) begin
                                 fault_valid = 1'b1;
                                 fault_vec   = fvec;
                             end else begin
                                 uzf = 1'b1;
                                 res = 32'd0;
                             end
-                        end else if (u_imm[1:0] == 2'd2 && use_ldt) begin
+                        end else if (s1_u_imm4_q[1:0] == 2'd2 && use_ldt) begin
                             fault_valid = 1'b1;
                             fault_err   = {s_in[15:2], 2'b00};
                         end else if ((use_ldt && !segs[SEG_LDTR].usable) || s1_lim_gt_q) begin
@@ -422,16 +445,16 @@ module p55c_sys_exec
 
                     SEGLD_DATA: begin
                         if (sel[15:2] == 14'd0) begin
-                            if (eff_seg == SEG_SS) begin
+                            if (s1_is_ss_q) begin
                                 fault_valid = 1'b1;
                             end else begin
                                 seg_wr_en         = 1'b1;
-                                seg_wr_idx        = eff_seg;
+                                seg_wr_idx        = s1_eff_seg_q;
                                 seg_wr_val        = '0;
                                 seg_wr_val.sel    = sel;
                                 seg_wr_val.usable = 1'b0;
                             end
-                        end else if (eff_seg == SEG_SS) begin
+                        end else if (s1_is_ss_q) begin
                             if (!s_bit || dtype[3] || !dtype[1] || (rpl != cpl) || (dpl != cpl)) begin
                                 fault_valid = 1'b1;
                                 fault_err   = err_sel;
@@ -443,7 +466,7 @@ module p55c_sys_exec
                                 seg_wr_en      = 1'b1;
                                 seg_wr_idx     = SEG_SS;
                                 seg_wr_val     = parsed_desc;
-                                set_int_shadow = !u_imm[0];
+                                set_int_shadow = !s1_u_imm4_q[0];
                             end
                         end else begin
                             logic ok_type, ok_priv;
@@ -458,7 +481,7 @@ module p55c_sys_exec
                                 fault_err   = err_sel;
                             end else begin
                                 seg_wr_en  = 1'b1;
-                                seg_wr_idx = eff_seg;
+                                seg_wr_idx = s1_eff_seg_q;
                                 seg_wr_val = parsed_desc;
                             end
                         end
@@ -519,7 +542,7 @@ module p55c_sys_exec
 
                     SEGLD_LDTR: begin
                         logic is_ltr;
-                        is_ltr = !u_imm[0] && dec_modrm[3];
+                        is_ltr = s1_is_ltr_q;
                         if (sel[15:2] == 14'd0) begin
                             if (is_ltr) begin
                                 fault_valid = 1'b1;
@@ -564,7 +587,7 @@ module p55c_sys_exec
 
                     SEGLD_IDT_GATE: begin
                         logic [15:0] idt_err;
-                        idt_err = {5'd0, tmp_t2[7:0], 2'b10, !exc_is_sw_q};
+                        idt_err = {5'd0, tmp_t2[7:0], 2'b01, !exc_is_sw_q};
                         if (s_bit || !(dtype == 4'd5 || dtype == 4'd6 || dtype == 4'd7 ||
                                        dtype == 4'd14 || dtype == 4'd15)) begin
                             fault_valid = 1'b1;
@@ -744,15 +767,7 @@ module p55c_sys_exec
             ALU_DESC_CHK: begin
                 case (u_imm[3:0])
                     4'd0: begin // BOUND
-                        logic signed [31:0] v, lo, hi;
-                        if (dec_op32) begin
-                            v = inst_reg_val; lo = s1_op_a_q; hi = s1_op_b_q;
-                        end else begin
-                            v  = {{16{inst_reg_val[15]}}, inst_reg_val[15:0]};
-                            lo = {{16{s1_op_a_q[15]}}, s1_op_a_q[15:0]};
-                            hi = {{16{s1_op_b_q[15]}}, s1_op_b_q[15:0]};
-                        end
-                        if (v < lo || v > hi) begin
+                        if (s1_bound_fail_q) begin
                             fault_valid   = 1'b1;
                             fault_vec     = EXC_BR;
                             fault_has_err = 1'b0;
@@ -790,7 +805,7 @@ module p55c_sys_exec
                                             dtype == 4'd9 || dtype == 4'd11)) ok = 1'b0;
                             res = d_hi[23] ? {lim20, 12'hFFF} : {12'd0, lim20};
                             uzf = ok;
-                        end else if (dec_modrm[5:3] == 3'd4) begin
+                        end else if (s1_is_verr_q) begin
                             ok  = s_bit && (!dtype[3] || dtype[1]) &&
                                   ((dtype[3] && dtype[2]) || ((dpl >= cpl) && (dpl >= rpl)));
                             uzf = 1'b0;
@@ -841,10 +856,10 @@ module p55c_sys_exec
                         end
                     end
 
-                    4'd6: begin // V86 INT n check
+                    4'd6: begin // V86 INT n / INT3 / INTO check
                         if (vm && dec_opcode == 8'hCD) begin
                             if (vme) begin
-                                if (!segs[SEG_TR].usable || segs[SEG_TR].limit < 32'd103) begin
+                                if (s1_tr_vme_bad_q) begin
                                     fault_valid = 1'b1;
                                 end else begin
                                     uzf = 1'b1;
@@ -855,6 +870,8 @@ module p55c_sys_exec
                             end else begin
                                 uzf = 1'b0;
                             end
+                        end else if (vm && (iopl < 2'd3)) begin
+                            fault_valid = 1'b1;
                         end else begin
                             uzf = 1'b0;
                         end
@@ -863,7 +880,7 @@ module p55c_sys_exec
                     4'd7: begin // IDT descriptor address + limit check
                         if (s1_lim_gt_q) begin
                             fault_valid = 1'b1;
-                            fault_err   = {5'd0, s1_op_a_q[7:0], 2'b10, !exc_is_sw_q};
+                            fault_err   = {5'd0, s1_op_a_q[7:0], 2'b01, !exc_is_sw_q};
                         end else begin
                             res = s1_lin_sum_q;
                         end

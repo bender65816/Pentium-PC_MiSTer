@@ -20,7 +20,7 @@ module sio_fifo_m10k #(
     output logic             full
 );
 
-    (* ramstyle = "M10K" *) logic [WIDTH-1:0] mem [0:15];
+    (* ramstyle = "M10K, no_rw_check" *) logic [WIDTH-1:0] mem [0:15];
     logic [WIDTH-1:0] ram_q;
 
     logic [3:0]       rptr_q, wptr_q;

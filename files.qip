@@ -10,10 +10,30 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/isa_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/aud_sdram_pkg.sv
 
 # Track P1A: P55C integer core & L2 cache
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/cpu_p55c_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_btb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_tlb_ptw.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_l1i.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_l1d.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_alu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_muldiv.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_decode.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_urom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_sys_exec.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/p55c_core.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cache/l2_cache.sv
 
 # Track P1B: True 80-bit x87 FPU & 64-bit MMX SIMD
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_00_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_regfile.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_round.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_addsub.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_mul64.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_divsqrt.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_trans_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_trans_ucode.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/fpu_trans.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mmx_alu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/p55c_fpu_mmx.sv
 
 # Track P1C: Intel 430TX Northbridge & PIIX4 Southbridge
@@ -56,5 +76,6 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/audio_subsys.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/rtl8029_pci.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/ddr3_burst_arb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/net/audio_out_resampler.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu_pll_reconfig.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pentium_pc_top.sv
 set_global_assignment -name SYSTEMVERILOG_FILE PentiumPC.sv

@@ -35,7 +35,9 @@ RTL_SRCS := \
 all: lint fw
 
 lint: lint-units
+	$(VERILATOR) $(VLINT_FLAGS) --top-module cpu_pll_reconfig $(ROOT)/rtl/cpu_pll_reconfig.sv
 	$(VERILATOR) $(VLINT_FLAGS) --top-module pentium_pc_top $(PKG_SRCS) $(RTL_SRCS)
+	$(VERILATOR) $(VLINT_FLAGS) -GENABLE_AWE32=0 -GENABLE_GUS=1 --top-module pentium_pc_top $(PKG_SRCS) $(RTL_SRCS)
 
 lint-units:
 	$(VERILATOR) $(VLINT_FLAGS) --top-module p1a_syn_top \
@@ -59,7 +61,7 @@ lint-units:
 		$(ROOT)/quartus_unit/p1e_syn/p1e_syn_top.sv
 	$(VERILATOR) $(VLINT_FLAGS) --top-module p1f_syn_top \
 		$(ROOT)/rtl/pkg/isa_pkg.sv $(ROOT)/rtl/pkg/aud_sdram_pkg.sv \
-		$(wildcard $(ROOT)/rtl/audio/*.sv) \
+		$(ROOT)/rtl/isa/sio_fifo_m10k.sv $(wildcard $(ROOT)/rtl/audio/*.sv) \
 		$(ROOT)/quartus_unit/p1f_syn/p1f_syn_top.sv
 	$(VERILATOR) $(VLINT_FLAGS) --top-module p2a_sta_top \
 		$(ROOT)/rtl/pkg/ddr3_map_pkg.sv $(ROOT)/rtl/pkg/p55c_fpu_mmx_pkg.sv $(ROOT)/rtl/pkg/host_bus_pkg.sv \
@@ -83,3 +85,26 @@ clean:
 -include p1f/track.mk
 -include p2a/track.mk
 -include p2b/track.mk
+
+# Wave 3 full-system end-to-end Verilator bring-up target (P55C + x87/MMX + 256 KB L2 + SoC)
+FULL_BUILD := build/full
+FULL_BIN   := $(FULL_BUILD)/Vtb_pentium_full_wrap
+FULL_SV    := $(PKG_SRCS) $(filter-out $(ROOT)/rtl/pll_%.v,$(RTL_SRCS)) tb_pentium_full_wrap.sv
+
+.PHONY: build-full test-full
+
+$(FULL_BIN): $(FULL_SV) tb_pentium_full.cpp
+	@mkdir -p $(FULL_BUILD) /tmp/pentium_shots
+	$(VERILATOR) --cc --exe --build -j 0 -O3 --threads 4 \
+		-CFLAGS "-O3 -march=native -std=c++17" \
+		-MAKEFLAGS 'OPT_FAST="-O3 -march=native" OPT_SLOW="-O2"' \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		--x-assign 0 --x-initial 0 \
+		--Mdir $(FULL_BUILD) --top-module tb_pentium_full_wrap \
+		$(FULL_SV) tb_pentium_full.cpp
+
+build-full: $(FULL_BIN)
+
+test-full: $(FULL_BIN)
+	@mkdir -p /tmp/pentium_shots
+	./$(FULL_BIN) $(FULL_ARGS)

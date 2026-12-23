@@ -601,19 +601,41 @@ r3_gp_resume:
     cmpl $13, exc_seen_vec
     jne fail_t5
 
+    /* Verify CPL==3: attempting LTR must STILL trap to #GP(0) */
+    movl $0, exc_seen_vec
+    movl $r3_ltr_gp_resume, exc_resume_eip
+    movw $0x53, %ax
+    ltr %ax
+r3_ltr_gp_resume:
+    cmpl $13, exc_seen_vec
+    jne fail_t5
+
     /* Call Ring 0 via 32-bit Call Gate (selector 0x48, DPL=3)! */
     movl $0, callgate_ran
     lcall $0x48, $0
     cmpl $0xCAFEBABE, callgate_ran
     jne fail_t5
 
-    /* Return from Ring 3 back to Ring 0 via DPL=3 SW INT 0x40 */
-    int $0x40
+    /* Ring-3 Hardware Task Switch: LCALL DPL=3 TSS3 (0x53) -> Ring-3 IRETD (NT=1) back! */
+    movl $0, task2_ran
+    lcall $0x53, $0
+    cmpl $0x3333CA11, task2_ran
+    jne fail_t5
+
+    /* Ring-3 Hardware Task Switch: LJMP DPL=3 TSS3 (0x53) -> clears TSS1 busy & runs TSS3 -> INT 0x40! */
+    ljmp $0x53, $0
 
 ring0_after_r3:
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
+    cmpl $0x33334A4D, task2_ran
+    jne fail_t5
+    /* Restore TR back to TSS1 (0x38) after Ring-3 LJMP task switch */
+    andl $0xFFFFFDFF, gdt_table + 0x38 + 4
+    movw $0x0038, %ax
+    ltr %ax
+    clts
 
     /* Hardware Task Switch: CALL TSS2 (selector 0x40) -> Task 2 runs -> IRETD back! */
     movl $0, task2_ran
@@ -678,6 +700,20 @@ task2_entry:
     jz fail_t5
     movl $0x7A5C2222, task2_ran
     iretl
+
+task3_r3_entry:
+    /* Running at Ring 3 (CS=0x1B, SS=0x33) inside DPL=3 TSS3!
+     * First invocation (via LCALL 0x53): NT==1 -> set 0x3333CA11 & IRETD back to Ring-3 TSS1!
+     * Second invocation (via LJMP 0x53): NT==0 -> set 0x33334A4D & INT 0x40 back to Ring 0! */
+    movl $0x3333CA11, task2_ran
+    iretl
+    /* After IRETD task switch returns to TSS1, TSS3 saved EIP points right here! */
+    pushfl
+    popl %eax
+    testl $0x4000, %eax
+    jnz fail_t5
+    movl $0x33334A4D, task2_ran
+    int $0x40
 
 fail_t5:
     FAIL 0x0005
@@ -785,6 +821,78 @@ pf_esp_rollback_done:
     cmpl $14, exc_seen_vec
     jne fail_t6
     cmpl $0x0040201C, %eax          /* ESP must roll back to exact pre-PUSHAL 0x0040201C! */
+    jne fail_t6
+
+    /* Same-64KB cross-set DTLB aliasing & read->write dirty-upgrade + INVLPG regression:
+     * Map VA 0x0040_A000 (set 0xA -> PA 0x0008_4000) and VA 0x0040_B000 (set 0xB -> PA 0x0008_5000)
+     * sharing identical tag [31:16] = 0x0040 and identical 12-bit page offset 0x25C. */
+    movl $0x00084003, 0x0002A028    /* PT1[0xA]: VA 0x0040_A000 -> PA 0x0008_4000 (P|RW, A=0,D=0) */
+    movl $0x00085003, 0x0002A02C    /* PT1[0xB]: VA 0x0040_B000 -> PA 0x0008_5000 (P|RW, A=0,D=0) */
+    invlpg 0x0040A25C
+    invlpg 0x0040B25C
+    movl $0x20585049, 0x0008425C    /* Poison set 0xA offset 0x25C with "IPX " */
+    movl $0x00000000, 0x0008525C
+    /* Read then write both pages (forcing read PTW + dirty-bit upgrade PTW in place) */
+    movl 0x0040A25C, %eax
+    cmpl $0x20585049, %eax
+    jne fail_t6
+    movl %esp, %ebp
+    movl $0x0040B260, %esp
+    call dtlb_set_alias_callee      /* Pushes return EIP to 0x0040_B25C, touches set 0xA, RET pops 0x0040_B25C */
+    movl %ebp, %esp
+    cmpl $0x1122A55A, %eax
+    jne fail_t6
+    /* Remap set 0xA to PA 0x0008_6000 and verify zero duplicate DTLB tags remain */
+    movl $0x77889900, 0x0008625C
+    movl $0x00086003, 0x0002A028
+    invlpg 0x0040A25C
+    cmpl $0x77889900, 0x0040A25C
+    jne fail_t6
+
+    /* REP INSD demand-paged #PF restart regression (zero dropped I/O FIFO dwords):
+     * Map PT1[0xC] (VA 0x0040_C000 -> PA 0x0008_7000, RW) and leave PT1[0xD] (VA 0x0040_D000)
+     * not-present (0). Stream 6 dwords from sequential FIFO port 0xF8 into 0x0040_CFF8..0x0040_D00F:
+     * dwords 0..1 write to 0x40CFF8..0x40CFFC; dword 2 faults on 0x40D000 BEFORE port 0xF8 is popped;
+     * isr_pf maps PT1[0xD] -> PA 0x0008_8003 and IRETD resumes REP INSD with 0 lost FIFO words! */
+    movl $0x00087003, 0x0002A030    /* PT1[0xC]: VA 0x0040_C000 -> PA 0x0008_7000 */
+    movl $0x00000000, 0x0002A034    /* PT1[0xD]: VA 0x0040_D000 -> P=0 (demand fault) */
+    invlpg 0x0040CFF8
+    invlpg 0x0040D000
+    movl $0, exc_seen_vec
+    movl $0x0002A034, pf_fix_pte_addr
+    movl $0x00088003, pf_fix_pte_val
+    movl $0x51000000, %eax
+    outl %eax, $0xF8
+    movl $0x0040CFF8, %edi
+    movl $6, %ecx
+    movw $0x00F8, %dx
+    cld
+    rep insl
+    cmpl $14, exc_seen_vec
+    jne fail_t6
+    cmpl $2, exc_seen_err           /* P=0, W=1, U=0 */
+    jne fail_t6
+    movl %cr2, %eax
+    cmpl $0x0040D000, %eax
+    jne fail_t6
+    testl %ecx, %ecx
+    jnz fail_t6
+    cmpl $0x0040D010, %edi
+    jne fail_t6
+    cmpl $0x51000000, 0x00087FF8
+    jne fail_t6
+    cmpl $0x51000001, 0x00087FFC
+    jne fail_t6
+    cmpl $0x51000002, 0x00088000
+    jne fail_t6
+    cmpl $0x51000003, 0x00088004
+    jne fail_t6
+    cmpl $0x51000004, 0x00088008
+    jne fail_t6
+    cmpl $0x51000005, 0x0008800C
+    jne fail_t6
+    inl $0xF8, %eax
+    cmpl $0x51000006, %eax          /* Next FIFO read must be 6 (proving exact 6 pops, 0 wasted) */
     jne fail_t6
 
     /* Disable paging cleanly for subsequent physical tests */
@@ -994,8 +1102,45 @@ test9_start:
     cmpl $0x22222222, %eax
     jne fail_t9
 
+    /* Same-set L1I snoop + cold refill + tight-loop BTB same-index write-through check:
+     * Place two functions 4 KB apart (0x00088000 and 0x00089000, identical L1I set [11:5]=0). */
+    movb $0xB8,       0x00088000
+    movl $0x33333333, 0x00088001
+    movb $0xC3,       0x00088005
+    movb $0xB8,       0x00089000
+    movl $0x44444444, 0x00089001
+    movb $0xC3,       0x00089005
+    movl $0x00088000, %esi
+    call *%esi
+    cmpl $0x33333333, %eax
+    jne fail_t9
+    /* Modify hot 0x00088001 and immediately call cold same-set 0x00089000, then re-call 0x00088000 */
+    movl $0x55555555, 0x00088001
+    movl $0x00089000, %edi
+    call *%edi
+    cmpl $0x44444444, %eax
+    jne fail_t9
+    call *%esi
+    cmpl $0x55555555, %eax
+    jne fail_t9
+
+    /* Tight loop exercising BTB same-index F1 lookup + WB update write-through */
+    movl $32, %ecx
+    xorl %eax, %eax
+1:  addl $3, %eax
+    decl %ecx
+    jnz 1b
+    cmpl $96, %eax
+    jne fail_t9
+
     PASS 9
     jmp test10_start
+
+dtlb_set_alias_callee:
+    /* Touch set 0xA (VA 0x0040_A25C) right before RET pops from set 0xB (VA 0x0040_B25C) */
+    movl $0x20585049, 0x0040A25C
+    movl $0x1122A55A, %eax
+    ret
 
 smc_target:
     .byte 0xB8
@@ -1071,6 +1216,103 @@ test10_start:
     cmpl $0x55AA7788, %eax
     jne fail_t10
 
+    /* L1I 4-way victim-set partial-refill flush regression (IF_WR0/IF_WR1 vs WB branch flush):
+     * Populate 4 32-byte functions at 0x000A0200..0x000A3200 (all mapping to L1I set 0x10,
+     * spanning both 16-byte half-lines +0x00 and +0x10), then sweep 1-cycle-stepped unseen
+     * fall-through branches at 0x000A41FE..0x000AE1FE into INT3-filled 0x000A4200..0x000AE200
+     * (also L1I set 0x10) while an EX IMUL delays WB branch resolution across IF_WAIT/IF_WR0/IF_WR1. */
+    xorl %ebx, %ebx                 /* way index w = 0..3 */
+1:  movl %ebx, %edi
+    shll $12, %edi
+    addl $0x000A0200, %edi
+    movl $0x90909090, %eax
+    movl $8, %ecx
+    rep stosl                       /* fill 32B with NOPs */
+    subl $32, %edi
+    leal 1(%ebx), %edx
+    imull $0x01000001, %edx, %eax
+    movb $0x05, (%edi)              /* half 0 (+0x00): addl $imm_lo, %eax */
+    movl %eax, 1(%edi)
+    imull $0x10010100, %edx, %eax
+    movb $0x05, 16(%edi)            /* half 1 (+0x10): addl $imm_hi, %eax; ret */
+    movl %eax, 17(%edi)
+    movb $0xC3, 21(%edi)
+    incl %ebx
+    cmpl $4, %ebx
+    jl 1b
+
+    xorl %ebx, %ebx                 /* delay step k = 0..10 */
+2:  /* Build unseen branch stub in set 0x0F (0x000A41E0 + k*0x1000) & INT3 poison in set 0x10 (+0x200) */
+    movl %ebx, %edi
+    shll $12, %edi
+    addl $0x000A41E0, %edi
+    movl $0x90909090, %eax
+    movl $8, %ecx
+    rep stosl                       /* +0x1E0..0x1FF = NOPs */
+    movl $0xCCCCCCCC, %eax
+    movl $8, %ecx
+    rep stosl                       /* +0x200..0x21F = INT3 (set 0x10) */
+    subl $64, %edi                  /* edi = trap_page + 0x1E0 */
+    movb $0xC3, (%edi)              /* +0x1E0: ret */
+    movw $0xC985, 28(%edi)          /* +0x1FC: testl %ecx, %ecx */
+    movw $0xE075, 30(%edi)          /* +0x1FE: jnz +0x1E0 (fall-through = +0x200) */
+    movl $25, %eax
+    subl %ebx, %eax                 /* entry offset = 0x1F9 - k */
+    movb $0x0F, (%edi,%eax,1)       /* imull %esi, %edx (0F AF D6) */
+    movb $0xAF, 1(%edi,%eax,1)
+    movb $0xD6, 2(%edi,%eax,1)
+    leal (%edi,%eax,1), %ebp        /* save stub entry in %ebp */
+
+    /* Warm all 4 ways of L1I set 0x10 (twice) and verify baseline sum = 0xAA0A0A0A */
+    xorl %eax, %eax
+    call 0x000A0200
+    call 0x000A1200
+    call 0x000A2200
+    call 0x000A3200
+    cmpl $0xAA0A0A0A, %eax
+    jne fail_t10
+    xorl %eax, %eax
+    call 0x000A0200
+    call 0x000A1200
+    call 0x000A2200
+    call 0x000A3200
+    cmpl $0xAA0A0A0A, %eax
+    jne fail_t10
+
+    /* Trigger speculative L1I set 0x10 refill of +0x200 aborted by WB taken-branch flush */
+    movl $1, %ecx
+    movl $7, %esi
+    movl $3, %edx
+    call *%ebp
+
+    /* Call all 4 original lines in set 0x10: any half-line corruption executes INT3 or bad sum! */
+    xorl %eax, %eax
+    call 0x000A0200
+    call 0x000A1200
+    call 0x000A2200
+    call 0x000A3200
+    cmpl $0xAA0A0A0A, %eax
+    jne fail_t10
+
+    incl %ebx
+    cmpl $11, %ebx
+    jl 2b
+
+    /* Regression: WBINVD colliding with an in-flight L1I demand refill on the next cache line
+     * (0x000AF1FC: wbinvd; nop; -> 0x000AF200: movl $0x77BB55CC, %eax; ret). */
+    movl $0x000AF1F0, %edi
+    movl $0x90909090, %eax
+    movl $12, %ecx
+    rep stosl
+    movw $0x090F, 0x000AF1FD        /* +0x1FD..1FE: wbinvd (0F 09), +0x1FF: nop -> crosses into uncached 0x000AF200! */
+    movb $0xB8,   0x000AF200        /* +0x200: movl $0x77BB55CC, %eax; ret */
+    movl $0x77BB55CC, 0x000AF201
+    movb $0xC3,   0x000AF205
+    xorl %eax, %eax
+    call 0x000AF1FC
+    cmpl $0x77BB55CC, %eax
+    jne fail_t10
+
     PASS 10
     /* Signal all tests complete! */
     PASS 0xFFFF
@@ -1141,6 +1383,24 @@ setup_tss:
     movw $0x0010,      0x00025058   /* FS */
     movw $0x0010,      0x0002505C   /* GS */
     movw $0x0068,      0x00025066   /* IOBP */
+
+    /* TSS3 (0x00025800, 128B, DPL=3): Ring-3 task (CS=0x1B, DS/ES/SS=0x33, ESP0=0x1B800, SS0=0x10) */
+    movl $0x00025800, %edi
+    xorl %eax, %eax
+    movl $32, %ecx
+    rep stosl
+    movl $0x0001B800,    0x00025804 /* ESP0 */
+    movw $0x0010,        0x00025808 /* SS0 */
+    movl $task3_r3_entry,0x00025820 /* EIP */
+    movl $0x00003002,    0x00025824 /* EFLAGS (IOPL=3, matching DPMI Ring-3 dispatcher) */
+    movl $0x0001B000,    0x00025838 /* ESP */
+    movw $0x0033,        0x00025848 /* ES */
+    movw $0x001B,        0x0002584C /* CS */
+    movw $0x0033,        0x00025850 /* SS */
+    movw $0x0033,        0x00025854 /* DS */
+    movw $0x0033,        0x00025858 /* FS */
+    movw $0x0033,        0x0002585C /* GS */
+    movw $0x0068,        0x00025866 /* IOBP */
     ret
 
 default_exc:
@@ -1213,11 +1473,20 @@ isr_gp:
 
 isr_pf:
     pushl %eax
+    pushl %edx
     movl $14, exc_seen_vec
-    movl 4(%esp), %eax
+    movl 8(%esp), %eax
     movl %eax, exc_seen_err
-    movl exc_resume_eip, %eax
-    movl %eax, 8(%esp)
+    movl pf_fix_pte_addr, %edx
+    testl %edx, %edx
+    jz 1f
+    movl pf_fix_pte_val, %eax
+    movl %eax, (%edx)
+    movl $0, pf_fix_pte_addr
+    jmp 2f
+1:  movl exc_resume_eip, %eax
+    movl %eax, 12(%esp)
+2:  popl %edx
     popl %eax
     addl $4, %esp
     iretl
@@ -1250,6 +1519,7 @@ gdt_table:
     .word 0x0008
     .word 0xEC00
     .word 0x0000
+    .quad 0x0000E9025800007F        /* 0x50: TSS3 (base=0x00025800, lim=0x7F, DPL=3 avail 32b) */
 gdt_end:
 
 gdt_desc:
@@ -1263,6 +1533,8 @@ idt_desc:
 exc_seen_vec:    .long 0
 exc_seen_err:    .long 0
 exc_resume_eip:  .long 0
+pf_fix_pte_addr: .long 0
+pf_fix_pte_val:  .long 0
 callgate_ran:    .long 0
 task2_ran:       .long 0
 irq20_ran:       .long 0

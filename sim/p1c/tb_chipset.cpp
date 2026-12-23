@@ -1173,6 +1173,38 @@ int main(int argc, char** argv) {
     env.check(pbm_got_rvalid && pbm_val == 0x13572468u,
               "T12: External pci_bm_req coherent read completes after dirty snoop wb_done");
 
+    // =========================================================================
+    // TEST 13: ATA-4 absent-Slave probe, broadcast 0x90 diagnostic, and SRST from Slave
+    // =========================================================================
+    std::printf("[T13] ATA-4 absent-Slave probe + 0x90 diagnostic + SRST Device-0 recovery\n");
+    // Probe absent Primary Slave (0x1F6 = 0xB0) with IDENTIFY (0xEC): must not pollute Master ERR bit
+    env.io_outb(0x01F6, 0xB0u);
+    env.io_outb(0x01F7, 0xECu);
+    uint8_t slv_sts = env.io_inb(0x01F7);
+    env.io_outb(0x01F6, 0xA0u);
+    uint8_t mst_sts = env.io_inb(0x01F7);
+    uint8_t mst_ast = env.io_inb(0x03F6);
+    env.check(slv_sts == 0x00u && mst_sts == 0x50u && mst_ast == 0x50u,
+              "T13a: Absent-Slave 0xEC probe returns 0x00 and preserves Master Status 0x50 (ERR=0)");
+
+    // Broadcast EXECUTE DEVICE DIAGNOSTIC (0x90) while Slave selected, then check Device 0 signature
+    env.io_outb(0x01F6, 0xB0u);
+    env.io_outb(0x01F7, 0x90u);
+    env.io_outb(0x01F6, 0xA0u);
+    env.check(env.io_inb(0x01F1) == 0x01u && env.io_inb(0x01F2) == 0x01u &&
+              env.io_inb(0x01F3) == 0x01u && env.io_inb(0x01F4) == 0x00u &&
+              env.io_inb(0x01F5) == 0x00u && env.io_inb(0x01F7) == 0x50u,
+              "T13b: Broadcast 0x90 diagnostic from Slave sets ATA-4 Device 0 signature cleanly");
+
+    // Pulse SRST (0x3F6 bit 2) while Slave (0xB0) is selected: SRST must restore Device 0 (0xA0, 0x50)
+    env.io_outb(0x01F6, 0xB0u);
+    env.io_outb(0x03F6, 0x04u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.io_outb(0x03F6, 0x00u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(env.io_inb(0x01F6) == 0xA0u && env.io_inb(0x01F7) == 0x50u && env.io_inb(0x01F1) == 0x01u,
+              "T13c: ATA-4 SRST from Slave selection restores Device 0 selection (0xA0) and Status 0x50");
+
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
                 env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);
     return (env.fail_cnt == 0) ? 0 : 1;

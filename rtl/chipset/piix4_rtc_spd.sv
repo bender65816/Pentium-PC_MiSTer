@@ -51,66 +51,57 @@ module piix4_rtc_spd (
     logic [15:0] cmos_sum_q;
     logic [7:0]  spd_sum_q;
 
-    logic [15:0] ext_mem_kb;
+    logic [15:0] ext_mem_kb, ext_mem2_64k;
     logic [7:0]  spd_rows, spd_cols, spd_banks, spd_dens;
 
     always_comb begin
         case (cfg_ram_sz)
-            3'd0: begin ext_mem_kb = 16'hFFFF; spd_rows = 8'd12; spd_cols = 8'd10; spd_banks = 8'd2; spd_dens = 8'h20; end
-            3'd1: begin ext_mem_kb = 16'hFFFF; spd_rows = 8'd12; spd_cols = 8'd9;  spd_banks = 8'd2; spd_dens = 8'h10; end
-            3'd2: begin ext_mem_kb = 16'hFC00; spd_rows = 8'd12; spd_cols = 8'd9;  spd_banks = 8'd1; spd_dens = 8'h08; end
-            3'd3: begin ext_mem_kb = 16'h7C00; spd_rows = 8'd11; spd_cols = 8'd9;  spd_banks = 8'd1; spd_dens = 8'h04; end
-            3'd4: begin ext_mem_kb = 16'h3C00; spd_rows = 8'd11; spd_cols = 8'd8;  spd_banks = 8'd1; spd_dens = 8'h02; end
-            default: begin ext_mem_kb = 16'hFC00; spd_rows = 8'd12; spd_cols = 8'd9; spd_banks = 8'd1; spd_dens = 8'h08; end
+            3'd0: begin ext_mem_kb = 16'hFFFF; ext_mem2_64k = 16'h0F00; spd_rows = 8'd12; spd_cols = 8'd10; spd_banks = 8'd2; spd_dens = 8'h20; end
+            3'd1: begin ext_mem_kb = 16'hFFFF; ext_mem2_64k = 16'h0700; spd_rows = 8'd12; spd_cols = 8'd9;  spd_banks = 8'd2; spd_dens = 8'h10; end
+            3'd2: begin ext_mem_kb = 16'hFC00; ext_mem2_64k = 16'h0300; spd_rows = 8'd12; spd_cols = 8'd9;  spd_banks = 8'd1; spd_dens = 8'h08; end
+            3'd3: begin ext_mem_kb = 16'h7C00; ext_mem2_64k = 16'h0100; spd_rows = 8'd11; spd_cols = 8'd9;  spd_banks = 8'd1; spd_dens = 8'h04; end
+            3'd4: begin ext_mem_kb = 16'h3C00; ext_mem2_64k = 16'h0000; spd_rows = 8'd11; spd_cols = 8'd8;  spd_banks = 8'd1; spd_dens = 8'h02; end
+            default: begin ext_mem_kb = 16'hFC00; ext_mem2_64k = 16'h0300; spd_rows = 8'd12; spd_cols = 8'd9; spd_banks = 8'd1; spd_dens = 8'h08; end
         endcase
+    end
+
+    // Reset-free 512x8 M10K ROM holding static CMOS & JEDEC SPD defaults (1 M10K)
+    (* romstyle = "M10K" *) logic [7:0] def_rom [0:511];
+    logic [7:0] def_rom_q;
+
+    initial begin
+        for (int i = 0; i < 512; i = i + 1) def_rom[i] = 8'h00;
+        def_rom[9'h010] = 8'h44; def_rom[9'h012] = 8'hF0; def_rom[9'h014] = 8'h0D;
+        def_rom[9'h015] = 8'h80; def_rom[9'h016] = 8'h02; def_rom[9'h019] = 8'h2F;
+        def_rom[9'h032] = 8'h19; def_rom[9'h033] = 8'h80; def_rom[9'h039] = 8'h55;
+        def_rom[9'h100] = 8'h80; def_rom[9'h101] = 8'h08; def_rom[9'h102] = 8'h04;
+        def_rom[9'h106] = 8'h40; def_rom[9'h108] = 8'h01; def_rom[9'h109] = 8'hA0;
+        def_rom[9'h10A] = 8'h60; def_rom[9'h10C] = 8'h80; def_rom[9'h10D] = 8'h08;
+        def_rom[9'h111] = 8'h04; def_rom[9'h112] = 8'h06; def_rom[9'h11B] = 8'h14;
+        def_rom[9'h11C] = 8'h14; def_rom[9'h11D] = 8'h14; def_rom[9'h11E] = 8'h2D;
+        def_rom[9'h13E] = 8'h12; def_rom[9'h140] = 8'h7F;
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        def_rom_q <= def_rom[rst ? 9'd0 : (sweep_idx_q + 9'd1)];
     end
 
     logic [7:0] sweep_val;
     always_comb begin
-        sweep_val = 8'h00;
-        if (!sweep_idx_q[8]) begin
-            if (sweep_idx_q[7:6] == 2'b00) begin
-                case (sweep_idx_q[5:0])
-                    6'h10: sweep_val = 8'h44;
-                    6'h12: sweep_val = 8'hF0;
-                    6'h14: sweep_val = 8'h2D;
-                    6'h15: sweep_val = 8'h80;
-                    6'h16: sweep_val = 8'h02;
-                    6'h17, 6'h30: sweep_val = ext_mem_kb[7:0];
-                    6'h18, 6'h31: sweep_val = ext_mem_kb[15:8];
-                    6'h19: sweep_val = 8'h2F;
-                    6'h2E: sweep_val = cmos_sum_q[15:8];
-                    6'h2F: sweep_val = cmos_sum_q[7:0];
-                    6'h32: sweep_val = 8'h19;
-                    6'h33: sweep_val = 8'h80;
-                    default: sweep_val = 8'h00;
-                endcase
-            end
-        end else begin
-            case (sweep_idx_q[6:0])
-                7'd0:  sweep_val = 8'h80;
-                7'd1:  sweep_val = 8'h08;
-                7'd2:  sweep_val = 8'h04;
-                7'd3:  sweep_val = spd_rows;
-                7'd4:  sweep_val = spd_cols;
-                7'd5:  sweep_val = spd_banks;
-                7'd6:  sweep_val = 8'h40;
-                7'd8:  sweep_val = 8'h01;
-                7'd9:  sweep_val = 8'hA0;
-                7'd10: sweep_val = 8'h60;
-                7'd12: sweep_val = 8'h80;
-                7'd13: sweep_val = 8'h08;
-                7'd17: sweep_val = 8'h04;
-                7'd18: sweep_val = 8'h06;
-                7'd27, 7'd28, 7'd29: sweep_val = 8'h14;
-                7'd30: sweep_val = 8'h2D;
-                7'd31: sweep_val = spd_dens;
-                7'd62: sweep_val = 8'h12;
-                7'd63: sweep_val = spd_sum_q;
-                7'd64: sweep_val = 8'h7F;
-                default: sweep_val = 8'h00;
-            endcase
-        end
+        case (sweep_idx_q)
+            9'h017, 9'h030: sweep_val = ext_mem_kb[7:0];
+            9'h018, 9'h031: sweep_val = ext_mem_kb[15:8];
+            9'h02E:         sweep_val = cmos_sum_q[15:8];
+            9'h02F:         sweep_val = cmos_sum_q[7:0];
+            9'h034:         sweep_val = ext_mem2_64k[7:0];
+            9'h035:         sweep_val = ext_mem2_64k[15:8];
+            9'h103, 9'h183: sweep_val = spd_rows;
+            9'h104, 9'h184: sweep_val = spd_cols;
+            9'h105, 9'h185: sweep_val = spd_banks;
+            9'h11F, 9'h19F: sweep_val = spd_dens;
+            9'h13F, 9'h1BF: sweep_val = spd_sum_q;
+            default:        sweep_val = def_rom_q;
+        endcase
     end
 
     // MC146818A RTC timekeeping registers (binary internally)
@@ -229,26 +220,37 @@ module piix4_rtc_spd (
         endcase
     end
 
+    logic       is_data_port_q, is_rtc_ff_reg_q;
+    logic [7:0] rtc_ff_rdata_comb, rtc_ff_rdata_q;
+
     always_comb begin
-        io_rdata = 8'hFF;
-        if (is_data_port) begin
-            if (is_rtc_ff_reg) begin
-                if (rtc_rd_is_time) begin
-                    io_rdata = reg_stb_q[2] ? bin_in_mux : bin2bcd_out;
-                end else begin
-                    case (cur_cmos_idx)
-                        8'h0A: io_rdata = {1'b0, reg_sta_q[6:0]};
-                        8'h0B: io_rdata = reg_stb_q;
-                        8'h0C: io_rdata = {rtc_irq, flg_pf_q, flg_af_q, flg_uf_q, 4'h0};
-                        8'h0D: io_rdata = 8'h80;
-                        default: io_rdata = 8'h00;
-                    endcase
-                end
-            end else begin
-                io_rdata = mem_rdata_q;
-            end
+        rtc_ff_rdata_comb = 8'h00;
+        if (rtc_rd_is_time) begin
+            rtc_ff_rdata_comb = reg_stb_q[2] ? bin_in_mux : bin2bcd_out;
+        end else begin
+            case (cur_cmos_idx)
+                8'h0A: rtc_ff_rdata_comb = {1'b0, reg_sta_q[6:0]};
+                8'h0B: rtc_ff_rdata_comb = reg_stb_q;
+                8'h0C: rtc_ff_rdata_comb = {rtc_irq, flg_pf_q, flg_af_q, flg_uf_q, 4'h0};
+                8'h0D: rtc_ff_rdata_comb = 8'h80;
+                default: rtc_ff_rdata_comb = 8'h00;
+            endcase
         end
     end
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            is_data_port_q  <= 1'b0;
+            is_rtc_ff_reg_q <= 1'b0;
+            rtc_ff_rdata_q  <= 8'hFF;
+        end else if (!io_valid) begin
+            is_data_port_q  <= is_data_port;
+            is_rtc_ff_reg_q <= is_rtc_ff_reg;
+            rtc_ff_rdata_q  <= rtc_ff_rdata_comb;
+        end
+    end
+
+    assign io_rdata = !is_data_port_q ? 8'hFF : (is_rtc_ff_reg_q ? rtc_ff_rdata_q : mem_rdata_q);
 
     // Power-of-2 bit-tap periodic interrupt from Status A RS[3:0] (~1024 Hz at RS=6)
     logic per_tap, per_tap_prev_q, per_pulse;

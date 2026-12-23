@@ -151,9 +151,16 @@ module fpu_regfile
                 phys_empty_q <= 8'h00;
                 for (int i = 0; i < 8; i = i + 1) phys_tag_q[i] <= TAG_VALID;
             end else if (ftw_we) begin
-                for (int i = 0; i < 8; i = i + 1) begin
-                    phys_tag_q[i]   <= ftw_wdata[2*i +: 2];
-                    phys_empty_q[i] <= (ftw_wdata[2*i +: 2] == TAG_EMPTY);
+                if (rename_reset) begin
+                    for (int i = 0; i < 8; i = i + 1) begin
+                        phys_tag_q[i]   <= ftw_wdata[2*i +: 2];
+                        phys_empty_q[i] <= (ftw_wdata[2*i +: 2] == TAG_EMPTY);
+                    end
+                end else begin
+                    for (int i = 0; i < 8; i = i + 1) begin
+                        phys_tag_q[rename_q[i]]   <= ftw_wdata[2*i +: 2];
+                        phys_empty_q[rename_q[i]] <= (ftw_wdata[2*i +: 2] == TAG_EMPTY);
+                    end
                 end
             end else begin
                 if (wr_tag_s2_we_q)          phys_tag_q[wr_tag_s2_addr_q] <= pend_tag_s2_q;

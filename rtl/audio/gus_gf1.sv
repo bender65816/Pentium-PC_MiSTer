@@ -135,6 +135,7 @@ module gus_gf1
     logic [31:0] wave_irq_pend_q;
     logic [31:0] vol_irq_pend_q;
     logic [4:0]  irq_rr_q;
+    logic [3:0]  irq_rearm_cnt_q;
 
     // Reset sweep
     logic        rst_sweep_q;
@@ -176,7 +177,7 @@ module gus_gf1
     logic        dsp_pend_q;
     logic [4:0]  dsp_v_q;
     logic signed [15:0] dsp_s0_q, dsp_s1_q;
-    logic [31:0] d_w0_q, d_w1_q, d_w2_q, d_w3_q, d_w4_q, d_w5_q;
+    logic [31:0] d_w0_q, d_w1_q, d_w2_q, d_w3_q, d_w4_q;
     logic [15:0] d_vol_exp_q;
     logic signed [15:0] d_interp_q;
     logic signed [23:0] d_vol_s_q;
@@ -211,25 +212,22 @@ module gus_gf1
         gf1_pan_r = {1'b0, p} + 5'd1;
     endfunction
 
-    // Priority encoder for 0x8F IRQ queue
+    // Masked static priority encoder for 0x8F IRQ queue (eliminates 64 dynamic 32:1 muxes)
     logic        any_v_irq;
     logic [4:0]  next_irq_v;
     logic        next_irq_wave, next_irq_vol;
     always_comb begin
-        any_v_irq     = 1'b0;
-        next_irq_v    = 5'd0;
-        next_irq_wave = 1'b0;
-        next_irq_vol  = 1'b0;
-        for (int i = 0; i < 32; i++) begin
-            logic [4:0] idx;
-            idx = irq_rr_q + 5'(i);
-            if (!any_v_irq && (wave_irq_pend_q[idx] || vol_irq_pend_q[idx])) begin
-                any_v_irq     = 1'b1;
-                next_irq_v    = idx;
-                next_irq_wave = wave_irq_pend_q[idx];
-                next_irq_vol  = vol_irq_pend_q[idx];
-            end
+        logic [31:0] pend_all, pend_hi, pend_eff;
+        pend_all  = wave_irq_pend_q | vol_irq_pend_q;
+        pend_hi   = pend_all & (32'hFFFF_FFFF << irq_rr_q);
+        pend_eff  = (pend_hi != 32'd0) ? pend_hi : pend_all;
+        any_v_irq = (pend_all != 32'd0);
+        next_irq_v = 5'd0;
+        for (int i = 31; i >= 0; i--) begin
+            if (pend_eff[i]) next_irq_v = 5'(i);
         end
+        next_irq_wave = wave_irq_pend_q[next_irq_v];
+        next_irq_vol  = vol_irq_pend_q[next_irq_v];
     end
 
     // Free window for host M10K access
@@ -462,6 +460,7 @@ module gus_gf1
             wave_irq_pend_q   <= 32'd0;
             vol_irq_pend_q    <= 32'd0;
             irq_rr_q          <= 5'd0;
+            irq_rearm_cnt_q   <= 4'd0;
 
             h_st_q            <= GH_IDLE;
             h_wr_q            <= 1'b0;
@@ -498,7 +497,6 @@ module gus_gf1
             d_w2_q            <= 32'd0;
             d_w3_q            <= 32'd0;
             d_w4_q            <= 32'd0;
-            d_w5_q            <= 32'd0;
             d_vol_exp_q       <= 16'd0;
             d_interp_q        <= 16'sd0;
             d_vol_s_q         <= 24'sd0;
@@ -513,6 +511,10 @@ module gus_gf1
             pcm_l_q           <= 24'sd0;
             pcm_r_q           <= 24'sd0;
         end else begin
+            if (irq_rearm_cnt_q != 4'd0) begin
+                irq_rearm_cnt_q <= irq_rearm_cnt_q - 4'd1;
+            end
+
             if (rst_sweep_q) begin
                 if (rst_idx_q == 8'hFF) rst_sweep_q <= 1'b0;
                 else                    rst_idx_q   <= rst_idx_q + 8'd1;
@@ -556,7 +558,8 @@ module gus_gf1
                         raw_rd = dma_ctrl_q[2] ? dram_sdram_rsp.rdata :
                                  {8'd0, (dma_sdram_addr_q[0] ? dram_sdram_rsp.rdata[15:8] : dram_sdram_rsp.rdata[7:0])};
                         dma_rd_buf_q <= dma_ctrl_q[7] ?
-                                        (dma_ctrl_q[2] ? (raw_rd ^ 16'h8000) : (raw_rd ^ 16'h0080)) : raw_rd;
+                                        (dma_ctrl_q[2] ? (raw_rd ^ (dma_ctrl_q[6] ? 16'h8000 : 16'h8080))
+                                                       : (raw_rd ^ 16'h0080)) : raw_rd;
                         dma_rd_rdy_q <= 1'b1;
                     end
                 end
@@ -576,7 +579,8 @@ module gus_gf1
                     // RAM -> GF1 DRAM write
                     logic [15:0] d_conv;
                     if (dma_ctrl_q[2]) begin
-                        d_conv            = dma_ctrl_q[7] ? (dma_wdata ^ 16'h8000) : dma_wdata;
+                        d_conv            = dma_ctrl_q[7] ? (dma_wdata ^ (dma_ctrl_q[6] ? 16'h8000 : 16'h8080))
+                                                          : dma_wdata;
                         dma_sdram_wdata_q <= d_conv;
                         dma_sdram_be_q    <= 2'b11;
                         dma_cur_addr_q    <= dma_cur_addr_q + 20'd2;
@@ -620,7 +624,7 @@ module gus_gf1
                                 4'h0: if (reg_wr) mix_ctrl_q <= reg_wdata[7:0];
                                       else h_rdata_q <= {8'd0, mix_ctrl_q};
                                 4'h6: h_rdata_q <= {8'd0,
-                                                    dma_irq_pend_q,
+                                                    (dma_irq_pend_q && dma_ctrl_q[5]),
                                                     (|vol_irq_pend_q),
                                                     (|wave_irq_pend_q),
                                                     1'b0,
@@ -635,6 +639,8 @@ module gus_gf1
                                     if (reg_wdata[7]) begin
                                         t1_flag_q <= 1'b0;
                                         t2_flag_q <= 1'b0;
+                                        if ((t1_flag_q && tmr_ctrl_q[2]) || (t2_flag_q && tmr_ctrl_q[3]))
+                                            irq_rearm_cnt_q <= 4'd8;
                                     end else begin
                                         tmr_data_q <= reg_wdata[7:0];
                                         if (reg_wdata[0] && !tmr_data_q[0]) t1_cnt_q <= t1_reload_q;
@@ -705,18 +711,21 @@ module gus_gf1
                                             h_rdata_q <= {2'b11, 1'b0, active_v_cnt_q, 8'd0};
                                         end
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h8F) begin
+                                    end else if (reg_idx_q[6:0] == 7'h0F) begin
                                         // IRQ Source FIFO pop
-                                        if (any_v_irq) begin
-                                            h_rdata_q <= {~next_irq_wave, ~next_irq_vol, 1'b1, next_irq_v, 8'd0};
-                                            wave_irq_pend_q[next_irq_v] <= 1'b0;
-                                            vol_irq_pend_q[next_irq_v]  <= 1'b0;
-                                            irq_rr_q                    <= next_irq_v + 5'd1;
-                                        end else begin
-                                            h_rdata_q <= 16'hE000;
+                                        if (!reg_wr) begin
+                                            if (any_v_irq) begin
+                                                h_rdata_q <= {~next_irq_wave, ~next_irq_vol, 1'b1, next_irq_v, 8'd0};
+                                                wave_irq_pend_q[next_irq_v] <= 1'b0;
+                                                vol_irq_pend_q[next_irq_v]  <= 1'b0;
+                                                irq_rr_q                    <= next_irq_v + 5'd1;
+                                                irq_rearm_cnt_q             <= 4'd8;
+                                            end else begin
+                                                h_rdata_q <= 16'hE000;
+                                            end
                                         end
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h41) begin
+                                    end else if (reg_idx_q[6:0] == 7'h41) begin
                                         if (reg_wr) begin
                                             dma_ctrl_q   <= w16[15:8];
                                             dma_rd_rdy_q <= 1'b0;
@@ -730,38 +739,69 @@ module gus_gf1
                                         end else begin
                                             h_rdata_q      <= {dma_ctrl_q[7], dma_irq_pend_q, dma_ctrl_q[5:0], 8'd0};
                                             dma_irq_pend_q <= 1'b0;
+                                            if (dma_irq_pend_q && dma_ctrl_q[5])
+                                                irq_rearm_cnt_q <= 4'd8;
                                         end
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h42) begin
-                                        if (reg_wr) dma_start_q <= w16;
-                                        h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h43) begin
+                                    end else if (reg_idx_q[6:0] == 7'h42) begin
                                         if (reg_wr) begin
-                                            if (is_16bit) pio_addr_q[15:0] <= w16;
+                                            if (is_16bit)              dma_start_q       <= w16;
+                                            else if (port_off == 4'h4) dma_start_q[7:0]  <= reg_wdata[7:0];
+                                            else                       dma_start_q[15:8] <= reg_wdata[7:0];
+                                        end else begin
+                                            h_rdata_q <= dma_start_q;
+                                        end
+                                        h_st_q <= GH_DONE;
+                                    end else if (reg_idx_q[6:0] == 7'h43) begin
+                                        if (reg_wr) begin
+                                            if (is_16bit)              pio_addr_q[15:0] <= w16;
                                             else if (port_off == 4'h4) pio_addr_q[7:0]  <= reg_wdata[7:0];
                                             else                       pio_addr_q[15:8] <= reg_wdata[7:0];
+                                        end else begin
+                                            h_rdata_q <= pio_addr_q[15:0];
                                         end
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h44) begin
+                                    end else if (reg_idx_q[6:0] == 7'h44) begin
                                         if (reg_wr) pio_addr_q[19:16] <= w16[11:8];
+                                        else        h_rdata_q         <= {4'd0, pio_addr_q[19:16], 8'd0};
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h45) begin
-                                        if (reg_wr) tmr_ctrl_q <= w16[15:8];
-                                        else        h_rdata_q  <= {tmr_ctrl_q, 8'd0};
+                                    end else if (reg_idx_q[6:0] == 7'h45) begin
+                                        if (reg_wr) begin
+                                            tmr_ctrl_q <= w16[15:8];
+                                            if (!w16[10]) begin
+                                                t1_flag_q <= 1'b0;
+                                                if (t1_flag_q && tmr_ctrl_q[2]) irq_rearm_cnt_q <= 4'd8;
+                                            end
+                                            if (!w16[11]) begin
+                                                t2_flag_q <= 1'b0;
+                                                if (t2_flag_q && tmr_ctrl_q[3]) irq_rearm_cnt_q <= 4'd8;
+                                            end
+                                        end else begin
+                                            h_rdata_q <= {tmr_ctrl_q, 8'd0};
+                                        end
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h46) begin
+                                    end else if (reg_idx_q[6:0] == 7'h46) begin
                                         if (reg_wr) t1_reload_q <= w16[15:8];
+                                        else        h_rdata_q   <= {t1_reload_q, 8'd0};
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h47) begin
+                                    end else if (reg_idx_q[6:0] == 7'h47) begin
                                         if (reg_wr) t2_reload_q <= w16[15:8];
+                                        else        h_rdata_q   <= {t2_reload_q, 8'd0};
                                         h_st_q <= GH_DONE;
-                                    end else if (reg_idx_q == 8'h4C) begin
+                                    end else if (reg_idx_q[6:0] == 7'h48 || reg_idx_q[6:0] == 7'h49) begin
+                                        if (!reg_wr) h_rdata_q <= 16'h0000;
+                                        h_st_q <= GH_DONE;
+                                    end else if (reg_idx_q[6:0] == 7'h4C) begin
                                         if (reg_wr) begin
                                             gf1_rst_q <= w16[15:8];
                                             if (!w16[8]) begin
                                                 wave_irq_pend_q <= 32'd0;
                                                 vol_irq_pend_q  <= 32'd0;
                                                 dma_irq_pend_q  <= 1'b0;
+                                                t1_flag_q       <= 1'b0;
+                                                t2_flag_q       <= 1'b0;
+                                                tmr_ctrl_q      <= 8'h00;
+                                                irq_rearm_cnt_q <= 4'd0;
                                             end
                                         end else begin
                                             h_rdata_q <= {gf1_rst_q, 8'd0};
@@ -845,8 +885,8 @@ module gus_gf1
                         pf_is16_q   <= is16;
                         pf_a0_odd_q <= p0[0];
                         pf_a1_odd_q <= p1[0];
-                        pf_a0_q     <= AUD_GF1_RAM_WORD_BASE + {7'd0, p0[19:1]};
-                        pf_a1_q     <= AUD_GF1_RAM_WORD_BASE + {7'd0, p1[19:1]};
+                        pf_a0_q     <= {AUD_GF1_RAM_WORD_BASE[25:19], p0[19:1]};
+                        pf_a1_q     <= {AUD_GF1_RAM_WORD_BASE[25:19], p1[19:1]};
                         sdram_v_q   <= pf_v_q;
 
                         if (pf_v_q >= active_v_cnt_q) pf_v_q <= 5'd0;
@@ -902,12 +942,12 @@ module gus_gf1
                             acc_l_q <= acc_l_q + {{4{gmul_p[21]}}, gmul_p[21:0], 2'b00};
                     end
                     4'd6: begin
-                        logic [7:0]  ctrl, vctrl;
-                        logic [28:0] cur_p, st_p, en_p, step_p;
-                        logic [29:0] cand_p;
-                        logic        hit_bound;
+                        logic [7:0]         ctrl, vctrl;
+                        logic [28:0]        cur_p, st_p, en_p, step_p, bnd_p, opp_p;
+                        logic signed [30:0] cand_s, bnd_diff, wrap_s;
+                        logic               hit_bound;
 
-                        d_w5_q <= gm_q;
+                        d_w2_q <= gm_q;
                         if (!(d_w0_q[0] || d_w0_q[1]))
                             acc_r_q <= acc_r_q + {{4{gmul_p[21]}}, gmul_p[21:0], 2'b00};
 
@@ -920,52 +960,39 @@ module gus_gf1
                         step_p    = {14'd0, d_w1_q[15:1]};
                         hit_bound = 1'b0;
 
+                        cand_s   = ctrl[6] ? ($signed({2'b00, cur_p}) - $signed({2'b00, step_p}))
+                                           : ($signed({2'b00, cur_p}) + $signed({2'b00, step_p}));
+                        bnd_p    = ctrl[6] ? st_p : en_p;
+                        opp_p    = ctrl[6] ? en_p : st_p;
+                        bnd_diff = ctrl[6] ? ($signed({2'b00, st_p}) - cand_s)
+                                           : (cand_s - $signed({2'b00, en_p}));
+                        wrap_s   = (!ctrl[6] && ctrl[4]) ? ($signed({2'b00, en_p}) - bnd_diff)
+                                                         : ($signed({2'b00, st_p}) + bnd_diff);
+
                         if (en_gus && gf1_rst_q[0] && !(ctrl[0] || ctrl[1])) begin
-                            if (!ctrl[6]) begin
-                                // Forward playback
-                                cand_p = {1'b0, cur_p} + {1'b0, step_p};
-                                if (cand_p >= {1'b0, en_p}) begin
+                            if (!bnd_diff[30]) begin
+                                if (vctrl[2] && !ctrl[4]) begin
+                                    if (!ctrl[6])
+                                        hit_bound = (cur_p < en_p) || ((cur_p == en_p) && (step_p != 29'd0));
+                                    else
+                                        hit_bound = (cur_p > st_p) || ((cur_p == st_p) && (step_p != 29'd0));
+                                    cur_p = cand_s[30] ? 29'd0 : cand_s[28:0];
+                                end else begin
                                     hit_bound = 1'b1;
-                                    if (vctrl[2]) begin
-                                        // Rollover enabled: fire IRQ & continue past end
-                                        cur_p = cand_p[28:0];
-                                    end else if (ctrl[3]) begin
+                                    if (ctrl[3]) begin
                                         if (ctrl[4]) begin
-                                            // Bi-directional ping-pong bounce to reverse
-                                            ctrl[6] = 1'b1;
-                                            cur_p   = (en_p > (cand_p[28:0] - en_p)) ? (en_p - (cand_p[28:0] - en_p)) : st_p;
+                                            cur_p   = (!ctrl[6] && (wrap_s <= 31'sd0)) ? st_p : wrap_s[28:0];
+                                            ctrl[6] = ~ctrl[6];
                                         end else begin
-                                            // Unidirectional wrap to start
-                                            cur_p = st_p + (cand_p[28:0] - en_p);
+                                            cur_p = ctrl[6] ? opp_p : wrap_s[28:0];
                                         end
                                     end else begin
-                                        cur_p     = en_p;
+                                        cur_p     = bnd_p;
                                         ctrl[1:0] = 2'b11;
                                     end
-                                end else begin
-                                    cur_p = cand_p[28:0];
                                 end
                             end else begin
-                                // Reverse playback
-                                if (cur_p <= st_p + step_p) begin
-                                    hit_bound = 1'b1;
-                                    if (vctrl[2]) begin
-                                        cur_p = (cur_p > step_p) ? (cur_p - step_p) : 29'd0;
-                                    end else if (ctrl[3]) begin
-                                        if (ctrl[4]) begin
-                                            // Bi-directional ping-pong bounce to forward
-                                            ctrl[6] = 1'b0;
-                                            cur_p   = st_p + (st_p + step_p - cur_p);
-                                        end else begin
-                                            cur_p = en_p;
-                                        end
-                                    end else begin
-                                        cur_p     = st_p;
-                                        ctrl[1:0] = 2'b11;
-                                    end
-                                end else begin
-                                    cur_p = cur_p - step_p;
-                                end
+                                cur_p = cand_s[28:0];
                             end
 
                             if (hit_bound && ctrl[5]) begin
@@ -978,19 +1005,26 @@ module gus_gf1
                     end
                     4'd7: begin
                         // Volume Ramper step (12.4 fixed-point vol_cur[15:0])
-                        logic [7:0]  vctrl, vrate;
-                        logic [15:0] vcur, vst, ven, vinc;
-                        logic [8:0]  presc, p_mask;
-                        logic        ramp_tick, v_hit;
+                        logic [7:0]         vctrl, vrate;
+                        logic [15:0]        vcur, vst, ven, vinc, vbnd_v, vopp_v;
+                        logic signed [17:0] vcand_s, vbnd_diff;
+                        logic [8:0]         presc, p_mask;
+                        logic               ramp_tick, v_hit;
 
-                        vctrl      = d_w0_q[23:16];
-                        vrate      = d_w5_q[7:0];
-                        vst        = {d_w5_q[15:8], 8'h00};
-                        ven        = {d_w5_q[23:16], 8'h00};
-                        vcur       = d_w1_q[31:16];
-                        vinc       = {6'd0, vrate[5:0], 4'd0};
-                        presc      = gm_q[8:0] + 9'd1;
-                        v_hit      = 1'b0;
+                        vctrl     = d_w0_q[23:16];
+                        vrate     = d_w2_q[7:0];
+                        vst       = {d_w2_q[15:8],  8'h00};
+                        ven       = {d_w2_q[23:16], 8'h00};
+                        vcur      = d_w1_q[31:16];
+                        vinc      = {6'd0, vrate[5:0], 4'd0};
+                        presc     = gm_q[8:0] + 9'd1;
+                        v_hit     = 1'b0;
+                        vbnd_v    = vctrl[6] ? vst : ven;
+                        vopp_v    = vctrl[6] ? ven : vst;
+                        vcand_s   = vctrl[6] ? ($signed({2'b00, vcur}) - $signed({2'b00, vinc}))
+                                             : ($signed({2'b00, vcur}) + $signed({2'b00, vinc}));
+                        vbnd_diff = vctrl[6] ? ($signed({2'b00, vst}) - vcand_s)
+                                             : (vcand_s - $signed({2'b00, ven}));
 
                         case (vrate[7:6])
                             2'd0: p_mask = 9'd0;   // 1x
@@ -1001,34 +1035,17 @@ module gus_gf1
                         ramp_tick = ((presc & p_mask) == 9'd0);
 
                         if (en_gus && gf1_rst_q[0] && !(vctrl[0] || vctrl[1]) && ramp_tick) begin
-                            if (!vctrl[6]) begin
-                                // Ramp up toward vol_end
-                                if (({1'b0, vcur} + {1'b0, vinc}) >= {1'b0, ven}) begin
-                                    v_hit = 1'b1;
-                                    if (vctrl[3]) begin
-                                        if (vctrl[4]) begin vctrl[6] = 1'b1; vcur = ven; end
-                                        else          vcur = vst;
-                                    end else begin
-                                        vcur       = ven;
-                                        vctrl[1:0] = 2'b11;
-                                    end
+                            if (!vbnd_diff[17]) begin
+                                v_hit = 1'b1;
+                                if (vctrl[3]) begin
+                                    if (vctrl[4]) begin vcur = vbnd_v; vctrl[6] = ~vctrl[6]; end
+                                    else          vcur = vopp_v;
                                 end else begin
-                                    vcur = vcur + vinc;
+                                    vcur       = vbnd_v;
+                                    vctrl[1:0] = 2'b11;
                                 end
                             end else begin
-                                // Ramp down toward vol_start
-                                if (vcur <= vst + vinc) begin
-                                    v_hit = 1'b1;
-                                    if (vctrl[3]) begin
-                                        if (vctrl[4]) begin vctrl[6] = 1'b0; vcur = vst; end
-                                        else          vcur = ven;
-                                    end else begin
-                                        vcur       = vst;
-                                        vctrl[1:0] = 2'b11;
-                                    end
-                                end else begin
-                                    vcur = vcur - vinc;
-                                end
+                                vcur = vcand_s[15:0];
                             end
 
                             if (v_hit && vctrl[5]) begin
@@ -1070,6 +1087,7 @@ module gus_gf1
     assign irq_num     = irq_num_q;
     assign dma_ch      = dma_ch_q;
     assign irq_pending = en_gus && gf1_rst_q[2] && mix_ctrl_q[3] &&
+                         (irq_rearm_cnt_q == 4'd0) &&
                          ((|wave_irq_pend_q) || (|vol_irq_pend_q) ||
                           (dma_irq_pend_q && dma_ctrl_q[5]) ||
                           (t1_flag_q && tmr_ctrl_q[2]) ||

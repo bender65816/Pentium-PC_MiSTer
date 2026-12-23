@@ -154,6 +154,7 @@ module mga2064w_scanout
 
     // Line qword geometry registered on clk_cpu (breaks cross-domain combinational depth)
     logic [10:0] line_active_qw_d, line_active_qw_q;
+    logic        fetch_dbl_q, text_dbl_q;
     logic [10:0] row_stride_qw;
     logic [19:0] start_qw;
 
@@ -237,6 +238,7 @@ module mga2064w_scanout
             fetch_burst_q     <= 5'd0;
             fetch_y_q         <= 12'd0;
             fetch_sub_y_q     <= 5'd0;
+            fetch_dbl_q       <= 1'b0;
             fetch_row_qw_q    <= 20'd0;
             fetch_line_rem_q  <= 11'd0;
             inflight_q        <= 11'd0;
@@ -249,6 +251,7 @@ module mga2064w_scanout
             wr_ptr_gray_cpu_q <= 11'd0;
             fetch_y_q         <= 12'd0;
             fetch_sub_y_q     <= 5'd0;
+            fetch_dbl_q       <= 1'b0;
             fetch_row_qw_q    <= start_qw;
             fetch_addr_q      <= start_qw;
             fetch_line_rem_q  <= line_active_qw;
@@ -273,11 +276,16 @@ module mga2064w_scanout
                     fetch_line_rem_q <= line_active_qw;
                     nxt_row           = fetch_row_qw_q;
                     if (scan_cfg.scan_fmt == SCAN_VGA_TEXT) begin
-                        if (fetch_sub_y_q >= scan_cfg.char_max_scan) begin
-                            fetch_sub_y_q <= 5'd0;
-                            nxt_row        = fetch_row_qw_q + {9'd0, row_stride_qw};
+                        if (scan_cfg.double_scan && !fetch_dbl_q) begin
+                            fetch_dbl_q <= 1'b1;
                         end else begin
-                            fetch_sub_y_q <= fetch_sub_y_q + 5'd1;
+                            fetch_dbl_q <= 1'b0;
+                            if (fetch_sub_y_q >= scan_cfg.char_max_scan) begin
+                                fetch_sub_y_q <= 5'd0;
+                                nxt_row        = fetch_row_qw_q + {9'd0, row_stride_qw};
+                            end else begin
+                                fetch_sub_y_q <= fetch_sub_y_q + 5'd1;
+                            end
                         end
                     end else if (scan_cfg.double_scan) begin
                         if (fetch_sub_y_q[0]) begin
@@ -316,6 +324,8 @@ module mga2064w_scanout
     logic [4:0]  text_sub_y_q;
     logic [15:0] text_cell_idx_q;
     logic [15:0] text_row_base_q;
+    logic        text_cur_y_ok_q;
+    logic        text_cur_cell_eq_q;
 
     // MLAB-backed quasi-static EGA (16x6) & cursor (4x24) palettes (reset-free!)
     (* ramstyle = "MLAB, no_rw_check" *) logic [5:0]  ega_pal_ram [0:15];
@@ -416,7 +426,7 @@ module mga2064w_scanout
 
     // CRTC control strobes (single shared h_rem & v_next subtractors/adders)
     logic        active_de;
-    logic        next_v_active;
+    logic        next_v_active_q;
     logic [11:0] h_rem, v_next;
     logic        pre_line_t8, pre_line_t3, pre_line_t1;
     logic [3:0]  char_w_vga;
@@ -424,14 +434,13 @@ module mga2064w_scanout
     logic        fifo_not_empty_vga;
     logic        want_fifo_rd;
 
-    assign h_rem         = scan_cfg.h_total - hcnt_q;
-    assign v_next        = vcnt_q + 12'd1;
-    assign active_de     = (hcnt_q < scan_cfg.h_disp) && (vcnt_q < scan_cfg.v_disp);
-    assign next_v_active = (v_next >= scan_cfg.v_total) || (v_next < scan_cfg.v_disp);
-    assign char_w_vga    = scan_cfg.dot8_mode ? 4'd8 : 4'd9;
-    assign pre_line_t8   = next_v_active && (h_rem == 12'd8);
-    assign pre_line_t3   = next_v_active && (h_rem == 12'd3);
-    assign pre_line_t1   = next_v_active && (h_rem == 12'd1);
+    assign h_rem       = scan_cfg.h_total - hcnt_q;
+    assign v_next      = vcnt_q + 12'd1;
+    assign active_de   = (hcnt_q < scan_cfg.h_disp) && (vcnt_q < scan_cfg.v_disp);
+    assign char_w_vga  = scan_cfg.dot8_mode ? 4'd8 : 4'd9;
+    assign pre_line_t8 = next_v_active_q && (h_rem == 12'd8);
+    assign pre_line_t3 = next_v_active_q && (h_rem == 12'd3);
+    assign pre_line_t1 = next_v_active_q && (h_rem == 12'd1);
 
     always_comb begin
         consume_bytes = 3'd0;
@@ -530,10 +539,7 @@ module mga2064w_scanout
         end
         blink_hide = scan_cfg.blink_en && text_cur_attr_q[7] && frame_cnt_q[4];
         if (blink_hide) fg_bit = 1'b0;
-        cur_on  = !scan_cfg.text_cur_dis && !frame_cnt_q[4] &&
-                  (text_cell_idx_q == scan_cfg.text_cur_pos) &&
-                  (text_sub_y_q >= scan_cfg.text_cur_start) &&
-                  (text_sub_y_q <= scan_cfg.text_cur_end);
+        cur_on  = text_cur_y_ok_q && text_cur_cell_eq_q;
         fg_col  = text_cur_attr_q[3:0];
         bg_col  = scan_cfg.blink_en ? {1'b0, text_cur_attr_q[6:4]} : text_cur_attr_q[7:4];
         c4_text = (cur_on || fg_bit) ? fg_col : bg_col;
@@ -631,11 +637,15 @@ module mga2064w_scanout
         if (rst_vga) begin
             hcnt_q            <= 12'd0;
             vcnt_q            <= 12'd0;
+            next_v_active_q   <= 1'b1;
             frame_cnt_q       <= 6'd0;
             char_px_q         <= 4'd0;
             text_sub_y_q      <= 5'd0;
+            text_dbl_q        <= 1'b0;
             text_cell_idx_q   <= 16'd0;
             text_row_base_q   <= 16'd0;
+            text_cur_y_ok_q   <= 1'b0;
+            text_cur_cell_eq_q <= 1'b0;
             frame_rst_vga_q   <= 1'b0;
             rd_ptr_q          <= 11'd0;
             rd_ptr_gray_vga_q <= 11'd0;
@@ -668,6 +678,10 @@ module mga2064w_scanout
             vga_vline_int_q   <= 1'b0;
             vcnt_gray_vga_q   <= 12'd0;
         end else begin
+            next_v_active_q <= (v_next >= scan_cfg.v_total) || (v_next < scan_cfg.v_disp);
+            text_cur_y_ok_q <= !scan_cfg.text_cur_dis && !frame_cnt_q[4] &&
+                               (text_sub_y_q >= scan_cfg.text_cur_start) &&
+                               (text_sub_y_q <= scan_cfg.text_cur_end);
             // 16-byte ping-pong ring buffer update on every clk_vga cycle
             if (frame_rst_vga_q) begin
                 rd_ptr_q          <= 11'd0;
@@ -739,12 +753,14 @@ module mga2064w_scanout
                         text_cur_glyph_q <= vga_font_data;
                         text_next_ch_q   <= ring_pix32[7:0];
                         text_next_attr_q <= ring_pix32[15:8];
-                        char_px_q        <= 4'd0;
-                        text_cell_idx_q  <= text_row_base_q;
+                        char_px_q          <= 4'd0;
+                        text_cell_idx_q    <= text_row_base_q;
+                        text_cur_cell_eq_q <= (text_row_base_q == scan_cfg.text_cur_pos);
                     end else if (active_de) begin
                         if (char_px_q == (char_w_vga - 4'd1)) begin
-                            char_px_q        <= 4'd0;
-                            text_cell_idx_q  <= text_cell_idx_q + 16'd1;
+                            char_px_q          <= 4'd0;
+                            text_cell_idx_q    <= text_cell_idx_q + 16'd1;
+                            text_cur_cell_eq_q <= ((text_cell_idx_q + 16'd1) == scan_cfg.text_cur_pos);
                             text_cur_ch_q    <= text_next_ch_q;
                             text_cur_attr_q  <= text_next_attr_q;
                             text_cur_glyph_q <= vga_font_data;
@@ -770,13 +786,19 @@ module mga2064w_scanout
                     line_preload_q <= 1'b0;
                     if (v_next >= scan_cfg.v_total) begin
                         text_sub_y_q    <= 5'd0;
+                        text_dbl_q      <= 1'b0;
                         text_row_base_q <= scan_cfg.start_addr[15:0];
                     end else if (vcnt_q < scan_cfg.v_disp) begin
-                        if (text_sub_y_q >= scan_cfg.char_max_scan) begin
-                            text_sub_y_q    <= 5'd0;
-                            text_row_base_q <= text_row_base_q + {5'd0, scan_cfg.pitch_units, 1'b0};
+                        if (scan_cfg.double_scan && !text_dbl_q) begin
+                            text_dbl_q <= 1'b1;
                         end else begin
-                            text_sub_y_q <= text_sub_y_q + 5'd1;
+                            text_dbl_q <= 1'b0;
+                            if (text_sub_y_q >= scan_cfg.char_max_scan) begin
+                                text_sub_y_q    <= 5'd0;
+                                text_row_base_q <= text_row_base_q + {5'd0, scan_cfg.pitch_units, 1'b0};
+                            end else begin
+                                text_sub_y_q <= text_sub_y_q + 5'd1;
+                            end
                         end
                     end
                 end

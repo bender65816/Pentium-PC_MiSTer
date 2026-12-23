@@ -60,12 +60,38 @@ module sb16_dsp (
     logic [7:0] mix_dma_q;      // 0x81: bit0=DMA0,1=DMA1,3=DMA3,5=DMA5,6=DMA6,7=DMA7
     logic [7:0] mix_83_q;       // 0x83: ASP/IRQ test
     logic [7:0] mix_84_q;       // 0x84: bit0 = AWE32 MFBEN
-    logic [7:0] mix_misc_q [0:15]; // 0x36..0x45
+    (* ramstyle = "M10K" *) logic [7:0] mix_misc_ram [0:31]; // 0..15: 0x36..0x45, 16..23: ASP regs
+    logic [7:0] mix_misc_rd_q;
+    logic       misc_rst_sweep_q;
+    logic [4:0] misc_rst_idx_q;
+    logic       asp_rd_pend_q;
+    logic [2:0] asp_rd_idx_q;
+    logic       asp_wr_pend_q;
+    logic [2:0] asp_wr_idx_q;
+    logic [7:0] asp_wr_val_q;
 
-    // DSP command & read response FIFO (16 bytes)
-    logic [7:0] rbuf_q [0:15];
-    logic [3:0] rbuf_wr_q, rbuf_rd_q;
+    // DSP command & read response M10K FIFO (16 bytes)
+    logic       rbuf_clr_c, rbuf_push_c, rbuf_pop_c;
+    logic [7:0] rbuf_wdata_c, rbuf_rdata;
     logic [4:0] rbuf_cnt_q;
+    logic       rbuf_empty_unused, rbuf_full_unused;
+    logic       e1_pend_q;
+
+    sio_fifo_m10k #(
+        .WIDTH (8)
+    ) u_rbuf (
+        .clk         (clk_aud),
+        .rst         (rst_aud),
+        .clr         (rbuf_clr_c),
+        .single_mode (1'b0),
+        .push        (rbuf_push_c),
+        .wdata       (rbuf_wdata_c),
+        .pop         (rbuf_pop_c),
+        .rdata       (rbuf_rdata),
+        .cnt         (rbuf_cnt_q),
+        .empty       (rbuf_empty_unused),
+        .full        (rbuf_full_unused)
+    );
 
     // DSP reset & state
     logic       dsp_rst_pin_q;
@@ -74,7 +100,6 @@ module sb16_dsp (
     logic [7:0] e2_val_q;
     logic [1:0] e2_cnt_q;
     logic       e2_dma_pend_q;
-    logic [7:0] asp_regs_q [0:7];
 
     // Command argument parser
     logic [7:0] cur_cmd_q;
@@ -112,13 +137,22 @@ module sb16_dsp (
     logic [15:0] dma_rem_q;
     logic        irq8_q;
     logic        irq16_q;
+    logic [3:0]  irq_rearm_cnt_q;
 
     // Folded 16-bit-over-8-bit assembly latch
     logic        fold_hi_q;
     logic [7:0]  fold_lo_q;
 
-    // Stereo / ADPCM byte buffer (8-entry 16-bit register FIFO)
-    (* ramstyle = "logic" *) logic [15:0] dfifo_q [0:7];
+    // Stereo / ADPCM sample buffer (even/odd 4x16 M10K banks + 1-entry write bypass)
+    (* ramstyle = "M10K" *) logic [15:0] dfifo_even [0:3];
+    (* ramstyle = "M10K" *) logic [15:0] dfifo_odd  [0:3];
+    logic [15:0] dfifo_even_q, dfifo_odd_q;
+    logic        dfifo_byp0_q, dfifo_byp1_q;
+    logic [15:0] dfifo_byp_data_q;
+    logic        dfifo_push_ev_c;
+    logic [15:0] dfifo_wval_c;
+    logic [1:0]  dfifo_pop_n_c;
+    logic        dfifo_clr_c;
     logic [2:0]  dfifo_wr_q, dfifo_rd_q;
     logic [3:0]  dfifo_cnt_q;
 
@@ -132,23 +166,63 @@ module sb16_dsp (
     // Current stereo PCM output
     logic signed [15:0] pcm_l_q, pcm_r_q;
 
-    // Copyright string ROM (0xE3)
-    logic [5:0] copy_idx_q;
+    // Copyright string M10K ROM (0xE3, 32 x 8 = 1 M10K)
+    (* romstyle = "M10K" *) logic [7:0] copy_rom [0:31];
+    logic [5:0] copy_idx_q, copy_idx_next;
+    logic [7:0] copy_rom_q;
     logic       copy_active_q;
-    function automatic logic [7:0] copy_char(input logic [5:0] i);
-        case (i)
-            6'd0:  copy_char = "C"; 6'd1:  copy_char = "O"; 6'd2:  copy_char = "P";
-            6'd3:  copy_char = "Y"; 6'd4:  copy_char = "R"; 6'd5:  copy_char = "I";
-            6'd6:  copy_char = "G"; 6'd7:  copy_char = "H"; 6'd8:  copy_char = "T";
-            6'd9:  copy_char = " "; 6'd10: copy_char = "("; 6'd11: copy_char = "C";
-            6'd12: copy_char = ")"; 6'd13: copy_char = " "; 6'd14: copy_char = "C";
-            6'd15: copy_char = "R"; 6'd16: copy_char = "E"; 6'd17: copy_char = "A";
-            6'd18: copy_char = "T"; 6'd19: copy_char = "I"; 6'd20: copy_char = "V";
-            6'd21: copy_char = "E"; 6'd22: copy_char = " "; 6'd23: copy_char = "L";
-            6'd24: copy_char = "A"; 6'd25: copy_char = "B"; 6'd26: copy_char = "S";
-            default: copy_char = 8'h00;
-        endcase
-    endfunction
+
+    initial begin
+        for (int i = 0; i < 32; i = i + 1) copy_rom[i] = 8'h00;
+        copy_rom[0]  = "C"; copy_rom[1]  = "O"; copy_rom[2]  = "P";
+        copy_rom[3]  = "Y"; copy_rom[4]  = "R"; copy_rom[5]  = "I";
+        copy_rom[6]  = "G"; copy_rom[7]  = "H"; copy_rom[8]  = "T";
+        copy_rom[9]  = " "; copy_rom[10] = "("; copy_rom[11] = "C";
+        copy_rom[12] = ")"; copy_rom[13] = " "; copy_rom[14] = "C";
+        copy_rom[15] = "R"; copy_rom[16] = "E"; copy_rom[17] = "A";
+        copy_rom[18] = "T"; copy_rom[19] = "I"; copy_rom[20] = "V";
+        copy_rom[21] = "E"; copy_rom[22] = " "; copy_rom[23] = "L";
+        copy_rom[24] = "A"; copy_rom[25] = "B"; copy_rom[26] = "S";
+    end
+
+    always_ff @(posedge clk_aud) begin
+        copy_rom_q <= copy_rom[copy_idx_next[4:0]];
+    end
+
+    wire [2:0]  dfifo_rd_next   = dfifo_clr_c ? 3'd0 : (dfifo_rd_q + {1'b0, dfifo_pop_n_c});
+    wire [1:0]  dfifo_even_ridx = dfifo_rd_next[0] ? (dfifo_rd_next[2:1] + 2'd1) : dfifo_rd_next[2:1];
+    wire [1:0]  dfifo_odd_ridx  = dfifo_rd_next[2:1];
+    wire        dfifo_we        = !dfifo_clr_c && dfifo_push_ev_c;
+    wire [15:0] dfifo_rd0       = dfifo_byp0_q ? dfifo_byp_data_q : (dfifo_rd_q[0] ? dfifo_odd_q  : dfifo_even_q);
+    wire [15:0] dfifo_rd1       = dfifo_byp1_q ? dfifo_byp_data_q : (dfifo_rd_q[0] ? dfifo_even_q : dfifo_odd_q);
+
+    always_ff @(posedge clk_aud) begin
+        if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
+        if (dfifo_we &&  dfifo_wr_q[0]) dfifo_odd[dfifo_wr_q[2:1]]  <= dfifo_wval_c;
+        dfifo_even_q <= dfifo_even[dfifo_even_ridx];
+        dfifo_odd_q  <= dfifo_odd[dfifo_odd_ridx];
+        dfifo_byp0_q <= dfifo_we && (dfifo_wr_q == dfifo_rd_next);
+        dfifo_byp1_q <= dfifo_we && (dfifo_wr_q == (dfifo_rd_next + 3'd1));
+        if (dfifo_we) dfifo_byp_data_q <= dfifo_wval_c;
+    end
+
+    wire        asp_rd_cmd_now = !rst_aud && reg_wr && (reg_off == 4'hC) &&
+                                 (arg_need_q == 3'd1) && (arg_idx_q == 3'd0) && (cur_cmd_q == 8'h0F);
+    wire [7:0]  mix_idx_next   = (!rst_aud && reg_wr && (reg_off == 4'h4)) ? reg_wdata : mix_idx_q;
+    wire [4:0]  misc_raddr_c   = asp_rd_cmd_now ? {2'b10, reg_wdata[2:0]} :
+                                 asp_rd_pend_q  ? {2'b10, asp_rd_idx_q}   :
+                                                  {1'b0, (mix_idx_next[3:0] - 4'd6)};
+    always_ff @(posedge clk_aud) begin
+        if (!rst_aud && misc_rst_sweep_q) begin
+            mix_misc_ram[misc_rst_idx_q] <= 8'h00;
+        end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
+                     (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
+            mix_misc_ram[{1'b0, (mix_idx_q[3:0] - 4'd6)}] <= reg_wdata;
+        end else if (!rst_aud && asp_wr_pend_q) begin
+            mix_misc_ram[{2'b10, asp_wr_idx_q}] <= asp_wr_val_q;
+        end
+        mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
+    end
 
     // Creative ADPCM step decode helper (exact SB Hardware Programming Guide)
     function automatic logic [10:0] adpcm_decode_step(
@@ -239,13 +313,13 @@ module sb16_dsp (
                     8'h84: reg_rdata = mix_84_q;
                     default: begin
                         if ((mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45))
-                            reg_rdata = mix_misc_q[mix_idx_q[3:0] - 4'd6];
+                            reg_rdata = mix_misc_rd_q;
                         else
                             reg_rdata = 8'h00;
                     end
                 endcase
             end
-            4'hA: reg_rdata = (rbuf_cnt_q != 5'd0) ? rbuf_q[rbuf_rd_q] : 8'hAA;
+            4'hA: reg_rdata = (rbuf_cnt_q != 5'd0) ? rbuf_rdata : 8'hAA;
             4'hC: reg_rdata = 8'h7F; // Bit 7 = 0: DSP write buffer ready
             4'hE: reg_rdata = {rbuf_cnt_q != 5'd0, 7'h7F};
             4'hF: reg_rdata = 8'hFF;
@@ -280,7 +354,120 @@ module sb16_dsp (
     assign dma8_req     = en_awe && (e2_dma_pend_q || (need_dma_data && (!dma_is16_q || dma16_folded)));
     assign dma16_req    = en_awe && need_dma_data && dma_is16_q && !dma16_folded;
 
+    // Combinational rbuf FIFO & copy ROM pre-index controls
+    logic       push_now_q_c;
+    logic [7:0] push_val_q_c;
+    assign rbuf_clr_c   = !rst_aud && reg_wr && (reg_off == 4'h6) && reg_wdata[0];
+    assign rbuf_pop_c   = !rst_aud && !rbuf_clr_c && reg_rd && (reg_off == 4'hA) && (rbuf_cnt_q != 5'd0);
+    assign rbuf_push_c  = !rst_aud && !rbuf_clr_c && push_now_q_c && (rbuf_cnt_q < 5'd16);
+    assign rbuf_wdata_c = push_val_q_c;
+
     // Main DSP sequential engine
+    always_comb begin
+        logic        cmd_exec_c;
+        logic [7:0]  cmd_op_c, a0_c;
+        push_now_q_c  = 1'b0;
+        push_val_q_c  = 8'h00;
+        copy_idx_next = copy_idx_q;
+        cmd_exec_c    = 1'b0;
+        cmd_op_c      = cur_cmd_q;
+        a0_c          = arg_buf_q[0];
+
+        if (!rst_aud) begin
+            if (e1_pend_q) begin
+                push_now_q_c = 1'b1;
+                push_val_q_c = 8'h05;
+            end else if (asp_rd_pend_q) begin
+                push_now_q_c = 1'b1;
+                push_val_q_c = mix_misc_rd_q;
+            end else if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
+                push_now_q_c  = 1'b1;
+                push_val_q_c  = copy_rom_q;
+                copy_idx_next = (copy_idx_q == 6'd27) ? 6'd0 : (copy_idx_q + 6'd1);
+            end
+
+            if (reg_wr) begin
+                if ((reg_off == 4'h6) && !reg_wdata[0] && dsp_rst_pin_q) begin
+                    push_now_q_c = 1'b1;
+                    push_val_q_c = 8'hAA;
+                end else if (reg_off == 4'hC) begin
+                    if (arg_need_q == 3'd0) begin
+                        casez (reg_wdata)
+                            8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F,
+                            8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
+                            8'h74, 8'h75, 8'h76, 8'h77, 8'h80,
+                            8'b1011_????, 8'b1100_????: ;
+                            default: begin
+                                cmd_exec_c = 1'b1;
+                                cmd_op_c   = reg_wdata;
+                            end
+                        endcase
+                    end else if ((arg_idx_q + 3'd1) == arg_need_q) begin
+                        cmd_exec_c = 1'b1;
+                        cmd_op_c   = cur_cmd_q;
+                        if (arg_idx_q == 3'd0) a0_c = reg_wdata;
+                    end
+                end
+            end
+
+            if (cmd_exec_c) begin
+                casez (cmd_op_c)
+                    8'h83: begin push_now_q_c = 1'b1; push_val_q_c = 8'hFF; end
+                    8'hD8: begin push_now_q_c = 1'b1; push_val_q_c = spkr_on_q ? 8'hFF : 8'h00; end
+                    8'hE0: begin push_now_q_c = 1'b1; push_val_q_c = ~a0_c; end
+                    8'hE1: begin push_now_q_c = 1'b1; push_val_q_c = 8'h04; end
+                    8'hE3: copy_idx_next = 6'd0;
+                    8'hE8: begin push_now_q_c = 1'b1; push_val_q_c = test_reg_q; end
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    always_comb begin
+        dfifo_push_ev_c = 1'b0;
+        dfifo_wval_c    = 16'd0;
+        if (dma8_ack) begin
+            if (!e2_dma_pend_q) begin
+                if (dma_is16_q && dma16_folded) begin
+                    if (fold_hi_q) begin
+                        dfifo_push_ev_c = 1'b1;
+                        dfifo_wval_c    = {dma8_wdata, fold_lo_q};
+                    end
+                end else begin
+                    dfifo_push_ev_c = 1'b1;
+                    dfifo_wval_c    = {8'h00, dma8_wdata};
+                end
+            end
+        end else if (dma16_ack) begin
+            dfifo_push_ev_c = 1'b1;
+            dfifo_wval_c    = dma16_wdata;
+        end
+
+        dfifo_pop_n_c = 2'd0;
+        if (sample_tick) begin
+            if (dma_fmt_q == FMT_SILENCE) begin
+                dfifo_pop_n_c = 2'd0;
+            end else if ((dma_fmt_q == FMT_PCM16) || (dma_fmt_q == FMT_PCM8)) begin
+                if (dma_stereo_q) begin
+                    if (dfifo_cnt_q >= 4'd2) dfifo_pop_n_c = 2'd2;
+                end else if (dfifo_cnt_q >= 4'd1) begin
+                    dfifo_pop_n_c = 2'd1;
+                end
+            end else if (adpcm_wait_ref_q) begin
+                if (dfifo_cnt_q >= 4'd1) dfifo_pop_n_c = 2'd1;
+            end else if ((adpcm_sub_q == 2'd0) && (dfifo_cnt_q >= 4'd1)) begin
+                dfifo_pop_n_c = 2'd1;
+            end
+        end
+
+        dfifo_clr_c = rst_aud ||
+                      (reg_wr && (reg_off == 4'h6) && reg_wdata[0]) ||
+                      (reg_wr && (reg_off == 4'hC) && (arg_need_q != 3'd0) &&
+                       ((arg_idx_q + 3'd1) == arg_need_q) &&
+                       ((cur_cmd_q[7:4] == 4'hB) || (cur_cmd_q[7:4] == 4'hC)));
+    end
+
     always_ff @(posedge clk_aud) begin
         if (rst_aud) begin
             mix_idx_q        <= 8'h00;
@@ -295,23 +482,25 @@ module sb16_dsp (
             mix_dma_q        <= 8'h22; // DMA1 + DMA5 default
             mix_83_q         <= 8'h00;
             mix_84_q         <= 8'h00;
-            for (int i = 0; i < 16; i++) mix_misc_q[i] <= 8'h00;
+            misc_rst_sweep_q <= 1'b1;
+            misc_rst_idx_q   <= 5'd0;
+            asp_rd_pend_q    <= 1'b0;
+            asp_rd_idx_q     <= 3'd0;
+            asp_wr_pend_q    <= 1'b0;
+            asp_wr_idx_q     <= 3'd0;
+            asp_wr_val_q     <= 8'h00;
 
-            rbuf_wr_q        <= 4'd0;
-            rbuf_rd_q        <= 4'd0;
-            rbuf_cnt_q       <= 5'd0;
+            e1_pend_q        <= 1'b0;
             dsp_rst_pin_q    <= 1'b0;
             spkr_on_q        <= 1'b1;
             test_reg_q       <= 8'h00;
             e2_val_q         <= 8'hAA;
             e2_cnt_q         <= 2'd0;
             e2_dma_pend_q    <= 1'b0;
-            for (int i = 0; i < 8; i++) asp_regs_q[i] <= 8'h00;
 
             cur_cmd_q        <= 8'h00;
             arg_need_q       <= 3'd0;
             arg_idx_q        <= 3'd0;
-            for (int i = 0; i < 4; i++) arg_buf_q[i] <= 8'h00;
 
             use_tc_q         <= 1'b0;
             time_const_q     <= 8'd211; // ~22050 Hz
@@ -331,6 +520,7 @@ module sb16_dsp (
             dma_rem_q        <= 16'd0;
             irq8_q           <= 1'b0;
             irq16_q          <= 1'b0;
+            irq_rearm_cnt_q  <= 4'd0;
 
             fold_hi_q        <= 1'b0;
             fold_lo_q        <= 8'h00;
@@ -352,29 +542,31 @@ module sb16_dsp (
             logic        cmd_exec;
             logic [7:0]  cmd_op;
             logic [7:0]  a0, a1, a2;
-            logic        rbuf_pop;
-            logic push_now;
-            logic [7:0] push_val;
-            logic [1:0] dfifo_push_n;
-            logic [1:0] dfifo_pop_n;
-            logic [15:0] dfifo_wval;
 
-            rbuf_pop     = 1'b0;
-            push_now     = 1'b0;
-            push_val     = 8'h00;
-            dfifo_push_n = 2'd0;
-            dfifo_pop_n  = 2'd0;
-            dfifo_wval   = 16'd0;
             cmd_exec     = 1'b0;
             cmd_op       = cur_cmd_q;
             a0           = arg_buf_q[0];
             a1           = arg_buf_q[1];
             a2           = arg_buf_q[2];
 
-            // Stream 0xE3 copyright string into read buffer
-            if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
-                push_now = 1'b1;
-                push_val = copy_char(copy_idx_q);
+            if (irq_rearm_cnt_q != 4'd0) begin
+                irq_rearm_cnt_q <= irq_rearm_cnt_q - 4'd1;
+            end
+
+            if (misc_rst_sweep_q) begin
+                if (misc_rst_idx_q == 5'h1F) misc_rst_sweep_q <= 1'b0;
+                else                         misc_rst_idx_q   <= misc_rst_idx_q + 5'd1;
+            end
+            if (asp_wr_pend_q && !(reg_wr && (reg_off == 4'h5))) begin
+                asp_wr_pend_q <= 1'b0;
+            end
+
+            // Stream 0xE1 second byte / 0x0F ASP byte / 0xE3 copyright string into read buffer
+            if (e1_pend_q) begin
+                if (rbuf_cnt_q < 5'd16) e1_pend_q <= 1'b0;
+            end else if (asp_rd_pend_q) begin
+                if (rbuf_cnt_q < 5'd16) asp_rd_pend_q <= 1'b0;
+            end else if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
                 if (copy_idx_q == 6'd27) begin
                     copy_active_q <= 1'b0;
                 end else begin
@@ -382,12 +574,17 @@ module sb16_dsp (
                 end
             end
 
-            // Register reads (pop rbuf, acknowledge IRQs)
+            // Register reads (acknowledge IRQs)
             if (reg_rd) begin
                 case (reg_off)
-                    4'hA: if (rbuf_cnt_q != 5'd0) rbuf_pop = 1'b1;
-                    4'hE: irq8_q  <= 1'b0;
-                    4'hF: irq16_q <= 1'b0;
+                    4'hE: begin
+                        irq8_q <= 1'b0;
+                        if (irq8_q) irq_rearm_cnt_q <= 4'd8;
+                    end
+                    4'hF: begin
+                        irq16_q <= 1'b0;
+                        if (irq16_q) irq_rearm_cnt_q <= 4'd8;
+                    end
                     default: ;
                 endcase
             end
@@ -427,22 +624,21 @@ module sb16_dsp (
                             8'h81: mix_dma_q <= reg_wdata & 8'hEB;
                             8'h83: mix_83_q  <= reg_wdata;
                             8'h84: mix_84_q  <= reg_wdata;
-                            default: begin
-                                if ((mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45))
-                                    mix_misc_q[mix_idx_q[3:0] - 4'd6] <= reg_wdata;
-                            end
+                            default: ;
                         endcase
                     end
 
                     4'h6: begin
                         if (reg_wdata[0]) begin
                             dsp_rst_pin_q   <= 1'b1;
+                            spkr_on_q       <= 1'b1;
                             dma_run_q       <= 1'b0;
                             dma_paused_q    <= 1'b0;
                             dma_auto_q      <= 1'b0;
                             dma_exit_auto_q <= 1'b0;
                             irq8_q          <= 1'b0;
                             irq16_q         <= 1'b0;
+                            irq_rearm_cnt_q <= 4'd0;
                             arg_need_q      <= 3'd0;
                             arg_idx_q       <= 3'd0;
                             dfifo_wr_q      <= 3'd0;
@@ -455,13 +651,9 @@ module sb16_dsp (
                             e2_cnt_q        <= 2'd0;
                             e2_dma_pend_q   <= 1'b0;
                             copy_active_q   <= 1'b0;
-                            rbuf_wr_q       <= 4'd0;
-                            rbuf_rd_q       <= 4'd0;
-                            rbuf_cnt_q      <= 5'd0;
+                            e1_pend_q       <= 1'b0;
                         end else if (dsp_rst_pin_q) begin
                             dsp_rst_pin_q <= 1'b0;
-                            push_now      = 1'b1;
-                            push_val      = 8'hAA;
                         end
                     end
 
@@ -509,14 +701,14 @@ module sb16_dsp (
             // Execute completed DSP command
             if (cmd_exec) begin
                 casez (cmd_op)
-                    8'h0E: asp_regs_q[a0[2:0]] <= a1;
-                    8'h0F: begin
-                        push_now = 1'b1;
-                        push_val = asp_regs_q[a0[2:0]];
+                    8'h0E: begin
+                        asp_wr_pend_q <= 1'b1;
+                        asp_wr_idx_q  <= a0[2:0];
+                        asp_wr_val_q  <= a1;
                     end
-                    8'h83: begin
-                        push_now = 1'b1;
-                        push_val = 8'hFF;
+                    8'h0F: begin
+                        asp_rd_pend_q <= 1'b1;
+                        asp_rd_idx_q  <= a0[2:0];
                     end
                     8'h10: begin
                         // Direct 8-bit unsigned DAC
@@ -577,6 +769,7 @@ module sb16_dsp (
                     end
                     8'b1011_????, 8'b1100_????: begin
                         // SB16 16-bit (0xB0..0xBF) & 8-bit (0xC0..0xCF) DMA commands
+                        spkr_on_q       <= 1'b1;
                         dma_run_q       <= 1'b1;
                         dma_paused_q    <= 1'b0;
                         dma_auto_q      <= cmd_op[2];
@@ -596,23 +789,8 @@ module sb16_dsp (
                     8'hD4, 8'hD6: dma_paused_q    <= 1'b0;
                     8'hD1:        spkr_on_q       <= 1'b1;
                     8'hD3:        spkr_on_q       <= 1'b0;
-                    8'hD8: begin
-                        push_now = 1'b1;
-                        push_val = spkr_on_q ? 8'hFF : 8'h00;
-                    end
                     8'hD9, 8'hDA: dma_exit_auto_q <= 1'b1;
-                    8'hE0: begin
-                        push_now = 1'b1;
-                        push_val = ~a0;
-                    end
-                    8'hE1: begin
-                        // DSP v4.05 (two bytes: 0x04 then 0x05)
-                        rbuf_q[rbuf_wr_q]           <= 8'h04;
-                        rbuf_q[rbuf_wr_q + 4'd1]    <= 8'h05;
-                        rbuf_wr_q                   <= rbuf_wr_q + 4'd2;
-                        rbuf_cnt_q                  <= rbuf_cnt_q + 5'd2 - (rbuf_pop ? 5'd1 : 5'd0);
-                        if (rbuf_pop) rbuf_rd_q <= rbuf_rd_q + 4'd1;
-                    end
+                    8'hE1:        e1_pend_q       <= 1'b1;
                     8'hE2: begin
                         e2_val_q      <= e2_calc(e2_val_q, a0, e2_cnt_q);
                         e2_cnt_q      <= e2_cnt_q + 2'd1;
@@ -623,27 +801,10 @@ module sb16_dsp (
                         copy_active_q <= 1'b1;
                     end
                     8'hE4: test_reg_q <= a0;
-                    8'hE8: begin
-                        push_now = 1'b1;
-                        push_val = test_reg_q;
-                    end
                     8'hF2: irq8_q  <= 1'b1;
                     8'hF3: irq16_q <= 1'b1;
                     default: ;
                 endcase
-            end
-
-            // Update read response FIFO (skip when 0xE1 already pushed 2 bytes)
-            if (!(cmd_exec && (cmd_op == 8'hE1))) begin
-                if (push_now && (rbuf_cnt_q < 5'd16)) begin
-                    rbuf_q[rbuf_wr_q] <= push_val;
-                    rbuf_wr_q         <= rbuf_wr_q + 4'd1;
-                end
-                if (rbuf_pop) begin
-                    rbuf_rd_q <= rbuf_rd_q + 4'd1;
-                end
-                rbuf_cnt_q <= rbuf_cnt_q + ((push_now && (rbuf_cnt_q < 5'd16)) ? 5'd1 : 5'd0)
-                                         - (rbuf_pop ? 5'd1 : 5'd0);
             end
 
             // Handle DMA acknowledge from 8237A bridge
@@ -655,17 +816,9 @@ module sb16_dsp (
                         fold_lo_q <= dma8_wdata;
                         fold_hi_q <= 1'b1;
                     end else begin
-                        fold_hi_q    <= 1'b0;
-                        dfifo_push_n  = 2'd1;
-                        dfifo_wval    = {dma8_wdata, fold_lo_q};
+                        fold_hi_q <= 1'b0;
                     end
-                end else begin
-                    dfifo_push_n = 2'd1;
-                    dfifo_wval   = {8'h00, dma8_wdata};
                 end
-            end else if (dma16_ack) begin
-                dfifo_push_n = 2'd1;
-                dfifo_wval   = dma16_wdata;
             end
 
             // Advance sample-rate NCO
@@ -694,38 +847,34 @@ module sb16_dsp (
                     if (dma_stereo_q) begin
                         if (dfifo_cnt_q >= 4'd2) begin
                             logic [15:0] sl, sr;
-                            sl = dfifo_q[dfifo_rd_q];
-                            sr = dfifo_q[dfifo_rd_q + 3'd1];
+                            sl = dfifo_rd0;
+                            sr = dfifo_rd1;
                             pcm_l_q            <= $signed(dma_signed_q ? sl : (sl ^ 16'h8000));
                             pcm_r_q            <= $signed(dma_signed_q ? sr : (sr ^ 16'h8000));
-                            dfifo_pop_n         = 2'd2;
                             consumed_transfers  = 2'd2;
                         end
                     end else if (dfifo_cnt_q >= 4'd1) begin
                         logic [15:0] sm;
-                        sm = dfifo_q[dfifo_rd_q];
+                        sm = dfifo_rd0;
                         pcm_l_q            <= $signed(dma_signed_q ? sm : (sm ^ 16'h8000));
                         pcm_r_q            <= $signed(dma_signed_q ? sm : (sm ^ 16'h8000));
-                        dfifo_pop_n         = 2'd1;
                         consumed_transfers  = 2'd1;
                     end
                 end else if (dma_fmt_q == FMT_PCM8) begin
                     if (dma_stereo_q) begin
                         if (dfifo_cnt_q >= 4'd2) begin
                             logic [7:0] bl, br;
-                            bl = dfifo_q[dfifo_rd_q][7:0];
-                            br = dfifo_q[dfifo_rd_q + 3'd1][7:0];
+                            bl = dfifo_rd0[7:0];
+                            br = dfifo_rd1[7:0];
                             pcm_l_q            <= $signed({dma_signed_q ? bl : (bl ^ 8'h80), 8'h00});
                             pcm_r_q            <= $signed({dma_signed_q ? br : (br ^ 8'h80), 8'h00});
-                            dfifo_pop_n         = 2'd2;
                             consumed_transfers  = 2'd2;
                         end
                     end else if (dfifo_cnt_q >= 4'd1) begin
                         logic [7:0] bm;
-                        bm = dfifo_q[dfifo_rd_q][7:0];
+                        bm = dfifo_rd0[7:0];
                         pcm_l_q            <= $signed({dma_signed_q ? bm : (bm ^ 8'h80), 8'h00});
                         pcm_r_q            <= $signed({dma_signed_q ? bm : (bm ^ 8'h80), 8'h00});
-                        dfifo_pop_n         = 2'd1;
                         consumed_transfers  = 2'd1;
                     end
                 end else begin
@@ -733,13 +882,12 @@ module sb16_dsp (
                     if (adpcm_wait_ref_q) begin
                         if (dfifo_cnt_q >= 4'd1) begin
                             logic [7:0] rbyte;
-                            rbyte              = dfifo_q[dfifo_rd_q][7:0];
+                            rbyte              = dfifo_rd0[7:0];
                             adpcm_wait_ref_q  <= 1'b0;
                             adpcm_ref_q       <= rbyte;
                             adpcm_step_q      <= 3'd0;
                             pcm_l_q           <= $signed({rbyte ^ 8'h80, 8'h00});
                             pcm_r_q           <= $signed({rbyte ^ 8'h80, 8'h00});
-                            dfifo_pop_n        = 2'd1;
                             consumed_transfers = 2'd1;
                         end
                     end else begin
@@ -749,8 +897,7 @@ module sb16_dsp (
                         have_byte = (adpcm_sub_q != 2'd0) || (dfifo_cnt_q >= 4'd1);
                         if (have_byte) begin
                             if (adpcm_sub_q == 2'd0) begin
-                                cur_b              = dfifo_q[dfifo_rd_q][7:0];
-                                dfifo_pop_n        = 2'd1;
+                                cur_b              = dfifo_rd0[7:0];
                                 consumed_transfers = 2'd1;
                             end else begin
                                 cur_b = adpcm_byte_q;
@@ -808,20 +955,19 @@ module sb16_dsp (
             end
 
             // Update DMA sample FIFO pointers/count
-            if (!(cmd_exec && ((cmd_op[7:4] == 4'hB) || (cmd_op[7:4] == 4'hC)))) begin
-                if (dfifo_push_n != 2'd0) begin
-                    dfifo_q[dfifo_wr_q] <= dfifo_wval;
-                    dfifo_wr_q          <= dfifo_wr_q + 3'd1;
+            if (!dfifo_clr_c) begin
+                if (dfifo_push_ev_c) begin
+                    dfifo_wr_q <= dfifo_wr_q + 3'd1;
                 end
-                if (dfifo_pop_n != 2'd0) begin
-                    dfifo_rd_q <= dfifo_rd_q + {1'b0, dfifo_pop_n};
+                if (dfifo_pop_n_c != 2'd0) begin
+                    dfifo_rd_q <= dfifo_rd_q + {1'b0, dfifo_pop_n_c};
                 end
-                dfifo_cnt_q <= dfifo_cnt_q + {2'd0, dfifo_push_n} - {2'd0, dfifo_pop_n};
+                dfifo_cnt_q <= dfifo_cnt_q + {3'd0, dfifo_push_ev_c} - {2'd0, dfifo_pop_n_c};
             end
         end
     end
 
-    assign irq_pending  = en_awe && (irq8_q || irq16_q);
+    assign irq_pending  = en_awe && (irq_rearm_cnt_q == 4'd0) && (irq8_q || irq16_q);
     assign awe_mfben    = en_awe && mix_84_q[0];
     assign mix_master_l = mix_m_l_q;
     assign mix_master_r = mix_m_r_q;

@@ -13,14 +13,15 @@ module p1c_syn_top
     output logic [7:0] out_digest
 );
 
-    localparam int IN_W  = 1 + 3 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
+    localparam int IN_W  = 2 + 1 + 3 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
                            $bits(host_req_t) + $bits(snoop_rsp_t) + $bits(pci_t2m_t) +
-                           $bits(pci_bm_req_t) + 4 + $bits(isa_rsp_t) + $bits(ddr3_rsp_t);
+                           $bits(pci_bm_req_t) + 4 + $bits(isa_rsp_t) + $bits(ddr3_rsp_t) + 3;
     localparam int OUT_W = 1 + 4*$bits(blk_hps_o_t) + $bits(host_rsp_t) + $bits(snoop_req_t) +
                            $bits(cpu_sideband_t) + $bits(pci_m2t_t) + $bits(pci_bm_rsp_t) +
                            $bits(isa_req_t) + $bits(ddr3_req_t) + 2 + 8;
 
     logic [IN_W-1:0]   in_sr_q;
+    logic [1:0]        cfg_cpu_freq;
     logic              cfg_id_440fx;
     logic [2:0]        cfg_ram_sz;
     logic [64:0]       hps_rtc;
@@ -33,6 +34,7 @@ module p1c_syn_top
     logic [3:0]        pirq_n;
     isa_rsp_t          isa_rsp;
     ddr3_rsp_t         ddr3_rsp;
+    logic              kbc_a20_gate, kbc_a20_we, kbc_rc_pulse;
 
     logic              bios_wait;
     blk_hps_o_t [3:0]  ide_blk_o;
@@ -55,13 +57,16 @@ module p1c_syn_top
         end
     end
 
-    assign {cfg_id_440fx, cfg_ram_sz, hps_rtc, bios_ioctl, ide_blk_i,
-            host_req, snoop_rsp, pci_t2m, pci_bm_req, pirq_n, isa_rsp, ddr3_rsp} = in_sr_q;
+    assign {cfg_cpu_freq, cfg_id_440fx, cfg_ram_sz, hps_rtc, bios_ioctl, ide_blk_i,
+            host_req, snoop_rsp, pci_t2m, pci_bm_req, pirq_n, isa_rsp, ddr3_rsp,
+            kbc_a20_gate, kbc_a20_we, kbc_rc_pulse} = in_sr_q;
 
     chipset_430tx_piix4 u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (1'b1),
         .rst           (rst),
+        .por_rst       (rst),
+        .cfg_cpu_freq  (cfg_cpu_freq),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
         .hps_rtc       (hps_rtc),
@@ -83,6 +88,9 @@ module p1c_syn_top
         .isa_rsp       (isa_rsp),
         .ddr3_req      (ddr3_req),
         .ddr3_rsp      (ddr3_rsp),
+        .kbc_a20_gate  (kbc_a20_gate),
+        .kbc_a20_we    (kbc_a20_we),
+        .kbc_rc_pulse  (kbc_rc_pulse),
         .pc_spkr_out   (pc_spkr_out),
         .acpi_soft_off (acpi_soft_off),
         .port80_post   (port80_post)

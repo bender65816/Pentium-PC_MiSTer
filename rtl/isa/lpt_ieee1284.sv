@@ -7,6 +7,7 @@
 module lpt_ieee1284 (
     input  logic               clk_cpu,
     input  logic               pci_ce,
+    input  logic [1:0]         cfg_cpu_freq,
     input  logic               rst,
     input  logic               io_sel_base,   // base + 0..7 (default 0x378..0x37F)
     input  logic               io_sel_ecp,    // base + 0x400..0x402 (default 0x778..0x77A)
@@ -38,12 +39,21 @@ module lpt_ieee1284 (
     logic [7:2] ecr_hi_q;
     wire  [2:0] ecr_mode = ecr_hi_q[7:5];
 
-    localparam logic [12:0] DSS_TICK_MAX = 13'd5713; // 40 MHz / 7000 Hz - 1
+    logic [12:0] dss_tick_max;
     logic [7:0]  covox_dac_q;
     logic        covox_active_q;
     logic [12:0] dss_div_q;
     logic [7:0]  dss_dac_q;
     logic        dss_active_q;
+
+    always_comb begin
+        case (cfg_cpu_freq)
+            2'd0: dss_tick_max = 13'd5713; // 40.00 MHz / 7000 Hz - 1
+            2'd1: dss_tick_max = 13'd5356; // 37.50 MHz / 7000 Hz - 1
+            2'd2: dss_tick_max = 13'd4285; // 30.00 MHz / 7000 Hz - 1
+            2'd3: dss_tick_max = 13'd4761; // 33.33 MHz / 7000 Hz - 1
+        endcase
+    end
 
     wire base_wr    = pci_ce && io_sel_base && io_wr;
     wire base_rd    = pci_ce && io_sel_base && io_rd;
@@ -89,7 +99,7 @@ module lpt_ieee1284 (
     logic       dss_empty, dss_full;
 
     wire dss_push_ev = base_wr && (io_addr == 3'd2) && !ctrl_q[3] && io_wdata[3] && !dss_full;
-    wire dss_tick_ev = pci_ce && (dss_div_q == DSS_TICK_MAX);
+    wire dss_tick_ev = pci_ce && (dss_div_q == dss_tick_max);
     wire dss_pop_ev  = dss_tick_ev && !dss_empty;
 
     sio_fifo_m10k #(.WIDTH(8)) u_dss_fifo (
@@ -231,7 +241,7 @@ module lpt_ieee1284 (
             end
 
             if (pci_ce) begin
-                if (dss_div_q == DSS_TICK_MAX) begin
+                if (dss_div_q >= dss_tick_max) begin
                     dss_div_q <= 13'd0;
                 end else begin
                     dss_div_q <= dss_div_q + 13'd1;

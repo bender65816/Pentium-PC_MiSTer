@@ -233,7 +233,7 @@ module mga2064w_storm
     logic [19:0] wb_base_q;
     logic [3:0]  wb_cnt_q, wb_send_idx_q;
 
-    logic [22:0] blt_src_line_q, blt_src_cur_q;
+    logic [22:0] blt_src_line_q, blt_src_cur_q, blt_baddr_q;
     logic        blt_cache_v_q;
     logic [16:0] blt_cache_tag_q;
     logic [2:0]  blt_rd_cnt_q, blt_boff_q;
@@ -387,26 +387,20 @@ module mga2064w_storm
     // Shared Address, Channel-Serial BUYUV, Factored Bayer Packer, Byte-Serial ROP
     // -------------------------------------------------------------------------
     logic        blt_is_mono;
-    logic [22:0] cur_px_idx, px_baddr_in, shared_px_baddr, baddr_eff;
+    logic [22:0] cur_px_idx, shared_px_baddr, blt_px_baddr, baddr_eff;
     assign blt_is_mono = ((dwg_bltmod_q == BLTMOD_BMONOLEF) || (dwg_bltmod_q == BLTMOD_BMONOWF)) && dwg_linear_q;
     assign cur_px_idx  = y_px_base_q + {{10{cur_x_q[12]}}, cur_x_q};
-    assign px_baddr_in = (st_q == ST_BLT_RD_BUF) ? blt_src_cur_q : cur_px_idx;
 
     always_comb begin
         case (pix_pw_q)
-            MGA_PW8:  shared_px_baddr = px_baddr_in;
-            MGA_PW16: shared_px_baddr = {px_baddr_in[21:0], 1'b0};
-            MGA_PW24: shared_px_baddr = {px_baddr_in[21:0], 1'b0} + px_baddr_in;
-            default:  shared_px_baddr = {px_baddr_in[20:0], 2'b00};
+            MGA_PW8:  begin shared_px_baddr = cur_px_idx; blt_px_baddr = blt_src_cur_q; end
+            MGA_PW16: begin shared_px_baddr = {cur_px_idx[21:0], 1'b0}; blt_px_baddr = {blt_src_cur_q[21:0], 1'b0}; end
+            MGA_PW24: begin shared_px_baddr = {cur_px_idx[21:0], 1'b0} + cur_px_idx; blt_px_baddr = {blt_src_cur_q[21:0], 1'b0} + blt_src_cur_q; end
+            default:  begin shared_px_baddr = {cur_px_idx[20:0], 2'b00}; blt_px_baddr = {blt_src_cur_q[20:0], 2'b00}; end
         endcase
     end
 
-    // Single shared +pw24_byte_q adder for both cur_baddr_q and BITBLT source!
-    logic [22:0] baddr_base_sel;
-    assign baddr_base_sel = (st_q == ST_BLT_RD_BUF)
-                            ? (blt_is_mono ? {3'd0, blt_src_cur_q[22:3]} : shared_px_baddr)
-                            : cur_baddr_q;
-    assign baddr_eff      = baddr_base_sel + {21'd0, pw24_byte_q};
+    assign baddr_eff = cur_baddr_q + {21'd0, pw24_byte_q};
 
     // Channel-serial 11-bit YUV->RGB converter (0=R, 1=G, 2=B -> 1 clamp, 4 adders)
     logic [7:0] yuv_ch_out;
@@ -471,23 +465,27 @@ module mga2064w_storm
         endcase
     end
 
-    // Hierarchical 2:1 qword extractor (0 replication mux!) + byte-serial 8-bit ROP & PLNWT
-    logic [63:0] ext_src_qw;
-    logic [2:0]  ext_boff;
-    logic [7:0]  ext_byte, rop_byte_out;
-    logic [31:0] ext_aligned_pix;
+    // Separate BITBLT BRAM and DDR3 read qword extractors (severs DDR3 rdata & baddr_eff from cur_pix_q)
+    logic [7:0]  blt_ext_byte, ddr_ext_byte, rop_byte_out;
+    logic [31:0] blt_aligned_pix, ddr_aligned_pix;
 
     always_comb begin
-        logic [31:0] w32;
-        logic [15:0] h16;
+        logic [31:0] bw32, dw32;
+        logic [15:0] bh16, dh16;
+        logic [2:0]  dboff;
         logic [3:0]  eff_bop;
         logic [7:0]  sb, db, pm, rb;
-        ext_src_qw      = (st_q == ST_BLT_RD_CAP) ? bram_rd_q[63:0] : storm_ddr_rsp.rdata;
-        ext_boff        = (st_q == ST_BLT_RD_CAP) ? blt_boff_q : baddr_eff[2:0];
-        w32             = ext_boff[2] ? ext_src_qw[63:32] : ext_src_qw[31:0];
-        h16             = ext_boff[1] ? w32[31:16]        : w32[15:0];
-        ext_byte        = ext_boff[0] ? h16[15:8]         : h16[7:0];
-        ext_aligned_pix = {w32[31:16], h16[15:8], ext_byte};
+
+        bw32            = blt_boff_q[2] ? bram_rd_q[63:32] : bram_rd_q[31:0];
+        bh16            = blt_boff_q[1] ? bw32[31:16]      : bw32[15:0];
+        blt_ext_byte    = blt_boff_q[0] ? bh16[15:8]       : bh16[7:0];
+        blt_aligned_pix = {bw32[31:16], bh16[15:8], blt_ext_byte};
+
+        dboff           = baddr_eff[2:0];
+        dw32            = dboff[2] ? storm_ddr_rsp.rdata[63:32] : storm_ddr_rsp.rdata[31:0];
+        dh16            = dboff[1] ? dw32[31:16]                : dw32[15:0];
+        ddr_ext_byte    = dboff[0] ? dh16[15:8]                 : dh16[7:0];
+        ddr_aligned_pix = {dw32[31:16], dh16[15:8], ddr_ext_byte};
 
         eff_bop      = (dwg_atype_q == ATYPE_RSTR) ? dwg_bop_q : 4'hC;
         sb           = cur_pix_q[{pw24_byte_q, 3'b000} +: 8];
@@ -631,7 +629,7 @@ module mga2064w_storm
     assign bram_wr_en   = wb_push_now || ((st_q == ST_BLT_RD_RSP) && storm_ddr_rsp.rvalid);
     assign bram_wr_addr = wb_push_now ? {1'b0, wb_cnt_q[2:0]} : {1'b1, blt_rd_cnt_q};
     assign bram_wr_data = wb_push_now ? {wc_be_q, wc_data_q}  : {8'h00, storm_ddr_rsp.rdata};
-    assign bram_rd_addr = (st_q == ST_BLT_RD_BUF) ? {1'b1, baddr_eff[5:3]} : {1'b0, wb_rd_idx};
+    assign bram_rd_addr = (st_q == ST_BLT_RD_BUF) ? {1'b1, blt_baddr_q[5:3]} : {1'b0, wb_rd_idx};
 
     always_comb begin
         logic [19:0] req_qw;
@@ -682,10 +680,10 @@ module mga2064w_storm
     logic        lt_fg, lt_skip, blt_mbit, fg_sel;
     logic [31:0] lt_col, host_dw_fmt;
     assign blt_mbit    = (dwg_bltmod_q == BLTMOD_BMONOWF)
-                         ? ext_byte[3'd7 - blt_src_cur_q[2:0]] : ext_byte[blt_src_cur_q[2:0]];
+                         ? blt_ext_byte[3'd7 - blt_src_cur_q[2:0]] : blt_ext_byte[blt_src_cur_q[2:0]];
     assign lt_fg       = dwg_solid_q ? 1'b1 : (dwg_pattern_q ? pat_bit_now : 1'b1);
     assign lt_skip     = cur_px_clipped || (!lt_fg && dwg_transc_q);
-    assign fg_sel      = is_iload_op ? host_dw_q[0] : (is_blt_op ? blt_mbit : lt_fg);
+    assign fg_sel      = (st_q == ST_BLT_RD_CAP) ? blt_mbit : (is_iload_op ? host_dw_q[0] : lt_fg);
     assign lt_col      = (is_gouraud || (st_q == ST_YUV_CONV))
                          ? shared_packed_pix : (fg_sel ? fcol_q : bcol_q);
     assign host_dw_fmt = (dwg_bltmod_q == BLTMOD_BU32RGB)
@@ -735,7 +733,7 @@ module mga2064w_storm
                 if (!blt_is_mono && (pix_pw_q == MGA_PW24)) begin
                     cpx_b_en  = 1'b1;
                     cpx_b_idx = pw24_byte_q;
-                    cpx_b_val = ext_byte;
+                    cpx_b_val = blt_ext_byte;
                 end else begin
                     cpx_w_en  = 1'b1;
                     cpx_w_sel = blt_is_mono ? 2'd0 : 2'd2;
@@ -764,7 +762,7 @@ module mga2064w_storm
         case (cpx_w_sel)
             2'd0:    cpx_w_val = lt_col;
             2'd1:    cpx_w_val = host_dw_fmt;
-            2'd2:    cpx_w_val = ext_aligned_pix;
+            2'd2:    cpx_w_val = blt_aligned_pix;
             default: cpx_w_val = iload_filt_rgb;
         endcase
     end
@@ -858,6 +856,7 @@ module mga2064w_storm
 
             blt_src_line_q   <= 23'd0;
             blt_src_cur_q    <= 23'd0;
+            blt_baddr_q      <= 23'd0;
             blt_cache_v_q    <= 1'b0;
             blt_cache_tag_q  <= 17'd0;
             blt_rd_cnt_q     <= 3'd0;
@@ -1168,7 +1167,10 @@ module mga2064w_storm
                                         wb_ret_st_q <= ST_LINE_ADV;
                                         st_q        <= ST_WB_FLUSH_PREP;
                                     end else st_q <= ST_LINE_ADV;
-                                end else st_q <= ST_BLT_RD_BUF;
+                                end else begin
+                                    blt_baddr_q <= blt_is_mono ? {3'd0, blt_src_cur_q[22:3]} : blt_px_baddr;
+                                    st_q        <= ST_BLT_RD_BUF;
+                                end
                             end
 
                             OP_IDUMP: begin
@@ -1259,14 +1261,14 @@ module mga2064w_storm
 
                 // 64B-aligned BITBLT cache check
                 ST_BLT_RD_BUF: begin
-                    blt_boff_q <= baddr_eff[2:0];
-                    if (blt_cache_v_q && (baddr_eff[22:6] == blt_cache_tag_q)) begin
+                    blt_boff_q <= blt_baddr_q[2:0];
+                    if (blt_cache_v_q && (blt_baddr_q[22:6] == blt_cache_tag_q)) begin
                         st_q <= ST_BLT_RD_CAP;
                     end else if (wc_valid_q || (wb_cnt_q != 4'd0)) begin
                         wb_ret_st_q <= ST_BLT_RD_BUF;
                         st_q        <= ST_WB_FLUSH_PREP;
                     end else begin
-                        blt_cache_tag_q <= baddr_eff[22:6];
+                        blt_cache_tag_q <= blt_baddr_q[22:6];
                         blt_rd_cnt_q    <= 3'd0;
                         st_q            <= ST_BLT_RD_REQ;
                     end
@@ -1282,6 +1284,7 @@ module mga2064w_storm
                 ST_BLT_RD_CAP: begin
                     if (!blt_is_mono && (pix_pw_q == MGA_PW24) && (pw24_byte_q < 2'd2)) begin
                         pw24_byte_q <= pw24_byte_q + 2'd1;
+                        blt_baddr_q <= blt_baddr_q + 23'd1;
                         st_q        <= ST_BLT_RD_BUF;
                     end else begin
                         pw24_byte_q   <= 2'd0;
@@ -1320,7 +1323,7 @@ module mga2064w_storm
 
                 ST_PX_RMW_RSP: if (storm_ddr_rsp.rvalid) begin
                     if (pix_pw_q == MGA_PW24) begin
-                        tmp32_q[{pw24_byte_q, 3'b000} +: 8] <= ext_byte;
+                        tmp32_q[{pw24_byte_q, 3'b000} +: 8] <= ddr_ext_byte;
                         if (pw24_byte_q == 2'd2) begin
                             pw24_byte_q <= 2'd0;
                             st_q        <= ST_PX_RMW_APPLY;
@@ -1329,7 +1332,7 @@ module mga2064w_storm
                             st_q        <= ST_PX_RMW_RD;
                         end
                     end else begin
-                        tmp32_q     <= ext_aligned_pix;
+                        tmp32_q     <= ddr_aligned_pix;
                         pw24_byte_q <= 2'd0;
                         st_q        <= ST_PX_RMW_APPLY;
                     end
@@ -1404,7 +1407,7 @@ module mga2064w_storm
 
                 ST_IDUMP_RSP: if (storm_ddr_rsp.rvalid) begin
                     if (pix_pw_q == MGA_PW24) begin
-                        idump_pack_q[{pw24_byte_q, 3'b000} +: 8] <= ext_byte;
+                        idump_pack_q[{pw24_byte_q, 3'b000} +: 8] <= ddr_ext_byte;
                         if (pw24_byte_q == 2'd2) begin
                             pw24_byte_q <= 2'd0; cur_x_q <= cur_x_inc;
                             idump_bytes_q <= 2'd0; idump_hold_q <= 1'b1; st_q <= ST_EXEC_STEP;
@@ -1416,16 +1419,16 @@ module mga2064w_storm
                         st_q    <= ST_EXEC_STEP;
                         case (pix_pw_q)
                             MGA_PW8: begin
-                                idump_pack_q[{idump_bytes_q, 3'b000} +: 8] <= ext_byte;
+                                idump_pack_q[{idump_bytes_q, 3'b000} +: 8] <= ddr_ext_byte;
                                 if (idump_bytes_q == 2'd3) begin idump_bytes_q <= 2'd0; idump_hold_q <= 1'b1; end
                                 else idump_bytes_q <= idump_bytes_q + 2'd1;
                             end
                             MGA_PW16: begin
-                                idump_pack_q[{idump_bytes_q[1], 4'd0} +: 16] <= ext_aligned_pix[15:0];
+                                idump_pack_q[{idump_bytes_q[1], 4'd0} +: 16] <= ddr_aligned_pix[15:0];
                                 if (idump_bytes_q == 2'd2) begin idump_bytes_q <= 2'd0; idump_hold_q <= 1'b1; end
                                 else idump_bytes_q <= 2'd2;
                             end
-                            default: begin idump_pack_q <= ext_aligned_pix; idump_bytes_q <= 2'd0; idump_hold_q <= 1'b1; end
+                            default: begin idump_pack_q <= ddr_aligned_pix; idump_bytes_q <= 2'd0; idump_hold_q <= 1'b1; end
                         endcase
                     end
                 end

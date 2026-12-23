@@ -28,8 +28,10 @@ module piix4_acpi_smb (
     output logic        io_claim,
     output logic [31:0] io_rdata,
 
-    // SMI acknowledge from host special cycle
+    // SMI acknowledge & SMM active tracking from host bus
     input  logic        smi_ack,
+    input  logic        smm_bus_act,
+    input  logic        non_smm_bus_act,
 
     // SPD M10K read port (-> piix4_rtc_spd)
     output logic        spd_rd_req,
@@ -47,6 +49,7 @@ module piix4_acpi_smb (
     logic [7:0]  apmc_q, apms_q;
     logic        smi_n_q;
     logic        smi_armed_q;
+    logic        smm_seen_q;
 
     // ACPI 1.0 PMBA registers
     logic [15:0] pmsts_q, pmen_q, pmcntrl_q;
@@ -70,6 +73,7 @@ module piix4_acpi_smb (
 
     // UHCI USB Fn2 stub registers
     logic [15:0] usbcmd_q, usbsts_q, usbintr_q, frnum_q;
+    logic [11:0] uhci_sof_div_q;
     logic [31:0] flbase_q;
     logic [7:0]  sofmod_q;
 
@@ -107,34 +111,40 @@ module piix4_acpi_smb (
     assign smb_off = io_addr[3:0];
     assign usb_off = io_addr[4:0];
 
+    logic [31:0] io_rdata_comb;
+    always_ff @(posedge clk_cpu) begin
+        if (rst)            io_rdata <= 32'd0;
+        else if (!io_valid) io_rdata <= io_rdata_comb;
+    end
+
     always_comb begin
-        io_rdata = 32'h0000_0000;
+        io_rdata_comb = 32'h0000_0000;
         if (sel_apmc || sel_apms) begin
-            io_rdata = {apms_q, apmc_q, 16'h0000};
+            io_rdata_comb = {apms_q, apmc_q, 16'h0000};
         end else if (sel_pm) begin
             case (pm_off[5:2])
-                4'h0: io_rdata = {pmen_q, pmsts_q};          // +0x00 PMSTS, +0x02 PMEN
-                4'h1: io_rdata = {16'h0000, pmcntrl_q};      // +0x04 PMCNTRL
-                4'h2: io_rdata = {8'h00, pmtmr_q};           // +0x08 PMTMR (24-bit @ 3.579545 MHz)
-                4'h6: io_rdata = {16'h0000, glbsts_q};       // +0x18 GLBSTS
-                4'hA: io_rdata = glbctl_q;                   // +0x28 GLBCTL
-                4'hB: io_rdata = devsts_q;                   // +0x2C DEVSTS
-                default: io_rdata = 32'h0000_0000;
+                4'h0: io_rdata_comb = {pmen_q, pmsts_q};          // +0x00 PMSTS, +0x02 PMEN
+                4'h1: io_rdata_comb = {16'h0000, pmcntrl_q};      // +0x04 PMCNTRL
+                4'h2: io_rdata_comb = {8'h00, pmtmr_q};           // +0x08 PMTMR (24-bit @ 3.579545 MHz)
+                4'h6: io_rdata_comb = {16'h0000, glbsts_q};       // +0x18 GLBSTS
+                4'hA: io_rdata_comb = glbctl_q;                   // +0x28 GLBCTL
+                4'hB: io_rdata_comb = devsts_q;                   // +0x2C DEVSTS
+                default: io_rdata_comb = 32'h0000_0000;
             endcase
         end else if (sel_smb) begin
             case (smb_off[3:2])
-                2'd0: io_rdata = {smbcmd_q, smbcnt_q, 8'h00, smbsts_q[7:1], (smb_fsm_q != SMB_IDLE)};
-                2'd1: io_rdata = {smbblk_q, smbdat1_q, smbdat0_q, smbadd_q};
-                default: io_rdata = 32'h0000_0000;
+                2'd0: io_rdata_comb = {smbcmd_q, smbcnt_q, 8'h00, smbsts_q[7:1], (smb_fsm_q != SMB_IDLE)};
+                2'd1: io_rdata_comb = {smbblk_q, smbdat1_q, smbdat0_q, smbadd_q};
+                default: io_rdata_comb = 32'h0000_0000;
             endcase
         end else if (sel_usb) begin
             case (usb_off[4:2])
-                3'd0: io_rdata = {usbsts_q[15:6], ~usbcmd_q[0], usbsts_q[4:0], usbcmd_q};
-                3'd1: io_rdata = {frnum_q, usbintr_q};
-                3'd2: io_rdata = flbase_q;
-                3'd3: io_rdata = {24'h000000, sofmod_q};
-                3'd4: io_rdata = {16'h0080, 16'h0080};       // PORTSC2=0x0080, PORTSC1=0x0080 (empty)
-                default: io_rdata = 32'h0000_0000;
+                3'd0: io_rdata_comb = {usbsts_q[15:6], ~usbcmd_q[0], usbsts_q[4:0], usbcmd_q};
+                3'd1: io_rdata_comb = {frnum_q, usbintr_q};
+                3'd2: io_rdata_comb = flbase_q;
+                3'd3: io_rdata_comb = {24'h000000, sofmod_q};
+                3'd4: io_rdata_comb = {16'h0080, 16'h0080};       // PORTSC2=0x0080, PORTSC1=0x0080 (empty)
+                default: io_rdata_comb = 32'h0000_0000;
             endcase
         end
     end
@@ -145,6 +155,7 @@ module piix4_acpi_smb (
             apms_q        <= 8'h00;
             smi_n_q       <= 1'b1;
             smi_armed_q   <= 1'b1;
+            smm_seen_q    <= 1'b0;
 
             pmsts_q       <= 16'h0000;
             pmen_q        <= 16'h0000;
@@ -167,22 +178,39 @@ module piix4_acpi_smb (
 
             usbcmd_q      <= 16'h0000;
             usbsts_q      <= 16'h0020; // HCHalted
-            usbintr_q     <= 16'h0000;
-            frnum_q       <= 16'h0000;
-            flbase_q      <= 32'h0000_0000;
+            usbintr_q      <= 16'h0000;
+            frnum_q        <= 16'h0000;
+            uhci_sof_div_q <= 12'd0;
+            flbase_q       <= 32'h0000_0000;
             sofmod_q      <= 8'h40;
         end else begin
-            // 24-bit 3.579545 MHz ACPI PMTMR
+            // 24-bit 3.579545 MHz ACPI PMTMR + 1 kHz UHCI USB SOF frame counter
             if (pmtmr_tick) begin
                 pmtmr_q <= pmtmr_q + 24'd1;
                 if (pmtmr_q[22:0] == 23'h7F_FFFF) begin
                     pmsts_q[0] <= 1'b1; // TMR_STS on bit 23 toggle
                 end
+                if (usbcmd_q[0]) begin
+                    if (uhci_sof_div_q == 12'd3579) begin
+                        uhci_sof_div_q <= 12'd0;
+                        frnum_q        <= {5'd0, frnum_q[10:0] + 11'd1};
+                    end else begin
+                        uhci_sof_div_q <= uhci_sof_div_q + 12'd1;
+                    end
+                end else begin
+                    uhci_sof_div_q <= 12'd0;
+                end
             end
 
-            // SMI acknowledge clears active pulse while keeping SMI disarmed until EOS=1
+            // SMI acknowledge clears active pulse; RSM exit (SMM -> non-SMM bus activity) or EOS=1 re-arms SMI#
             if (smi_ack) begin
                 smi_n_q <= 1'b1;
+            end
+            if (smm_bus_act) begin
+                smm_seen_q <= 1'b1;
+            end else if (smm_seen_q && non_smm_bus_act) begin
+                smm_seen_q  <= 1'b0;
+                smi_armed_q <= 1'b1;
             end
 
             // SMBus SPD read FSM

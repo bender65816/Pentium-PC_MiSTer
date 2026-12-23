@@ -21,6 +21,7 @@ struct MemSys {
     std::vector<uint8_t> ram;
     std::vector<uint8_t> rom;
     uint32_t io_scratch = 0;
+    uint32_t io_fifo_seq = 0;
     uint32_t dma_addr   = 0;
     uint32_t last_post  = 0;
     uint32_t smi_cnt    = 0;
@@ -349,6 +350,8 @@ int main(int argc, char** argv) {
                         sys.ferr_irq_en = (wval & 2u) != 0;
                     } else if (port == 0xF4) {
                         sys.io_scratch = wval;
+                    } else if (port == 0xF8) {
+                        sys.io_fifo_seq = wval;
                     } else if (port == 0x3F8) {
                         char ch = static_cast<char>(wval & 0xFFu);
                         if (ch == '\n') {
@@ -368,6 +371,8 @@ int main(int argc, char** argv) {
                         rval = (top->fpu_ferr_n ? 0u : 1u) | (top->fpu_busy ? 2u : 0u);
                     } else if (port == 0xF4) {
                         rval = sys.io_scratch;
+                    } else if (port == 0xF8) {
+                        rval = sys.io_fifo_seq++;
                     } else if (port == 0x3FD) {
                         rval = 0x60u; // 16550A LSR THRE | TEMT
                     }

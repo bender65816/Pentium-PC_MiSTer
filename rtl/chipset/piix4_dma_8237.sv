@@ -23,6 +23,7 @@ module piix4_dma_8237
     output logic [7:0]  io_rdata,
 
     input  logic [7:0]  isa_drq,
+    input  logic        isa_grant,
     input  logic        isa_iochrdy,
     input  logic [31:0] isa_rdata,
     output logic        dma_bus_active,
@@ -44,7 +45,7 @@ module piix4_dma_8237
     //   [16..23] cur_cnt[ch]
     //   [24..31] base_cnt[ch]
     //   [32..39] {hi_page[ch], page[ch]}
-    (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] reg_ram [0:63];
+    (* ramstyle = "M10K" *) logic [15:0] reg_ram [0:63];
     logic [5:0]  ram_addr;
     logic        ram_we;
     logic [15:0] ram_wdata;
@@ -52,7 +53,7 @@ module piix4_dma_8237
 
     always_ff @(posedge clk_cpu) begin
         if (ram_we) reg_ram[ram_addr] <= ram_wdata;
-        else        ram_rdata_q       <= reg_ram[ram_addr];
+        ram_rdata_q <= reg_ram[ram_addr];
     end
 
     logic        sweep_q;
@@ -126,6 +127,7 @@ module piix4_dma_8237
     logic [15:0] xfer_data_q;
     logic        act_tc_q;
     logic [15:0] rmw_word_q;
+    logic        io_mem_rd_d1_q;
 
     logic [7:0] req_eligible;
     logic       any_req;
@@ -155,10 +157,33 @@ module piix4_dma_8237
 
     assign dma_bus_active = (fsm_q == D_IOR) || (fsm_q == D_IOW);
 
-    // I/O ready & read data
+    // I/O ready & pre-decoded read data (latched during !io_valid H_IO_DEC)
+    logic       dma_rd_ram_q, dma_rd_hi_q;
+    logic [7:0] dma_fast_rdata_comb, dma_fast_rdata_q;
+
+    always_comb begin
+        dma_fast_rdata_comb = 8'hFF;
+        if (sel_dma1 || sel_dma2) begin
+            if (dma_reg == 4'h8)      dma_fast_rdata_comb = {(dma_ctl ? (isa_drq[7:4] | sw_req_q[1]) : (isa_drq[3:0] | sw_req_q[0])), tc_sts_q[dma_ctl]};
+            else if (dma_reg == 4'hF) dma_fast_rdata_comb = {4'h0, mask_q[dma_ctl]};
+        end
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            dma_rd_ram_q     <= 1'b0;
+            dma_rd_hi_q      <= 1'b0;
+            dma_fast_rdata_q <= 8'hFF;
+        end else if (!io_valid) begin
+            dma_rd_ram_q     <= io_needs_ram;
+            dma_rd_hi_q      <= sel_hipage || ((sel_dma1 || sel_dma2) && ff_q[dma_ctl]);
+            dma_fast_rdata_q <= dma_fast_rdata_comb;
+        end
+    end
+
     always_comb begin
         io_ready = 1'b1;
-        io_rdata = 8'hFF;
+        io_rdata = dma_rd_ram_q ? (dma_rd_hi_q ? ram_rdata_q[15:8] : ram_rdata_q[7:0]) : dma_fast_rdata_q;
 
         if (sweep_q) begin
             io_ready = 1'b0;
@@ -171,21 +196,15 @@ module piix4_dma_8237
                 io_ready = (sel_page || sel_hipage);
             end else if (fsm_q == D_IO_WR2) begin
                 io_ready = 1'b1;
+            end else if (!io_we && ((fsm_q == D_MEM_WR) || (fsm_q == D_MEM_RD))) begin
+                io_ready = io_mem_rd_d1_q;
             end else begin
                 io_ready = 1'b0; // Active DMA in progress
             end
         end else if (io_valid && io_claim && (fsm_q != D_IDLE)) begin
-            io_ready = 1'b0;
-        end
-
-        if (sel_dma1 || sel_dma2) begin
-            if (!dma_reg[3])        io_rdata = ff_q[dma_ctl] ? ram_rdata_q[15:8] : ram_rdata_q[7:0];
-            else if (dma_reg == 4'h8) io_rdata = {(dma_ctl ? (isa_drq[7:4] | sw_req_q[1]) : (isa_drq[3:0] | sw_req_q[0])), tc_sts_q[dma_ctl]};
-            else if (dma_reg == 4'hF) io_rdata = {4'h0, mask_q[dma_ctl]};
-        end else if (sel_page) begin
-            io_rdata = ram_rdata_q[7:0];
-        end else if (sel_hipage) begin
-            io_rdata = ram_rdata_q[15:8];
+            io_ready = (((fsm_q == D_MEM_WR) || (fsm_q == D_MEM_RD)) &&
+                        ((!io_we && (dma_reg == 4'h8)) ||
+                         (io_we && ((dma_reg == 4'hA) || (dma_reg == 4'hC))))) ? 1'b1 : 1'b0;
         end
     end
 
@@ -231,6 +250,8 @@ module piix4_dma_8237
                 end
                 D_LD_ADDR: ram_addr = {3'd2, act_ch_q}; // read cur_cnt
                 D_LD_CNT:  ram_addr = {3'd4, act_ch_q}; // read {hi_page, page}
+                D_MEM_WR,
+                D_MEM_RD:  if (io_valid && io_claim && io_needs_ram) ram_addr = io_ram_cur_addr;
                 D_ST_RD_BA: ram_addr = {3'd1, act_ch_q}; // read base_addr for auto-init
                 D_ST_WR_CA: begin
                     ram_addr  = {3'd0, act_ch_q};
@@ -308,12 +329,32 @@ module piix4_dma_8237
             act_cnt_q   <= 16'd0;
             act_page_q  <= 16'd0;
             xfer_data_q <= 16'd0;
-            act_tc_q    <= 1'b0;
-            rmw_word_q  <= 16'd0;
+            act_tc_q       <= 1'b0;
+            rmw_word_q     <= 16'd0;
+            io_mem_rd_d1_q <= 1'b0;
         end else if (sweep_q) begin
             if (sweep_idx_q == 6'd63) sweep_q <= 1'b0;
             else sweep_idx_q <= sweep_idx_q + 6'd1;
         end else begin
+            if (io_valid && io_claim && !io_we && io_needs_ram &&
+                ((fsm_q == D_MEM_WR) || (fsm_q == D_MEM_RD))) begin
+                io_mem_rd_d1_q <= ~io_mem_rd_d1_q;
+                if (io_mem_rd_d1_q && (sel_dma1 || sel_dma2)) ff_q[dma_ctl] <= ~ff_q[dma_ctl];
+            end else begin
+                io_mem_rd_d1_q <= 1'b0;
+            end
+            if (io_valid && io_claim && !io_needs_ram &&
+                ((fsm_q == D_MEM_WR) || (fsm_q == D_MEM_RD))) begin
+                if (io_we) begin
+                    case (dma_reg)
+                        4'hA: mask_q[dma_ctl][io_wdata[1:0]] <= io_wdata[2];
+                        4'hC: ff_q[dma_ctl] <= 1'b0;
+                        default: ;
+                    endcase
+                end else if (dma_reg == 4'h8) begin
+                    tc_sts_q[dma_ctl] <= 4'h0;
+                end
+            end
             case (fsm_q)
                 D_IDLE: begin
                     if (io_valid && io_claim) begin
@@ -395,7 +436,7 @@ module piix4_dma_8237
                 end
 
                 D_IOR: begin
-                    if (pci_ce && isa_iochrdy) begin
+                    if (isa_grant && pci_ce && isa_iochrdy) begin
                         xfer_data_q <= isa_rdata[15:0];
                         fsm_q       <= D_MEM_WR;
                     end
@@ -413,7 +454,7 @@ module piix4_dma_8237
                     end
                 end
 
-                D_IOW: if (pci_ce && isa_iochrdy) fsm_q <= D_ST_RD_BA;
+                D_IOW: if (isa_grant && pci_ce && isa_iochrdy) fsm_q <= D_ST_RD_BA;
 
                 D_ST_RD_BA: fsm_q <= D_ST_WR_CA;
                 D_ST_WR_CA: fsm_q <= D_ST_RD_BC;

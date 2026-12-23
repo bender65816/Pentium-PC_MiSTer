@@ -52,11 +52,21 @@ module p55c_l1i (
     // Metadata M10K (128 x 7): {plru[2:0], valid[3:0]}, reset-swept in 128 cycles.
     (* ramstyle = "M10K" *) logic [6:0]  meta_ram [0:127];
 
-    // Reset-free M10K read outputs.
+    // Reset-free M10K read outputs + 1-cycle same-set mixed-port write-bypass registers.
     logic [127:0] rd_w0_q, rd_w1_q, rd_w2_q, rd_w3_q;
     logic [19:0]  t_a0_q, t_a1_q, t_a2_q, t_a3_q;
-    logic [19:0]  t_b0_q, t_b1_q, t_b2_q, t_b3_q;
-    logic [6:0]   meta_a_q, meta_b_q;
+    logic [19:0]  t_b0_raw_q, t_b1_raw_q, t_b2_raw_q, t_b3_raw_q;
+    logic [6:0]   meta_a_raw_q, meta_b_raw_q;
+    logic         byp_ma_q, byp_mb_q;
+    logic [6:0]   byp_mdata_q;
+    logic [3:0]   byp_tb_q;
+    logic [19:0]  byp_tdata_q;
+    wire  [6:0]   meta_a_q = byp_ma_q    ? byp_mdata_q : meta_a_raw_q;
+    wire  [6:0]   meta_b_q = byp_mb_q    ? byp_mdata_q : meta_b_raw_q;
+    wire  [19:0]  t_b0_q   = byp_tb_q[0] ? byp_tdata_q : t_b0_raw_q;
+    wire  [19:0]  t_b1_q   = byp_tb_q[1] ? byp_tdata_q : t_b1_raw_q;
+    wire  [19:0]  t_b2_q   = byp_tb_q[2] ? byp_tdata_q : t_b2_raw_q;
+    wire  [19:0]  t_b3_q   = byp_tb_q[3] ? byp_tdata_q : t_b3_raw_q;
 
     typedef enum logic [2:0] {
         IF_RST_SWEEP = 3'd0,
@@ -74,11 +84,16 @@ module p55c_l1i (
     logic [1:0]   fill_way_q;
     logic [6:0]   fill_meta_q;
     logic [1:0]   fill_beat_q;
-    (* ramstyle = "logic" *) logic [63:0] fill_buf_q [0:3];
+    (* ramstyle = "logic" *) logic [63:0] fill_buf_lo [0:1];
+    (* ramstyle = "logic" *) logic [63:0] fill_buf_hi [0:1];
+    logic [63:0]  fbuf_lo_q, fbuf_hi_q;
     logic         fill_ken_n_q;
     logic         fill_pcd_q;
-    logic         fill_aborted_q;
+    logic         fill_inv_q;
     logic         inv_pend_q;
+    logic         fill_rvalid_q;
+    logic [63:0]  fill_rdata_q;
+    logic         fill_rken_n_q;
 
     assign f1_busy = (fill_st_q != IF_IDLE) || inv_all || inv_pend_q;
 
@@ -120,6 +135,21 @@ module p55c_l1i (
 
     wire snp_wr_hit = snp_d1_q && (|snp_hit_vec);
 
+    wire fbuf_widx  = fill_pa_q[4] ^ fill_beat_q[1];
+    wire fbuf_we_lo = (fill_st_q == IF_WAIT) && fill_rvalid_q && !fill_beat_q[0];
+    wire fbuf_we_hi = (fill_st_q == IF_WAIT) && fill_rvalid_q &&  fill_beat_q[0];
+    wire fbuf_ridx  = ((fill_st_q == IF_WR0) || ((fill_st_q == IF_WR1) && snp_wr_hit)) ?
+                      ~fill_pa_q[4] : fill_pa_q[4];
+
+    always_ff @(posedge clk_cpu) begin
+        fill_rdata_q  <= fill_rsp_rdata;
+        fill_rken_n_q <= fill_rsp_ken_n;
+        if (fbuf_we_lo) fill_buf_lo[fbuf_widx] <= fill_rdata_q;
+        if (fbuf_we_hi) fill_buf_hi[fbuf_widx] <= fill_rdata_q;
+        fbuf_lo_q <= fill_buf_lo[fbuf_ridx];
+        fbuf_hi_q <= fill_buf_hi[fbuf_ridx];
+    end
+
     logic [7:0]   d_addr;
     logic [3:0]   d_we;
     logic [127:0] d_wdata;
@@ -133,9 +163,9 @@ module p55c_l1i (
 
     always_comb begin
         d_we       = 4'b0000;
-        d_wdata    = 128'd0;
-        d_addr     = f1_vaddr[11:4];
-        ta_addr    = f1_vaddr[11:5];
+        d_wdata    = {fbuf_hi_q, fbuf_lo_q};
+        d_addr     = f2_val_q ? {f2_set_q, f2_half_q} : f1_vaddr[11:4];
+        ta_addr    = f2_val_q ? f2_set_q              : f1_vaddr[11:5];
         ta_we      = 4'b0000;
         ta_wdata   = fill_pa_q[31:12];
         tb_addr    = snoop_inv_line[11:5];
@@ -144,15 +174,13 @@ module p55c_l1i (
         meta_wdata = 7'd0;
 
         if (fill_st_q == IF_WR0) begin
-            d_addr  = {fill_pa_q[11:5], 1'b0};
+            d_addr = {fill_pa_q[11:5], fill_pa_q[4]};
+            d_we   = 4'b0001 << fill_way_q;
+        end else if (fill_st_q == IF_WR1 && !snp_wr_hit && !snp_fill_hit && !fill_inv_q && !inv_all && !inv_pend_q) begin
+            d_addr  = {fill_pa_q[11:5], ~fill_pa_q[4]};
             d_we    = 4'b0001 << fill_way_q;
-            d_wdata = {fill_buf_q[1], fill_buf_q[0]};
-        end else if (fill_st_q == IF_WR1 && !snp_wr_hit && !snp_fill_hit && !fill_aborted_q && !f2_flush) begin
-            d_addr   = {fill_pa_q[11:5], 1'b1};
-            d_we     = 4'b0001 << fill_way_q;
-            d_wdata  = {fill_buf_q[3], fill_buf_q[2]};
-            ta_addr  = fill_pa_q[11:5];
-            ta_we    = 4'b0001 << fill_way_q;
+            ta_addr = fill_pa_q[11:5];
+            ta_we   = 4'b0001 << fill_way_q;
         end
 
         if (fill_st_q == IF_RST_SWEEP) begin
@@ -164,9 +192,13 @@ module p55c_l1i (
             meta_waddr = snp_line_d1_q[11:5];
             meta_wdata = {meta_b_q[6:4], meta_b_q[3:0] & ~snp_hit_vec};
         end else if (fill_st_q == IF_WR1) begin
-            meta_we    = !inv_all && !inv_pend_q && !snp_fill_hit && !fill_aborted_q && !f2_flush;
+            // Complete cacheable line installation across pipeline flushes once IF_WR0 has modified d_w*;
+            // if a snoop invalidated fill_pa_q during IF_WR0/IF_WR1, clear valid[fill_way_q].
+            meta_we    = !inv_all && !inv_pend_q;
             meta_waddr = fill_pa_q[11:5];
-            meta_wdata = {plru_upd(fill_meta_q[6:4], fill_way_q),
+            meta_wdata = (fill_inv_q || snp_fill_hit) ?
+                         {fill_meta_q[6:4], fill_meta_q[3:0] & ~(4'b0001 << fill_way_q)} :
+                         {plru_upd(fill_meta_q[6:4], fill_way_q),
                           fill_meta_q[3:0] | (4'b0001 << fill_way_q)};
         end
     end
@@ -214,19 +246,19 @@ module p55c_l1i (
     end
 
     always_ff @(posedge clk_cpu) begin
-        t_b0_q <= tag_w0[tb_addr];
-        t_b1_q <= tag_w1[tb_addr];
-        t_b2_q <= tag_w2[tb_addr];
-        t_b3_q <= tag_w3[tb_addr];
+        t_b0_raw_q <= tag_w0[tb_addr];
+        t_b1_raw_q <= tag_w1[tb_addr];
+        t_b2_raw_q <= tag_w2[tb_addr];
+        t_b3_raw_q <= tag_w3[tb_addr];
     end
 
     always_ff @(posedge clk_cpu) begin
         if (meta_we) meta_ram[meta_waddr] <= meta_wdata;
-        meta_a_q <= meta_ram[ta_addr];
+        meta_a_raw_q <= meta_ram[ta_addr];
     end
 
     always_ff @(posedge clk_cpu) begin
-        meta_b_q <= meta_ram[tb_addr];
+        meta_b_raw_q <= meta_ram[tb_addr];
     end
 
     // F2 hit check against ITLB physical tag.
@@ -242,8 +274,10 @@ module p55c_l1i (
         hit_vec[2] = meta_a_q[2] && (t_a2_q == f2_paddr[31:12]);
         hit_vec[3] = meta_a_q[3] && (t_a3_q == f2_paddr[31:12]);
         cache_hit  = f2_val_q && !f2_cancel && !f2_pcd && !cache_disable &&
-                     (|hit_vec) && (fill_st_q == IF_IDLE) && !inv_all && !inv_pend_q;
-        uc_hit     = f2_val_q && !f2_cancel && !fill_aborted_q && !snp_fill_hit && (fill_st_q == IF_UC_RDY);
+                     (|hit_vec) && (fill_st_q == IF_IDLE) && !inv_all && !inv_pend_q &&
+                     !(snp_d1_q && (snp_line_d1_q == {f2_paddr[31:12], f2_set_q}));
+        uc_hit     = f2_val_q && !f2_cancel && !fill_inv_q && !snp_fill_hit &&
+                     !inv_all && !inv_pend_q && (fill_st_q == IF_UC_RDY);
 
         if (hit_vec[0])      hit_way = 2'd0;
         else if (hit_vec[1]) hit_way = 2'd1;
@@ -259,7 +293,7 @@ module p55c_l1i (
 
         f2_hit = cache_hit || uc_hit;
         if (uc_hit) begin
-            f2_data = f2_half_q ? {fill_buf_q[3], fill_buf_q[2]} : {fill_buf_q[1], fill_buf_q[0]};
+            f2_data = {fbuf_hi_q, fbuf_lo_q};
         end else begin
             case (hit_way)
                 2'd0: f2_data = rd_w0_q;
@@ -283,8 +317,9 @@ module p55c_l1i (
             fill_beat_q    <= 2'd0;
             fill_ken_n_q   <= 1'b1;
             fill_pcd_q     <= 1'b0;
-            fill_aborted_q <= 1'b0;
+            fill_inv_q     <= 1'b0;
             inv_pend_q     <= 1'b0;
+            fill_rvalid_q  <= 1'b0;
             f2_val_q       <= 1'b0;
             f2_set_q       <= 7'd0;
             f2_half_q      <= 1'b0;
@@ -292,19 +327,31 @@ module p55c_l1i (
             snp_smc_d1_q    <= 1'b0;
             snp_line_d1_q   <= 27'd0;
             smc_hit_pulse_q <= 1'b0;
+            byp_ma_q        <= 1'b0;
+            byp_mb_q        <= 1'b0;
+            byp_mdata_q     <= 7'd0;
+            byp_tb_q        <= 4'b0000;
+            byp_tdata_q     <= 20'd0;
         end else begin
+            byp_ma_q        <= meta_we && (meta_waddr == ta_addr);
+            byp_mb_q        <= meta_we && (meta_waddr == tb_addr);
+            byp_mdata_q     <= meta_wdata;
+            byp_tb_q        <= (ta_addr == tb_addr) ? ta_we : 4'b0000;
+            byp_tdata_q     <= ta_wdata;
+            fill_rvalid_q   <= fill_rsp_rvalid;
             snp_d1_q        <= snoop_inv_valid;
             snp_smc_d1_q    <= snoop_is_smc;
             snp_line_d1_q   <= snoop_inv_line;
             smc_hit_pulse_q <= snp_d1_q && snp_smc_d1_q && ((|snp_hit_vec) || snp_fill_hit);
-            if (snp_fill_hit) fill_aborted_q <= 1'b1;
+            if (snp_fill_hit || inv_all) fill_inv_q <= 1'b1;
+            if (snp_wr_hit && (fill_st_q != IF_IDLE) && (fill_st_q != IF_RST_SWEEP) &&
+                (snp_line_d1_q[11:5] == fill_pa_q[11:5])) begin
+                fill_meta_q[3:0] <= fill_meta_q[3:0] & ~snp_hit_vec;
+            end
             if (inv_all) inv_pend_q <= 1'b1;
 
             if (f2_flush || f2_cancel) begin
                 f2_val_q <= 1'b0;
-                if (fill_st_q != IF_IDLE && fill_st_q != IF_RST_SWEEP) begin
-                    fill_aborted_q <= 1'b1;
-                end
             end else if (f1_valid && (fill_st_q == IF_IDLE) && !inv_all && !inv_pend_q) begin
                 f2_val_q  <= 1'b1;
                 f2_set_q  <= f1_vaddr[11:5];
@@ -325,18 +372,18 @@ module p55c_l1i (
                 end
 
                 IF_IDLE: begin
-                    fill_aborted_q <= 1'b0;
+                    fill_inv_q <= 1'b0;
                     if (inv_all || inv_pend_q) begin
                         inv_pend_q  <= 1'b0;
                         sweep_cnt_q <= 7'd0;
-                        f2_val_q    <= 1'b0;
                         fill_st_q   <= IF_RST_SWEEP;
                     end else if (!f2_flush && !f2_cancel && f2_val_q && !cache_hit) begin
                         fill_pa_q   <= {f2_paddr[31:12], f2_set_q, f2_half_q, 4'b0000};
                         fill_way_q  <= vic_way;
-                        fill_meta_q <= meta_a_q;
+                        fill_meta_q <= (snp_wr_hit && (snp_line_d1_q[11:5] == f2_set_q)) ?
+                                       {meta_a_q[6:4], meta_a_q[3:0] & ~snp_hit_vec} : meta_a_q;
                         fill_beat_q <= 2'd0;
-                        fill_pcd_q  <= f2_pcd;
+                        fill_pcd_q  <= f2_pcd || cache_disable;
                         fill_st_q   <= IF_ISSUE;
                     end
                 end
@@ -349,17 +396,16 @@ module p55c_l1i (
                 end
 
                 IF_WAIT: begin
-                    if (fill_rsp_rvalid) begin
-                        fill_buf_q[fill_pa_q[4:3] ^ fill_beat_q] <= fill_rsp_rdata;
+                    if (fill_rvalid_q) begin
                         if (fill_beat_q == 2'd0) begin
-                            fill_ken_n_q <= fill_rsp_ken_n;
+                            fill_ken_n_q <= fill_rken_n_q;
                         end
                         if (fill_beat_q == 2'd3) begin
-                            if (fill_aborted_q || snp_fill_hit || f2_flush) begin
-                                fill_aborted_q <= 1'b0;
-                                fill_st_q      <= IF_IDLE;
+                            if (fill_inv_q || snp_fill_hit || inv_all || inv_pend_q || !f2_val_q || f2_flush) begin
+                                fill_inv_q <= 1'b0;
+                                fill_st_q  <= IF_IDLE;
                             end else if (cache_disable || fill_pcd_q ||
-                                         (fill_beat_q == 2'd0 ? fill_rsp_ken_n : fill_ken_n_q)) begin
+                                         (fill_beat_q == 2'd0 ? fill_rken_n_q : fill_ken_n_q)) begin
                                 fill_st_q <= IF_UC_RDY;
                             end else begin
                                 fill_st_q <= IF_WR0;
@@ -376,9 +422,9 @@ module p55c_l1i (
 
                 IF_WR1: begin
                     if (!snp_wr_hit) begin
-                        if (fill_aborted_q || snp_fill_hit || f2_flush) begin
-                            fill_aborted_q <= 1'b0;
-                            fill_st_q      <= IF_IDLE;
+                        if (fill_inv_q || snp_fill_hit || inv_all || inv_pend_q || !f2_val_q || f2_flush) begin
+                            fill_inv_q <= 1'b0;
+                            fill_st_q  <= IF_IDLE;
                         end else begin
                             fill_st_q <= IF_UC_RDY;
                         end

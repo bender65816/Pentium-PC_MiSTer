@@ -5,6 +5,54 @@
 // burst routing, anti-starvation fairness, and ascal forbidden-range guard.
 // Priority: P0 scan > P1 chipset > P2 draw > P3 nic.
 
+// 2-entry registered Avalon-MM request skid buffer (0-LUT ready, 1 beat/cycle)
+module ddr3_req_skid
+    import ddr3_map_pkg::*;
+(
+    input  logic      clk_cpu,
+    input  logic      rst,
+    input  ddr3_req_t in_req,
+    output logic      in_ready,
+    output ddr3_req_t out_req,
+    input  logic      out_ready
+);
+
+    ddr3_req_t pipe_q, skid_q;
+    logic      skid_v_q;
+
+    assign in_ready = !skid_v_q;
+    assign out_req  = pipe_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            pipe_q.valid <= 1'b0;
+            skid_v_q     <= 1'b0;
+        end else if (skid_v_q) begin
+            if (out_ready) begin
+                pipe_q   <= skid_q;
+                skid_v_q <= 1'b0;
+            end
+        end else if (!pipe_q.valid || out_ready) begin
+            pipe_q.valid <= in_req.valid;
+        end else if (in_req.valid) begin
+            skid_v_q <= 1'b1;
+        end
+
+        if (!skid_v_q) begin
+            if (!pipe_q.valid || out_ready) begin
+                pipe_q.we       <= in_req.we;
+                pipe_q.addr     <= in_req.addr;
+                pipe_q.wdata    <= in_req.wdata;
+                pipe_q.be       <= in_req.be;
+                pipe_q.burstcnt <= in_req.burstcnt;
+            end else if (in_req.valid) begin
+                skid_q          <= in_req;
+            end
+        end
+    end
+
+endmodule
+
 module ddr3_burst_arb
     import ddr3_map_pkg::*;
 #(
@@ -29,7 +77,56 @@ module ddr3_burst_arb
     input  ddr3_rsp_t ddr3_rsp
 );
 
-    localparam int RDQ_AW = $clog2(RDQ_DEPTH);
+    // Isolate all four DDR3 master ports via 2-entry registered skid buffers
+    ddr3_req_t scan_req_s, chip_req_s, draw_req_s, nic_req_s;
+    logic      scan_in_ready, scan_pop, chip_in_ready, chip_pop;
+    logic      draw_in_ready, draw_pop, nic_in_ready, nic_pop;
+
+    ddr3_req_skid u_scan_skid (
+        .clk_cpu   (clk_cpu),
+        .rst       (rst),
+        .in_req    (req_scan),
+        .in_ready  (scan_in_ready),
+        .out_req   (scan_req_s),
+        .out_ready (scan_pop)
+    );
+
+    ddr3_req_skid u_chip_skid (
+        .clk_cpu   (clk_cpu),
+        .rst       (rst),
+        .in_req    (req_chipset),
+        .in_ready  (chip_in_ready),
+        .out_req   (chip_req_s),
+        .out_ready (chip_pop)
+    );
+
+    ddr3_req_skid u_draw_skid (
+        .clk_cpu   (clk_cpu),
+        .rst       (rst),
+        .in_req    (req_draw),
+        .in_ready  (draw_in_ready),
+        .out_req   (draw_req_s),
+        .out_ready (draw_pop)
+    );
+
+    ddr3_req_skid u_nic_skid (
+        .clk_cpu   (clk_cpu),
+        .rst       (rst),
+        .in_req    (req_nic),
+        .in_ready  (nic_in_ready),
+        .out_req   (nic_req_s),
+        .out_ready (nic_pop)
+    );
+
+    // Register incoming sysmem read-return bus before fanning out across SoC masters
+    logic        ddr3_rvalid_q;
+    logic [63:0] ddr3_rdata_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) ddr3_rvalid_q <= 1'b0;
+        else     ddr3_rvalid_q <= ddr3_rsp.rvalid;
+        ddr3_rdata_q <= ddr3_rsp.rdata;
+    end
 
     // Write-burst lock state (prevents interleaving multi-beat Avalon-MM writes)
     logic       wr_lock_q;
@@ -40,20 +137,26 @@ module ddr3_burst_arb
     logic [2:0] p1_streak_q;
     logic [2:0] p2_streak_q;
 
-    // In-flight pipelined read-burst tracking FIFO: {master_id[1:0], rem_beats[7:0]}
-    logic [1:0]        rdq_id_q  [0:RDQ_DEPTH-1];
-    logic [7:0]        rdq_rem_q [0:RDQ_DEPTH-1];
-    logic [RDQ_AW-1:0] rdq_wptr_q;
-    logic [RDQ_AW-1:0] rdq_rptr_q;
-    logic [RDQ_AW:0]   rdq_cnt_q;
+    // In-flight pipelined read-burst tracking: active head + MLAB overflow FIFO
+    logic        rd_act_q;
+    logic [1:0]  rd_act_id_q;
+    logic [7:0]  rd_act_rem_q;
 
-    wire rdq_full  = (rdq_cnt_q == RDQ_DEPTH[RDQ_AW:0]);
-    wire rdq_empty = (rdq_cnt_q == '0);
+    logic [9:0]  rdq_fifo_rdata;
+    logic [4:0]  rdq_fifo_cnt;
+    logic        rdq_fifo_empty;
+    logic        rdq_fifo_full;
+    logic        rdq_fifo_push;
+    logic        rdq_fifo_pop;
+    logic        rdq_almost_full_q;
 
-    wire p0_elig = req_scan.valid    && (req_scan.we    || !rdq_full);
-    wire p1_elig = req_chipset.valid && (req_chipset.we || !rdq_full);
-    wire p2_elig = req_draw.valid    && (req_draw.we    || !rdq_full);
-    wire p3_elig = req_nic.valid     && (req_nic.we     || !rdq_full);
+    wire rdq_full  = rdq_almost_full_q;
+    wire rdq_empty = !rd_act_q;
+
+    wire p0_elig = scan_req_s.valid && (scan_req_s.we || !rdq_full);
+    wire p1_elig = chip_req_s.valid && (chip_req_s.we || !rdq_full);
+    wire p2_elig = draw_req_s.valid && (draw_req_s.we || !rdq_full);
+    wire p3_elig = nic_req_s.valid  && (nic_req_s.we  || !rdq_full);
 
     // Master selection
     logic       sel_valid;
@@ -69,10 +172,10 @@ module ddr3_burst_arb
         if (wr_lock_q) begin
             sel_id = wr_owner_q;
             case (wr_owner_q)
-                2'd0: sel_valid = req_scan.valid;
-                2'd1: sel_valid = req_chipset.valid;
-                2'd2: sel_valid = req_draw.valid;
-                2'd3: sel_valid = req_nic.valid;
+                2'd0: sel_valid = scan_req_s.valid;
+                2'd1: sel_valid = chip_req_s.valid;
+                2'd2: sel_valid = draw_req_s.valid;
+                2'd3: sel_valid = nic_req_s.valid;
             endcase
         end else if (p0_elig) begin
             sel_valid = 1'b1;
@@ -95,10 +198,10 @@ module ddr3_burst_arb
         end
 
         case (sel_id)
-            2'd0: sel_req = req_scan;
-            2'd1: sel_req = req_chipset;
-            2'd2: sel_req = req_draw;
-            2'd3: sel_req = req_nic;
+            2'd0: sel_req = scan_req_s;
+            2'd1: sel_req = chip_req_s;
+            2'd2: sel_req = draw_req_s;
+            2'd3: sel_req = nic_req_s;
         endcase
 
         sel_forbidden = ddr3_addr_is_forbidden(sel_req.addr);
@@ -110,31 +213,63 @@ module ddr3_burst_arb
     end
 
     wire req_accepted = ddr3_req.valid && ddr3_rsp.ready;
+    wire rd_new       = req_accepted && !ddr3_req.we;
+    wire rd_head_done = rd_act_q && ddr3_rvalid_q && (rd_act_rem_q == 8'd1);
 
-    // Route ready and returning rvalid/rdata strictly to owning master
-    wire [1:0] rd_head_id = rdq_id_q[rdq_rptr_q];
+    assign rdq_fifo_push = rd_new && rd_act_q && !(rd_head_done && rdq_fifo_empty);
+    assign rdq_fifo_pop  = rd_head_done && !rdq_fifo_empty;
 
+    sio_fifo_m10k #(
+        .WIDTH (10)
+    ) u_rdq_fifo (
+        .clk         (clk_cpu),
+        .rst         (rst),
+        .clr         (1'b0),
+        .single_mode (1'b0),
+        .push        (rdq_fifo_push),
+        .wdata       ({sel_id, sel_burst_eff}),
+        .pop         (rdq_fifo_pop),
+        .rdata       (rdq_fifo_rdata),
+        .cnt         (rdq_fifo_cnt),
+        .empty       (rdq_fifo_empty),
+        .full        (rdq_fifo_full)
+    );
+
+    // Route ready and returning rvalid to owning master; broadcast registered rdata bus
     always_comb begin
-        rsp_scan    = DDR3_RSP_IDLE;
-        rsp_chipset = DDR3_RSP_IDLE;
-        rsp_draw    = DDR3_RSP_IDLE;
-        rsp_nic     = DDR3_RSP_IDLE;
+        rsp_scan          = DDR3_RSP_IDLE;
+        rsp_chipset       = DDR3_RSP_IDLE;
+        rsp_draw          = DDR3_RSP_IDLE;
+        rsp_nic           = DDR3_RSP_IDLE;
+        rsp_scan.ready    = scan_in_ready;
+        rsp_chipset.ready = chip_in_ready;
+        rsp_draw.ready    = draw_in_ready;
+        rsp_nic.ready     = nic_in_ready;
+        scan_pop          = 1'b0;
+        chip_pop          = 1'b0;
+        draw_pop          = 1'b0;
+        nic_pop           = 1'b0;
 
-        if (ddr3_req.valid && ddr3_rsp.ready) begin
+        rsp_scan.rdata    = ddr3_rdata_q;
+        rsp_chipset.rdata = ddr3_rdata_q;
+        rsp_draw.rdata    = ddr3_rdata_q;
+        rsp_nic.rdata     = ddr3_rdata_q;
+
+        if (req_accepted) begin
             case (sel_id)
-                2'd0: rsp_scan.ready    = 1'b1;
-                2'd1: rsp_chipset.ready = 1'b1;
-                2'd2: rsp_draw.ready    = 1'b1;
-                2'd3: rsp_nic.ready     = 1'b1;
+                2'd0: scan_pop = 1'b1;
+                2'd1: chip_pop = 1'b1;
+                2'd2: draw_pop = 1'b1;
+                2'd3: nic_pop  = 1'b1;
             endcase
         end
 
-        if (!rdq_empty && ddr3_rsp.rvalid) begin
-            case (rd_head_id)
-                2'd0: begin rsp_scan.rvalid    = 1'b1; rsp_scan.rdata    = ddr3_rsp.rdata; end
-                2'd1: begin rsp_chipset.rvalid = 1'b1; rsp_chipset.rdata = ddr3_rsp.rdata; end
-                2'd2: begin rsp_draw.rvalid    = 1'b1; rsp_draw.rdata    = ddr3_rsp.rdata; end
-                2'd3: begin rsp_nic.rvalid     = 1'b1; rsp_nic.rdata     = ddr3_rsp.rdata; end
+        if (rd_act_q && ddr3_rvalid_q) begin
+            case (rd_act_id_q)
+                2'd0: rsp_scan.rvalid    = 1'b1;
+                2'd1: rsp_chipset.rvalid = 1'b1;
+                2'd2: rsp_draw.rvalid    = 1'b1;
+                2'd3: rsp_nic.rvalid     = 1'b1;
             endcase
         end
     end
@@ -142,22 +277,17 @@ module ddr3_burst_arb
     // Sequential burst-lock, fairness, and read-queue tracking
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            wr_lock_q   <= 1'b0;
-            wr_owner_q  <= 2'd0;
-            wr_rem_q    <= 8'd0;
-            p1_streak_q <= 3'd0;
-            p2_streak_q <= 3'd0;
-            rdq_wptr_q  <= '0;
-            rdq_rptr_q  <= '0;
-            rdq_cnt_q   <= '0;
-            for (int i = 0; i < RDQ_DEPTH; i = i + 1) begin
-                rdq_id_q[i]  <= 2'd0;
-                rdq_rem_q[i] <= 8'd0;
-            end
+            wr_lock_q    <= 1'b0;
+            wr_owner_q   <= 2'd0;
+            wr_rem_q     <= 8'd0;
+            p1_streak_q  <= 3'd0;
+            p2_streak_q  <= 3'd0;
+            rd_act_q          <= 1'b0;
+            rd_act_id_q       <= 2'd0;
+            rd_act_rem_q      <= 8'd0;
+            rdq_almost_full_q <= 1'b0;
         end else begin
-            automatic logic rdq_push = req_accepted && !ddr3_req.we;
-            automatic logic rdq_pop  = !rdq_empty && ddr3_rsp.rvalid && (rdq_rem_q[rdq_rptr_q] == 8'd1);
-
+            rdq_almost_full_q <= (rdq_fifo_cnt >= 5'd14);
             // Write-burst locking
             if (req_accepted && ddr3_req.we) begin
                 if (!wr_lock_q) begin
@@ -202,23 +332,26 @@ module ddr3_burst_arb
                 endcase
             end
 
-            // Read-tracking queue push/decrement/pop
-            if (rdq_push) begin
-                rdq_id_q[rdq_wptr_q]  <= sel_id;
-                rdq_rem_q[rdq_wptr_q] <= sel_burst_eff;
-                rdq_wptr_q            <= rdq_wptr_q + {{(RDQ_AW-1){1'b0}}, 1'b1};
-            end
-
-            if (!rdq_empty && ddr3_rsp.rvalid) begin
-                if (rdq_pop) begin
-                    rdq_rptr_q <= rdq_rptr_q + {{(RDQ_AW-1){1'b0}}, 1'b1};
+            // Active read-burst tracking head
+            if (!rd_act_q) begin
+                if (rd_new) begin
+                    rd_act_q     <= 1'b1;
+                    rd_act_id_q  <= sel_id;
+                    rd_act_rem_q <= sel_burst_eff;
+                end
+            end else if (ddr3_rvalid_q) begin
+                if (rd_act_rem_q == 8'd1) begin
+                    if (!rdq_fifo_empty) begin
+                        {rd_act_id_q, rd_act_rem_q} <= rdq_fifo_rdata;
+                    end else if (rd_new) begin
+                        {rd_act_id_q, rd_act_rem_q} <= {sel_id, sel_burst_eff};
+                    end else begin
+                        rd_act_q <= 1'b0;
+                    end
                 end else begin
-                    rdq_rem_q[rdq_rptr_q] <= rdq_rem_q[rdq_rptr_q] - 8'd1;
+                    rd_act_rem_q <= rd_act_rem_q - 8'd1;
                 end
             end
-
-            if (rdq_push && !rdq_pop)      rdq_cnt_q <= rdq_cnt_q + {{RDQ_AW{1'b0}}, 1'b1};
-            else if (!rdq_push && rdq_pop) rdq_cnt_q <= rdq_cnt_q - {{RDQ_AW{1'b0}}, 1'b1};
         end
     end
 

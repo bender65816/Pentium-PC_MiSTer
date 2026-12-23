@@ -170,13 +170,19 @@ module mga2064w_top
     assign sel_vga_pci = !rom_hit && !bar0_hit && vga_pci_hit;
     assign sel_bar1    = !rom_hit && !bar0_hit && !vga_pci_hit && bar1_hit;
 
-    // Bit-pattern decodes instead of 14/16-bit magnitude comparators (saves ~120 ALUTs)
+    // Honor MISC[0] (IOAS) for 0x3Bx vs 0x3Dx while keeping 0x3Cx and 0x3DE..0x3DF active
+    wire pci_io_3bx = (pci_m2t.addr[15:4] == 12'h03B) && !vga_io_color_sel;
+    wire pci_io_3cx = (pci_m2t.addr[15:4] == 12'h03C);
+    wire pci_io_3dx = (pci_m2t.addr[15:4] == 12'h03D) && (vga_io_color_sel || (pci_m2t.addr[3:1] == 3'b111));
     assign pci_io_vga_hit = pci_m2t.valid && (pci_m2t.space == PCI_IO) && opt_vgaen_q &&
-                            ((pci_m2t.addr[15:4] == 12'h03B) || (pci_m2t.addr[15:5] == 11'h01E));
+                            (pci_io_3bx || pci_io_3cx || pci_io_3dx);
 
     logic isa_io_hit, isa_mem_hit;
+    wire isa_io_3bx = (isa_req.addr[15:4] == 12'h03B) && !vga_io_color_sel;
+    wire isa_io_3cx = (isa_req.addr[15:4] == 12'h03C);
+    wire isa_io_3dx = (isa_req.addr[15:4] == 12'h03D) && (vga_io_color_sel || (isa_req.addr[3:1] == 3'b111));
     assign isa_io_hit  = opt_vgaen_q && !isa_req.aen && (isa_req.ior || isa_req.iow) &&
-                         ((isa_req.addr[15:4] == 12'h03B) || (isa_req.addr[15:5] == 11'h01E));
+                         (isa_io_3bx || isa_io_3cx || isa_io_3dx);
     assign isa_mem_hit = opt_vgaen_q && !isa_req.aen && (isa_req.memr || isa_req.memw) &&
                          vmem_ram_en && addr_in_vga_win({8'd0, isa_req.addr}, vmem_win_mode, vga_mgamode);
 
@@ -187,7 +193,7 @@ module mga2064w_top
 
     assign mgab1_valid = sel_bar0 || pci_cfg_mgadata_hit;
     assign mgab1_we    = pci_m2t.we;
-    assign mgab1_off   = sel_bar0 ? pci_m2t.addr[13:0] : mga_index_q;
+    assign mgab1_off   = (pci_m2t.space == PCI_CFG) ? mga_index_q : pci_m2t.addr[13:0];
     assign mgab1_wdata = pci_m2t.wdata;
     assign mgab1_be    = pci_m2t.be;
 
@@ -211,6 +217,10 @@ module mga2064w_top
     bseq_st_e    bs_st_q;
     logic        bs_src_isa_q;
     logic        bs_is_dac_q;
+    logic        bs_we_q;
+    logic [3:0]  bs_be_q;
+    logic [6:0]  bs_base_q;
+    logic [31:0] bs_wdata_q;
     logic [1:0]  bs_lane_q;
     logic [31:0] bs_rdata_q;
 
@@ -226,7 +236,7 @@ module mga2064w_top
     always_comb begin
         logic       use_isa;
         logic [6:0] raw_base;
-        use_isa      = (bs_st_q == BS_IDLE) ? (!pci_wants_bseq && isa_wants_bseq) : bs_src_isa_q;
+        use_isa      = !pci_wants_bseq && isa_wants_bseq;
         bs_cur_be    = use_isa ? isa_req.be    : pci_m2t.be;
         bs_cur_we    = use_isa ? isa_req.iow   : pci_m2t.we;
         bs_cur_wdata = use_isa ? isa_req.wdata : pci_m2t.wdata;
@@ -238,14 +248,14 @@ module mga2064w_top
             bs_cur_base = {(raw_base[6:4] - 3'b011), raw_base[3:0]};
 
         vga_io_valid = (bs_st_q == BS_RUN) && !bs_is_dac_q;
-        vga_io_we    = bs_cur_we;
-        vga_io_port  = {bs_cur_base[6:2], bs_lane_q};
-        vga_io_wdata = bs_cur_wdata[bs_lane_q*8 +: 8];
+        vga_io_we    = bs_we_q;
+        vga_io_port  = {bs_base_q[6:2], bs_lane_q};
+        vga_io_wdata = bs_wdata_q[bs_lane_q*8 +: 8];
 
         dac_valid    = (bs_st_q == BS_RUN) && bs_is_dac_q;
-        dac_we       = bs_cur_we;
-        dac_addr     = {bs_cur_base[3:2], bs_lane_q};
-        dac_wdata    = bs_cur_wdata[bs_lane_q*8 +: 8];
+        dac_we       = bs_we_q;
+        dac_addr     = {bs_base_q[3:2], bs_lane_q};
+        dac_wdata    = bs_wdata_q[bs_lane_q*8 +: 8];
     end
 
     always_ff @(posedge clk_cpu) begin
@@ -253,6 +263,10 @@ module mga2064w_top
             bs_st_q      <= BS_IDLE;
             bs_src_isa_q <= 1'b0;
             bs_is_dac_q  <= 1'b0;
+            bs_we_q      <= 1'b0;
+            bs_be_q      <= 4'h0;
+            bs_base_q    <= 7'd0;
+            bs_wdata_q   <= 32'd0;
             bs_lane_q    <= 2'd0;
             bs_rdata_q   <= 32'd0;
         end else if (pci_ce) begin
@@ -261,6 +275,10 @@ module mga2064w_top
                     if (pci_wants_bseq || isa_wants_bseq) begin
                         bs_src_isa_q <= !pci_wants_bseq;
                         bs_is_dac_q  <= pci_wants_bseq && mgab1_valid && mgab1_is_dac;
+                        bs_we_q      <= bs_cur_we;
+                        bs_be_q      <= bs_cur_be;
+                        bs_base_q    <= bs_cur_base;
+                        bs_wdata_q   <= bs_cur_wdata;
                         if (bs_cur_be == 4'b0000) bs_st_q <= BS_DONE;
                         else begin
                             if (bs_cur_be[0])      bs_lane_q <= 2'd0;
@@ -273,12 +291,12 @@ module mga2064w_top
                 end
                 BS_RUN: begin
                     if (bs_is_dac_q ? dac_ready : vga_io_ready) begin
-                        if (!bs_cur_we)
+                        if (!bs_we_q)
                             bs_rdata_q[{bs_lane_q, 3'b000} +: 8] <= bs_is_dac_q ? dac_rdata : vga_io_rdata;
-                        if ((bs_lane_q < 2'd1) && bs_cur_be[1])      bs_lane_q <= 2'd1;
-                        else if ((bs_lane_q < 2'd2) && bs_cur_be[2]) bs_lane_q <= 2'd2;
-                        else if ((bs_lane_q < 2'd3) && bs_cur_be[3]) bs_lane_q <= 2'd3;
-                        else                                          bs_st_q   <= BS_DONE;
+                        if ((bs_lane_q < 2'd1) && bs_be_q[1])      bs_lane_q <= 2'd1;
+                        else if ((bs_lane_q < 2'd2) && bs_be_q[2]) bs_lane_q <= 2'd2;
+                        else if ((bs_lane_q < 2'd3) && bs_be_q[3]) bs_lane_q <= 2'd3;
+                        else                                       bs_st_q   <= BS_DONE;
                     end
                 end
                 default: bs_st_q <= BS_IDLE;

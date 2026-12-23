@@ -20,7 +20,7 @@ module pll_aud (
 `else
     altera_pll #(
         .fractional_vco_multiplier("true"),
-        .reference_clock_frequency("80.0 MHz"),
+        .reference_clock_frequency("108.000000 MHz"),
         .operation_mode("direct"),
         .number_of_clocks(3),
         .output_clock_frequency0("45.158400 MHz"),

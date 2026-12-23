@@ -10,6 +10,7 @@ module fdc_82077aa
     input  logic             clk_cpu,
     input  logic             pci_ce,
     input  logic             rst,
+    input  logic             por_rst,
     input  logic             io_sel,
     input  logic [2:0]       io_addr,
     input  logic             io_rd,
@@ -365,43 +366,48 @@ module fdc_82077aa
     wire [7:0] sds_cyl_w = sds_ds_w[1] ? 8'd0 : cur_cyl_q[sds_ds_w[0]];
     wire       sds_t0_w  = (sds_cyl_w == 8'd0);
 
-    // Geometry mount latching (ungated clk_cpu).
+    // Geometry mount latching (ungated clk_cpu): persists across warm resets and PLL switches.
     always_ff @(posedge clk_cpu) begin
-        if (rst) begin
+        if (por_rst) begin
             for (int d = 0; d < 2; d = d + 1) begin
                 drv_mounted_q[d] <= 1'b0;
                 drv_ro_q[d]      <= 1'b0;
-                drv_dskchg_q[d]  <= 1'b1;
                 drv_cyls_q[d]    <= 7'd80;
                 drv_heads_q[d]   <= 2'd2;
                 drv_spt_q[d]     <= 6'd18;
             end
-        end else begin
-            if (fdd_blk_i[0].img_mounted) begin
-                drv_dskchg_q[0] <= 1'b1;
-                if (mnt_nz_w) begin
-                    drv_mounted_q[0] <= 1'b1;
-                    drv_ro_q[0]      <= fdd_blk_i[0].img_readonly;
-                    drv_cyls_q[0]    <= mnt_geom_w[14:8];
-                    drv_heads_q[0]   <= mnt_geom_w[7:6];
-                    drv_spt_q[0]     <= mnt_geom_w[5:0];
-                end else begin
-                    drv_mounted_q[0] <= 1'b0;
-                    drv_ro_q[0]      <= 1'b0;
-                end
-            end else if (fdd_blk_i[1].img_mounted) begin
-                drv_dskchg_q[1] <= 1'b1;
-                if (mnt_nz_w) begin
-                    drv_mounted_q[1] <= 1'b1;
-                    drv_ro_q[1]      <= fdd_blk_i[1].img_readonly;
-                    drv_cyls_q[1]    <= mnt_geom_w[14:8];
-                    drv_heads_q[1]   <= mnt_geom_w[7:6];
-                    drv_spt_q[1]     <= mnt_geom_w[5:0];
-                end else begin
-                    drv_mounted_q[1] <= 1'b0;
-                    drv_ro_q[1]      <= 1'b0;
-                end
+        end else if (fdd_blk_i[0].img_mounted) begin
+            if (mnt_nz_w) begin
+                drv_mounted_q[0] <= 1'b1;
+                drv_ro_q[0]      <= fdd_blk_i[0].img_readonly;
+                drv_cyls_q[0]    <= mnt_geom_w[14:8];
+                drv_heads_q[0]   <= mnt_geom_w[7:6];
+                drv_spt_q[0]     <= mnt_geom_w[5:0];
+            end else begin
+                drv_mounted_q[0] <= 1'b0;
+                drv_ro_q[0]      <= 1'b0;
             end
+        end else if (fdd_blk_i[1].img_mounted) begin
+            if (mnt_nz_w) begin
+                drv_mounted_q[1] <= 1'b1;
+                drv_ro_q[1]      <= fdd_blk_i[1].img_readonly;
+                drv_cyls_q[1]    <= mnt_geom_w[14:8];
+                drv_heads_q[1]   <= mnt_geom_w[7:6];
+                drv_spt_q[1]     <= mnt_geom_w[5:0];
+            end else begin
+                drv_mounted_q[1] <= 1'b0;
+                drv_ro_q[1]      <= 1'b0;
+            end
+        end
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (por_rst || rst) begin
+            drv_dskchg_q[0] <= 1'b1;
+            drv_dskchg_q[1] <= 1'b1;
+        end else begin
+            if (fdd_blk_i[0].img_mounted) drv_dskchg_q[0] <= 1'b1;
+            else if (fdd_blk_i[1].img_mounted) drv_dskchg_q[1] <= 1'b1;
 
             if (pci_ce && !in_reset_q && (state_q == ST_CMD_PARAMS) && fifo_wr_ev &&
                 (phase_idx_q == (phase_len_q - 4'd1))) begin

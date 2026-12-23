@@ -99,17 +99,6 @@ module rtl8029_pci
     wire        is_reset = (pci_m2t.addr[4:3] == 2'b11); // +0x18..+0x1F
     wire [7:0]  wbyte0   = pci_m2t.wdata[lane0 * 8 +: 8];
 
-    // IEEE 802.3 CRC-32 byte step for DP8390D 64-bit multicast hash
-    function automatic logic [31:0] crc32_eth_byte(input logic [31:0] crc_in, input logic [7:0] d);
-        logic [31:0] c;
-        c = crc_in;
-        for (int i = 0; i < 8; i = i + 1) begin
-            if (c[31] ^ d[i]) c = {c[30:0], 1'b0} ^ 32'h04C1_1DB7;
-            else              c = {c[30:0], 1'b0};
-        end
-        return c;
-    endfunction
-
     // NE2000 32-byte doubled MAC + 0x57 signature PROM (0x0000..0x001F)
     function automatic logic [7:0] prom_read_byte(input logic [4:0] a, input logic [47:0] mac);
         case (a[4:1])
@@ -178,7 +167,7 @@ module rtl8029_pci
     mb_st_e      mb_st_q;
     logic        mb_ddr_wait_q;    // 1 = waiting for ddr3_rsp.rvalid
     logic        mb_old_magic_q;
-    logic [63:0] mb_gen_q;
+    logic [31:0] mb_gen_q;
     logic [2:0]  mb_hdr_idx_q;
     logic [9:0]  poll_cnt_q;
 
@@ -199,7 +188,7 @@ module rtl8029_pci
     logic        rx_from_lb_q;
     logic [47:0] rx_dst_mac_q;
     logic [31:0] rx_crc_q;
-    logic [2:0]  rx_flt_step_q;
+    logic [5:0]  rx_flt_step_q;
     logic [3:0]  rx_pages_rem_q;
     logic        rx_accept_q;
     logic        rx_is_mcbc_q;
@@ -385,7 +374,7 @@ module rtl8029_pci
         end else if (mb_st_q == MB_RX_WR_RAM) begin
             ram_addr  = {rx_ring_page_q[5:0], rx_ring_off_q};
             ram_we    = 1'b1;
-            ram_wdata = word_buf_q[word_byte_q * 8 +: 8];
+            ram_wdata = word_buf_q[7:0];
         end else if (mb_st_q == MB_LB_WR_BYTE) begin
             ram_addr  = {rx_ring_page_q[5:0], rx_ring_off_q};
             ram_we    = 1'b1;
@@ -412,7 +401,7 @@ module rtl8029_pci
                 end
                 MB_INIT_WR_HDR: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = {10'd0, mb_hdr_idx_q};
-                    if (mb_hdr_idx_q == 3'd1)      ddr3_req.wdata = mb_gen_q;
+                    if (mb_hdr_idx_q == 3'd1)      ddr3_req.wdata = {32'd0, mb_gen_q};
                     else if (mb_hdr_idx_q == 3'd6) ddr3_req.wdata = guest_mac_word;
                     else                           ddr3_req.wdata = 64'd0;
                 end
@@ -533,7 +522,7 @@ module rtl8029_pci
             mb_st_q           <= MB_INIT_RD_MAG;
             mb_ddr_wait_q     <= 1'b0;
             mb_old_magic_q    <= 1'b0;
-            mb_gen_q          <= 64'd1;
+            mb_gen_q          <= 32'd1;
             mb_hdr_idx_q      <= 3'd1;
             poll_cnt_q        <= 10'd255;
 
@@ -551,7 +540,7 @@ module rtl8029_pci
             rx_from_lb_q      <= 1'b0;
             rx_dst_mac_q      <= 48'd0;
             rx_crc_q          <= 32'hFFFF_FFFF;
-            rx_flt_step_q     <= 3'd0;
+            rx_flt_step_q     <= 6'd0;
             rx_pages_rem_q    <= 4'd0;
             rx_accept_q       <= 1'b0;
             rx_is_mcbc_q      <= 1'b0;
@@ -709,14 +698,17 @@ module rtl8029_pci
                 end
 
                 PIO_RD_ADDR: begin
+                    automatic logic [15:0] pio_step = (dcr_q[0] && (pio_last_q == 2'd0)) ? 16'd2 : 16'd1;
                     pio_is_prom_q <= (rsar_q[15:5] == 11'd0);
                     pio_prom_a_q  <= rsar_q[4:0];
-                    rsar_q        <= rsar_q + 16'd1;
+                    rsar_q        <= rsar_q + pio_step;
                     if (rbcr_q != 16'd0) begin
-                        rbcr_q <= rbcr_q - 16'd1;
-                        if (rbcr_q == 16'd1) begin
+                        if (rbcr_q <= pio_step) begin
+                            rbcr_q   <= 16'd0;
                             isr_q[6] <= 1'b1; // RDC
                             cr_rd_q  <= 3'b100;
+                        end else begin
+                            rbcr_q <= rbcr_q - pio_step;
                         end
                     end
                     pio_st_q <= PIO_RD_CAP;
@@ -734,13 +726,16 @@ module rtl8029_pci
                 end
 
                 PIO_WR_STEP: begin
+                    automatic logic [15:0] pio_step = (dcr_q[0] && (pio_last_q == 2'd0)) ? 16'd2 : 16'd1;
                     pio_buf_q <= {8'h00, pio_buf_q[31:8]};
-                    rsar_q    <= rsar_q + 16'd1;
+                    rsar_q    <= rsar_q + pio_step;
                     if (rbcr_q != 16'd0) begin
-                        rbcr_q <= rbcr_q - 16'd1;
-                        if (rbcr_q == 16'd1) begin
+                        if (rbcr_q <= pio_step) begin
+                            rbcr_q   <= 16'd0;
                             isr_q[6] <= 1'b1; // RDC
                             cr_rd_q  <= 3'b100;
+                        end else begin
+                            rbcr_q <= rbcr_q - pio_step;
                         end
                     end
                     if (pio_idx_q == pio_last_q) begin
@@ -776,7 +771,7 @@ module rtl8029_pci
                         if (ddr3_rsp.ready) mb_ddr_wait_q <= 1'b1;
                     end else if (ddr3_rsp.rvalid) begin
                         mb_ddr_wait_q <= 1'b0;
-                        mb_gen_q      <= mb_old_magic_q ? (ddr3_rsp.rdata + 64'd1) : 64'd1;
+                        mb_gen_q      <= mb_old_magic_q ? (ddr3_rsp.rdata[31:0] + 32'd1) : 32'd1;
                         mb_st_q       <= MB_INIT_CLR_MAG;
                     end
                 end
@@ -856,7 +851,7 @@ module rtl8029_pci
                             // Internal/NIC loopback directly from TPSR into RX ring
                             rx_from_lb_q  <= 1'b1;
                             lb_src_addr_q <= {tpsr_q[5:0], 8'h00};
-                            rx_flt_step_q <= 3'd0;
+                            rx_flt_step_q <= 6'd0;
                             mb_st_q       <= MB_LB_RD_MAC;
                         end else begin
                             rx_from_lb_q <= 1'b0;
@@ -907,18 +902,16 @@ module rtl8029_pci
                 end
 
                 MB_TX_CAP_RAM: begin
-                    word_buf_q[word_byte_q * 8 +: 8] <= ram_rdata_q;
-                    if ((xfer_pos_q + 11'd1) >= xfer_len_q) begin
-                        xfer_pos_q <= xfer_pos_q + 11'd1;
-                        mb_st_q    <= MB_TX_WR_WORD;
-                    end else if (word_byte_q == 3'd7) begin
-                        xfer_pos_q  <= xfer_pos_q + 11'd1;
+                    automatic logic have_tx_byte = (xfer_pos_q < xfer_len_q);
+                    word_buf_q <= {(have_tx_byte ? ram_rdata_q : 8'h00), word_buf_q[63:8]};
+                    if (have_tx_byte) xfer_pos_q <= xfer_pos_q + 11'd1;
+                    if (word_byte_q == 3'd7) begin
                         word_byte_q <= 3'd0;
                         mb_st_q     <= MB_TX_WR_WORD;
                     end else begin
-                        xfer_pos_q  <= xfer_pos_q + 11'd1;
                         word_byte_q <= word_byte_q + 3'd1;
-                        mb_st_q     <= MB_TX_RD_RAM;
+                        if ((xfer_pos_q + 11'd1) < xfer_len_q)
+                            mb_st_q <= MB_TX_RD_RAM;
                     end
                 end
 
@@ -950,18 +943,18 @@ module rtl8029_pci
                 end
 
                 MB_LB_CAP_MAC: begin
-                    rx_dst_mac_q[rx_flt_step_q * 8 +: 8] <= ram_rdata_q;
+                    rx_dst_mac_q  <= {ram_rdata_q, rx_dst_mac_q[47:8]};
                     lb_src_addr_q <= lb_src_addr_q + 14'd1;
-                    if (rx_flt_step_q == 3'd5) begin
+                    if (rx_flt_step_q == 6'd5) begin
                         automatic logic [11:0] lb_len_rnd = rx_total_len[11:0] + 12'd255;
                         rx_crc_q       <= 32'hFFFF_FFFF;
-                        rx_flt_step_q  <= 3'd0;
+                        rx_flt_step_q  <= 6'd0;
                         rx_next_page_q <= curr_q;
                         rx_ovw_q       <= !rx_ring_valid;
                         rx_pages_rem_q <= lb_len_rnd[11:8];
                         mb_st_q        <= MB_RX_FILTER;
                     end else begin
-                        rx_flt_step_q <= rx_flt_step_q + 3'd1;
+                        rx_flt_step_q <= rx_flt_step_q + 6'd1;
                         mb_st_q       <= MB_LB_RD_MAC;
                     end
                 end
@@ -995,7 +988,7 @@ module rtl8029_pci
                             automatic logic [11:0] rx_len_rnd = rx_total_len[11:0] + 12'd255;
                             rx_dst_mac_q   <= ddr3_rsp.rdata[47:0];
                             rx_crc_q       <= 32'hFFFF_FFFF;
-                            rx_flt_step_q  <= 3'd0;
+                            rx_flt_step_q  <= 6'd0;
                             rx_next_page_q <= curr_q;
                             rx_ovw_q       <= !rx_ring_valid;
                             rx_pages_rem_q <= rx_len_rnd[11:8];
@@ -1006,19 +999,21 @@ module rtl8029_pci
                     end
                 end
 
-                // 7-cycle IEEE 802.3 CRC-32 multicast hash + 1-page/cycle ring walk + RCR filter
+                // Bit-serial 48-cycle IEEE 802.3 CRC-32 multicast hash + 1-page/cycle ring walk + RCR filter
                 MB_RX_FILTER: begin
-                    if (rx_flt_step_q < 3'd7) begin
-                        if (rx_flt_step_q < 3'd6) begin
-                            rx_crc_q <= crc32_eth_byte(rx_crc_q, rx_dst_mac_q[rx_flt_step_q * 8 +: 8]);
-                        end
+                    if (rx_flt_step_q < 6'd48) begin
+                        if (rx_crc_q[31] ^ rx_dst_mac_q[0])
+                            rx_crc_q <= {rx_crc_q[30:0], 1'b0} ^ 32'h04C1_1DB7;
+                        else
+                            rx_crc_q <= {rx_crc_q[30:0], 1'b0};
+                        rx_dst_mac_q <= {rx_dst_mac_q[0], rx_dst_mac_q[47:1]};
                         if (rx_pages_rem_q != 4'd0) begin
                             automatic logic [7:0] p_step = ring_inc_page(rx_next_page_q, pstart_q, pstop_q);
                             rx_next_page_q <= p_step;
                             if (p_step == bnry_q) rx_ovw_q <= 1'b1;
                             rx_pages_rem_q <= rx_pages_rem_q - 4'd1;
                         end
-                        rx_flt_step_q <= rx_flt_step_q + 3'd1;
+                        rx_flt_step_q <= rx_flt_step_q + 6'd1;
                     end else begin
                         automatic logic is_bcast  = (rx_dst_mac_q == 48'hFFFF_FFFF_FFFF);
                         automatic logic is_mcast  = rx_dst_mac_q[0] && !is_bcast;
@@ -1075,6 +1070,7 @@ module rtl8029_pci
 
                 MB_RX_WR_RAM: begin
                     if (!pio_busy) begin
+                        word_buf_q <= {8'h00, word_buf_q[63:8]};
                         if (rx_ring_off_q == 8'hFF) begin
                             rx_ring_off_q  <= 8'h00;
                             rx_ring_page_q <= ring_inc_page(rx_ring_page_q, pstart_q, pstop_q);

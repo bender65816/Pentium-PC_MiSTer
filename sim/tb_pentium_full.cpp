@@ -1094,7 +1094,7 @@ int main(int argc, char** argv) {
             "",
             "/tmp/pentium_hil_prep/speedsys_bench.vhd");
 
-        uint64_t limit = max_cyc_override ? max_cyc_override : 300000000ULL;
+        uint64_t limit = max_cyc_override ? max_cyc_override : 340000000ULL;
         bool sent_menu_skip = false;
         bool sent_logo_esc  = false;
         bool saw_hma_himem  = false;

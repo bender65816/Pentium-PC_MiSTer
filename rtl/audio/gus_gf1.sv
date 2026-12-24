@@ -101,9 +101,10 @@ module gus_gf1
     logic [7:0]  gf1_rst_q;      // 0x4C: bit0=run, bit1=DAC en, bit2=Master IRQ en
 
     // AdLib Timer 1 (80 us) & Timer 2 (320 us)
-    logic [7:0]  tmr_idx_q;      // 0x248
+    logic [7:0]  tmr_idx_q;      // 0x248 (read back on 0x24A)
     logic [7:0]  tmr_ctrl_q;     // 0x45 (bit2=T1 IRQ en, bit3=T2 IRQ en)
     logic [7:0]  tmr_data_q;     // 0x249
+    logic [7:0]  reg_24f_q;      // 0x24F bank select (0x00 = IRQ/DMA latches on 0x24B)
     logic [7:0]  t1_reload_q, t2_reload_q;
     logic [7:0]  t1_cnt_q, t2_cnt_q;
     logic        t1_flag_q, t2_flag_q;
@@ -429,6 +430,7 @@ module gus_gf1
             tmr_idx_q         <= 8'h00;
             tmr_ctrl_q        <= 8'h00;
             tmr_data_q        <= 8'h00;
+            reg_24f_q         <= 8'h00;
             t1_reload_q       <= 8'h00;
             t2_reload_q       <= 8'h00;
             t1_cnt_q          <= 8'h00;
@@ -647,7 +649,8 @@ module gus_gf1
                                         if (reg_wdata[1] && !tmr_data_q[1]) t2_cnt_q <= t2_reload_q;
                                     end
                                 end
-                                4'hB: if (reg_wr) begin
+                                4'hA: if (!reg_wr) h_rdata_q <= {8'd0, tmr_idx_q};
+                                4'hB: if (reg_wr && (reg_24f_q == 8'h00)) begin
                                     if (!mix_ctrl_q[6]) begin
                                         // DMA channel latch
                                         case (reg_wdata[2:0])
@@ -672,6 +675,8 @@ module gus_gf1
                                         endcase
                                     end
                                 end
+                                4'hF: if (reg_wr) reg_24f_q <= reg_wdata[7:0];
+                                      else        h_rdata_q <= {8'd0, reg_24f_q};
                                 default: h_rdata_q <= 16'h00FF;
                             endcase
                         end else begin

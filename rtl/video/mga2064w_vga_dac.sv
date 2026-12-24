@@ -416,7 +416,7 @@ module mga2064w_vga_dac
             attr_ff_q      <= 1'b0;
             crtcext_idx_q  <= 3'd0;
 
-            sr01_q         <= 2'b01;
+            sr01_q         <= 2'b11; // Reset screen_off=1 (SR01[5]=1) until VGA BIOS enables display
             sr02_q         <= 4'hF;
             sr04_q         <= 2'b00;
             gr00_q         <= 4'h0;

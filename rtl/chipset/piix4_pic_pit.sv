@@ -124,7 +124,9 @@ module piix4_pic_pit (
 
     logic [2:0] pit_gate;
     assign pit_gate    = {port61_q[0], 1'b1, 1'b1};
-    assign pc_spkr_out = port61_q[1] && pit_out_q[2];
+    // On Intel 8254, deasserting GATE2 forces OUT2 high in Modes 2/3/4/5 (low in Mode 0),
+    // allowing both gated PIT Ch2 tones and direct port 0x61 bit-1 speaker modulation.
+    assign pc_spkr_out = port61_q[1] && (port61_q[0] ? pit_out_q[2] : (pit_mode_q[2] != 3'd0));
 
     // Single shared 16-bit PIT channel step ALU
     logic [1:0]  sc;

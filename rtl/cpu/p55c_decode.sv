@@ -22,6 +22,7 @@ module p55c_decode
     input  logic [127:0] iq_push_data,
     input  logic [3:0]   iq_push_off,      // Starting byte offset in 16B chunk
     input  logic [4:0]   iq_push_len,      // Exact byte count to push (1..16)
+    input  logic [3:0]   iq_push_br_len,   // Exact byte length of trailing predicted branch (1..15)
     input  logic [31:0]  iq_push_eip,
     input  logic         iq_push_pred_taken,
     input  logic [31:0]  iq_push_pred_target,
@@ -497,9 +498,10 @@ module p55c_decode
     wire        do_iq_push      = iq_push_valid && iq_can_push;
     wire        pd_ready        = !pd_skid_q.valid;
     wire [5:0]  iq_rem_with_pfx = {1'b0, iq_cnt_q} + {2'b00, pfx_cnt_q};
+    wire [5:0]  iq_pre_budget_c = {1'b0, iq_cnt_q} - {1'b0, iq_pred_len_q};
     wire        btb_pre_ok_c    = bytes_ready &&
                                   (iq_rem_with_pfx > {1'b0, iq_pred_len_q}) &&
-                                  ({1'b0, iq_cnt_q} >= ({2'b00, cur_len} + {1'b0, iq_pred_len_q}));
+                                  !iq_pre_budget_c[5] && (iq_pre_budget_c[4:0] >= {1'b0, cur_len});
     wire        btb_exact_c     = bytes_ready &&
                                   (iq_rem_with_pfx == {1'b0, iq_pred_len_q}) &&
                                   (iq_cnt_q == {1'b0, cur_len});
@@ -591,7 +593,7 @@ module p55c_decode
                     if (iq_cnt_q == 5'd0) iq_eip_q <= iq_push_eip;
                     if (iq_push_pred_taken) begin
                         iq_pred_t_q   <= 1'b1;
-                        iq_pred_len_q <= iq_push_len;
+                        iq_pred_len_q <= {1'b0, iq_push_br_len};
                         iq_pred_tgt_q <= iq_push_pred_target;
                     end
                     iq_vec_q  <= (iq_zero_q ? 208'd0 : iq_vec_q) | push_shifted_c;
@@ -1537,6 +1539,20 @@ module p55c_decode
         fast_uop_c.aux_op    = use_urom_c ? 4'd0 : u_pay[8:5];
         fast_uop_c.u_target  = 11'd0;
         fast_uop_c.u_imm     = use_urom_c ? 11'd0 : {6'd0, u_pay[4:0]};
+
+        // Fast-path 1-uop UROM_FPU_OP (x87/MMX/FWAIT) directly on dec_fast_uop (0 uROM bubbles).
+        if (use_urom_c && (u_pay == UROM_FPU_OP)) begin
+            use_urom_c          = 1'b0;
+            urom_ent_c          = UROM_NOP;
+            fast_uop_c.alu_op   = ALU_FPU_MMX;
+            fast_uop_c.dst      = R_NONE;
+            fast_uop_c.src_a    = R_EA;
+            fast_uop_c.src_b    = R_INST_RM;
+            fast_uop_c.mem_op   = MEM_NONE;
+            fast_uop_c.agu_mode = AGU_INST_EA;
+            fast_uop_c.aux_op   = 4'd0;
+            fast_uop_c.u_imm    = 11'd0;
+        end
 
         opsz_c    = (!is_0f && (op == 8'hDF) && !is_mem && (modrm_b == 8'hE0)) ? OSZ_16 : op_sz_e'(rom_w_c[18:17]);
         hi8_reg_c = (is_bop && need_modrm) ? modrm_b[5] : 1'b0;

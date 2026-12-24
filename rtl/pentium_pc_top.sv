@@ -177,6 +177,8 @@ module pentium_pc_top
     (* dont_merge *) logic core_rst_l2_q;
     (* dont_merge *) logic dev_rst_chip_q;
     (* dont_merge *) logic sub_rst_other_q;
+    (* dont_merge *) logic sub_rst_aud_q;
+    (* dont_merge *) logic sub_rst_arb_q;
 
     always_ff @(posedge clk_cpu) begin
         core_rst_cpu_q  <= rst | pc_rst | dl_busy | (post_dl_rst_q != 4'd0);
@@ -184,6 +186,8 @@ module pentium_pc_top
         core_rst_l2_q   <= rst | pc_rst | dl_busy | (post_dl_rst_q != 4'd0);
         dev_rst_chip_q  <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
         sub_rst_other_q <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
+        sub_rst_aud_q   <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
+        sub_rst_arb_q   <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
     end
 
     ddr3_req_t     ddr3_req_scan, ddr3_req_chipset, ddr3_req_draw, ddr3_req_nic;
@@ -423,6 +427,7 @@ module pentium_pc_top
         .clk_aud     (clk_aud),
         .clk_sdram   (clk_sdram),
         .rst         (rst),
+        .soft_rst    (sub_rst_aud_q),
         .aud_mode    (aud_mode_q),
         .isa_req     (isa_req),
         .isa_rsp     (isa_rsp_aud),
@@ -458,6 +463,7 @@ module pentium_pc_top
     ddr3_burst_arb u_ddr3_arb (
         .clk_cpu     (clk_cpu),
         .rst         (rst),
+        .soft_rst    (sub_rst_arb_q),
         .req_scan    (ddr3_req_scan),
         .rsp_scan    (ddr3_rsp_scan),
         .req_chipset (ddr3_req_chipset),

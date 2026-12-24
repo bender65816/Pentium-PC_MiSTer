@@ -278,7 +278,8 @@ module emu8000
         input logic [31:0] st,
         input logic [15:0] env_del,
         input logic [15:0] atkhld,
-        input logic [15:0] dcysus
+        input logic [15:0] dcysus,
+        input logic        is_vol_eg
     );
         logic [2:0]  stage;
         logic [11:0] cnt;
@@ -294,9 +295,15 @@ module emu8000
         sus_v   = dcysus[14:8];
         sus_lvl = {sus_v, 9'd0};
 
-        if (dcysus[7] && (stage < 3'd5)) begin
+        // CT1971 Volume EG (DCYSUSV): bit 7 disables the envelope engine (preserving direct host
+        // CVCF/VTFT writes), while bit 15 selects Release phase (DCYSUSV & DCYSUS).
+        if (is_vol_eg && dcysus[7]) begin
+            return {3'd6, 1'b0, 12'd0, 16'd0};
+        end
+
+        if (dcysus[15] && (stage < 3'd5)) begin
             stage = 3'd5;
-        end else if (!dcysus[7] && (stage >= 3'd5)) begin
+        end else if (!dcysus[15] && (stage >= 3'd5)) begin
             stage = (env_del == 16'h8000) ? 3'd1 : 3'd0;
             cnt   = 12'd0;
             lvl   = 16'd0;
@@ -381,7 +388,8 @@ module emu8000
             va_we    = 1'b1;
             va_waddr = rst_idx_q;
             case (rst_idx_q[3:0])
-                4'd10, 4'd12: va_wdata = 32'h8000_0080;
+                4'd10:        va_wdata = 32'h8000_8080;
+                4'd12:        va_wdata = 32'h8000_8000;
                 4'd13:        va_wdata = 32'hFFFF_E000;
                 default:      va_wdata = 32'd0;
             endcase
@@ -914,8 +922,8 @@ module emu8000
                                 end
                                 5'd26: h_st_q <= H_WAIT;
                                 5'd27: h_rdata_q <= wc_q;
-                                5'd29: if (reg_wr) hwcf1_q <= reg_wdata; else h_rdata_q <= hwcf1_q;
-                                5'd30: if (reg_wr) hwcf2_q <= reg_wdata; else h_rdata_q <= hwcf2_q;
+                                5'd29: if (reg_wr) hwcf1_q <= reg_wdata; else h_rdata_q <= hwcf1_q | 16'h0058;
+                                5'd30: if (reg_wr) hwcf2_q <= reg_wdata; else h_rdata_q <= hwcf2_q | 16'h0003;
                                 5'd31: if (reg_wr) hwcf3_q <= reg_wdata; else h_rdata_q <= hwcf3_q;
                                 default: h_rdata_q <= 16'd0;
                             endcase
@@ -1068,7 +1076,8 @@ module emu8000
                         (slot_sub == 4'd3) ? d_ptrx_q       : d_vtft_q,
                         (slot_sub == 4'd3) ? d_cpf_q[15:0]  : d_z2_q[15:0],
                         (slot_sub == 4'd3) ? d_cpf_q[31:16] : d_z2_q[31:16],
-                        (slot_sub == 4'd3) ? d_cvcf_q[15:0] : d_z1_q[15:0]
+                        (slot_sub == 4'd3) ? d_cvcf_q[15:0] : d_z1_q[15:0],
+                        (slot_sub == 4'd3)
                     );
                     acc_sum = $signed(d_fir_acc_q[17:0]) + $signed(vmul_p[17:0]);
                     case (slot_sub)
@@ -1093,7 +1102,7 @@ module emu8000
                                                        ($signed({1'b0, l1_ph[14:7]})  - 9'sd128);
                             eg_l2_tri_q <= l2_ph[15] ? ($signed({1'b0, ~l2_ph[14:7]}) - 9'sd128) :
                                                        ($signed({1'b0, l2_ph[14:7]})  - 9'sd128);
-                            eg_update_targets_q <= !d_cvcf_q[15] && (d_cvcf_q[15:0] != 16'h0080);
+                            eg_update_targets_q <= !d_cvcf_q[7];
                         end
                         4'd5: d_fir_acc_q[17:0] <= $signed({2'b00, d_psst_q[15:0]}) + $signed(vmul_p[17:0]);
                         4'd6: d_fir_acc_q[17:0] <= acc_sum;

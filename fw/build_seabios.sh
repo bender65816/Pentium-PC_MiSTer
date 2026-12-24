@@ -93,6 +93,25 @@ if 'os.environ.get("VERSION")' not in bv_txt:
     if needle not in bv_txt:
         raise SystemExit("ERROR: tool_versions anchor not found in scripts/buildversion.py")
     bv_p.write_text(bv_txt.replace(needle, patch, 1))
+
+post_p = src / "src" / "post.c"
+post_txt = post_p.read_text()
+if "outb(0xb6, 0x43);" not in post_txt:
+    needle = "    enable_vga_console();\n"
+    patch = (
+        needle
+        + "    // Emit classic Socket 7 100 ms ~1000 Hz PIT Channel 2 POST beep.\n"
+        + "    outb(0xb6, 0x43);\n"
+        + "    outb(1193 & 0xff, 0x42);\n"
+        + "    outb(1193 >> 8, 0x42);\n"
+        + "    u8 spkr_p61 = inb(0x61);\n"
+        + "    outb(spkr_p61 | 0x03, 0x61);\n"
+        + "    msleep(100);\n"
+        + "    outb(spkr_p61 & ~0x03, 0x61);\n"
+    )
+    if needle not in post_txt:
+        raise SystemExit("ERROR: enable_vga_console anchor not found in src/post.c")
+    post_p.write_text(post_txt.replace(needle, patch, 1))
 PY
 
 rm -f "${SRC_DIR}/out/autoversion.h" "${SRC_DIR}/out/autovgaversion.h" \

@@ -133,8 +133,8 @@ module audio_out_resampler
             diff_sh_q      <= 25'sd0;
             acc_q          <= 25'sd0;
             out_l_tmp_q    <= 16'sd0;
-            spkr_filt_q    <= -16'sd2048;
-            spkr_dc_q      <= -16'sd2048;
+            spkr_filt_q    <= -16'sd8192;
+            spkr_dc_q      <= -16'sd8192;
             aux_dc_l_q     <= 16'sd0;
             aux_dc_r_q     <= 16'sd0;
             audio_l        <= 16'sd0;
@@ -160,7 +160,7 @@ module audio_out_resampler
             end
 
             if (tick48_q[3:0] == 4'd0) begin
-                automatic logic signed [15:0] spkr_tgt = spkr_meta2 ? 16'sd2048 : -16'sd2048;
+                automatic logic signed [15:0] spkr_tgt = spkr_meta2 ? 16'sd8192 : -16'sd8192;
                 automatic logic signed [16:0] spkr_err = {spkr_tgt[15], spkr_tgt} - {spkr_filt_q[15], spkr_filt_q};
                 spkr_filt_q <= spkr_filt_q + iir_step_div128(spkr_err);
             end

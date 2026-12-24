@@ -838,6 +838,66 @@ static void suite6_mmx_simd_rasterizer(void) {
     __asm__ volatile("fld1; fldpi; faddp; fstpl %0" : "=m"(post_emms));
     qa_report(0x6007, 414159u, (uint32_t)(post_emms * 100000.0 + 0.5), 0u);
 
+    // Back-to-back x87 loads where the 2nd load crosses an 8-byte quadword boundary
+    // (offset 0x26..0x29) while the 1st load (offset 0x22..0x25) stalls EX during M2_NORM:
+    {
+        static const char q_str[] = "8";
+        static uint8_t __attribute__((aligned(64))) q_cl[128];
+        *(volatile uint32_t *)(q_cl + 0x1E) = 0x41800000u; // 16.0f
+        *(volatile uint32_t *)(q_cl + 0x22) = 0x41200000u; // 10.0f
+        *(volatile uint32_t *)(q_cl + 0x26) = 0x42400000u; // 48.0f (split across qw0..qw1)
+        *(volatile uint32_t *)(q_cl + 0x3A) = 0x44800000u; // 1024.0f (split across qw3..set+1)
+        __asm__ volatile("wbinvd" ::: "memory");
+        uint32_t q_bytes = 0;
+        __asm__ volatile(
+            "movl $1, %%edi\n\t"
+            "movl %1, %%ebx\n\t"
+            "fldz\n\t"
+            "movl $-1, %%esi\n\t"
+            "xorl %%ecx, %%ecx\n\t"
+            "flds %2\n\t"
+            "flds %3\n\t"
+            "jmp 2f\n\t"
+            "1:\n\t"
+            "fxch %%st(2)\n\t"
+            "2:\n\t"
+            "movsbl (%%ebx), %%edx\n\t"
+            "incl %%ebx\n\t"
+            "cmpl $0x2e, %%edx\n\t"
+            "jne 3f\n\t"
+            "movl %%ecx, %%esi\n\t"
+            "jmp 2b\n\t"
+            "3:\n\t"
+            "leal -0x30(%%edx), %%eax\n\t"
+            "cmpl $9, %%eax\n\t"
+            "ja 4f\n\t"
+            "fxch %%st(2)\n\t"
+            "fmul %%st(1), %%st\n\t"
+            "pushl %%edx\n\t"
+            "fiaddl (%%esp)\n\t"
+            "addl $4, %%esp\n\t"
+            "fsub %%st(2), %%st\n\t"
+            "incl %%ecx\n\t"
+            "jmp 1b\n\t"
+            "4:\n\t"
+            "fstp %%st(0)\n\t"
+            "fstp %%st(0)\n\t"
+            "pushl %%edi\n\t"
+            "fimull (%%esp)\n\t"
+            "addl $4, %%esp\n\t"
+            "flds %4\n\t"
+            "fmul %%st, %%st(1)\n\t"
+            "fmulp %%st, %%st(1)\n\t"
+            "subl $4, %%esp\n\t"
+            "fistpl (%%esp)\n\t"
+            "popl %0\n\t"
+            : "=r"(q_bytes)
+            : "i"(q_str), "m"(q_cl[0x22]), "m"(q_cl[0x26]), "m"(q_cl[0x3A])
+            : "eax", "ebx", "ecx", "edx", "esi", "edi", "cc", "memory"
+        );
+        qa_report(0x6008, 8388608u, q_bytes, 0u);
+    }
+
     pass_suite(6);
 }
 

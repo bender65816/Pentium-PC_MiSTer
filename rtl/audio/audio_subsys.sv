@@ -19,6 +19,7 @@ module audio_subsys
     input  logic           clk_aud,
     input  logic           clk_sdram,
     input  logic           rst,
+    input  logic           soft_rst,
     input  aud_mode_e      aud_mode,
     input  isa_req_t       isa_req,
     output isa_rsp_t       isa_rsp,
@@ -44,7 +45,11 @@ module audio_subsys
     // Reset & OSD Mode Synchronizers (all CDC flops named *_meta*)
     // ------------------------------------------------------------------------
     logic rst_aud_meta1, rst_aud_meta2;
+    logic dev_rst_aud_meta1, dev_rst_aud_meta2;
+    (* dont_merge, maxfan = 128 *) logic dev_rst_cpu_q;
+    (* dont_merge, maxfan = 128 *) logic dev_rst_aud_q;
     logic rst_sdr_meta1, rst_sdr_meta2;
+    wire  dev_rst_cpu = dev_rst_cpu_q;
     logic en_sb_cpu, en_emu_cpu, en_gus_cpu;
     logic en_sb_meta1, en_sb_meta2;
     logic en_emu_meta1, en_emu_meta2;
@@ -67,10 +72,17 @@ module audio_subsys
         end
     end
 
+    always_ff @(posedge clk_cpu) begin
+        dev_rst_cpu_q <= rst || soft_rst;
+    end
+
     always_ff @(posedge clk_aud) begin
-        rst_aud_meta1 <= rst;
-        rst_aud_meta2 <= rst_aud_meta1;
-        en_sb_meta1   <= en_sb_cpu;
+        rst_aud_meta1     <= rst;
+        rst_aud_meta2     <= rst_aud_meta1;
+        dev_rst_aud_meta1 <= rst || soft_rst;
+        dev_rst_aud_meta2 <= dev_rst_aud_meta1;
+        dev_rst_aud_q     <= dev_rst_aud_meta2;
+        en_sb_meta1       <= en_sb_cpu;
         en_sb_meta2   <= en_sb_meta1;
         en_emu_meta1  <= en_emu_cpu;
         en_emu_meta2  <= en_emu_meta1;
@@ -83,8 +95,9 @@ module audio_subsys
         rst_sdr_meta2 <= rst_sdr_meta1;
     end
 
-    wire rst_aud    = rst_aud_meta2;
-    wire rst_sdram  = rst_sdr_meta2;
+    wire rst_aud     = rst_aud_meta2;
+    wire dev_rst_aud = dev_rst_aud_q;
+    wire rst_sdram   = rst_sdr_meta2;
     wire en_sb_aud  = en_sb_meta2;
     wire en_emu_aud = en_emu_meta2;
     wire en_gus_aud = en_gus_meta2;
@@ -142,7 +155,7 @@ module audio_subsys
             sb16_awe_pnp u_pnp (
                 .clk_cpu       (clk_cpu),
                 .pci_ce        (pci_ce),
-                .rst           (rst),
+                .rst           (dev_rst_cpu),
                 .en_awe        (en_emu_cpu),
                 .ior           (isa_req.ior),
                 .iow           (isa_req.iow),
@@ -192,6 +205,8 @@ module audio_subsys
     logic [15:0] emu_b0_r_q, emu_b0_p2_q;
     logic [15:0] emu_b1_r_q, emu_b1_p2_q;
     logic [15:0] emu_b2_r_q, emu_b2_p2_q;
+    logic [9:0]  e22_cnt_q;
+    logic        e22_tog_q;
     always_ff @(posedge clk_cpu) begin
         emu_b0_r_q  <= emu_base0;
         emu_b0_p2_q <= emu_base0 + 16'd2;
@@ -199,7 +214,20 @@ module audio_subsys
         emu_b1_p2_q <= emu_base1 + 16'd2;
         emu_b2_r_q  <= emu_base2;
         emu_b2_p2_q <= emu_base2 + 16'd2;
+        if (dev_rst_cpu) begin
+            e22_cnt_q <= 10'd0;
+            e22_tog_q <= 1'b0;
+        end else if (pci_ce) begin
+            e22_cnt_q <= e22_cnt_q + 10'd1;
+            if (e22_cnt_q == 10'h3FF) e22_tog_q <= ~e22_tog_q;
+        end
     end
+
+    // Non-AWE32 ~39 kHz bit-12 sample-tick responder on port 0x0E22 (emu_base2+2) when
+    // EMU8000 is inactive so bounded-less WC-tick teardown loops exit cleanly in <30 us
+    // while leaving 0x0E20 unmapped (0xFFFF) so AWE32 presence probes reject cleanly.
+    wire e22_stub_rd = !isa_req.aen && isa_req.ior && !pnp_claim &&
+                       !ldn2_active && (isa_req.addr[15:0] == emu_b2_p2_q);
 
     // ------------------------------------------------------------------------
     // ISA Address Decode (clk_cpu domain) -> Target Selection
@@ -290,7 +318,7 @@ module audio_subsys
     always_ff @(posedge clk_cpu) begin
         io_ack_meta1 <= io_ack_aud_q;
         io_ack_meta2 <= io_ack_meta1;
-        if (rst) begin
+        if (dev_rst_cpu) begin
             io_busy_cpu_q    <= 1'b0;
             io_req_tog_cpu_q <= 1'b0;
             io_tgt_cpu_q     <= TGT_NONE;
@@ -399,7 +427,7 @@ module audio_subsys
         gf1_irq_meta1     <= gf1_irq_pend_aud; gf1_irq_meta2    <= gf1_irq_meta1;
         mfben_meta1       <= awe_mfben_aud;   mfben_meta2       <= mfben_meta1;
 
-        if (rst) begin
+        if (dev_rst_cpu) begin
             dma_req_tog_cpu_q <= 3'd0;
             dma_tc_cpu_q      <= 3'd0;
             for (int k = 0; k < 3; k++) dma_wdata_cpu_q[k] <= 16'd0;
@@ -469,6 +497,10 @@ module audio_subsys
             isa_rsp.claim   = 1'b1;
             isa_rsp.iochrdy = 1'b1;
             isa_rsp.rdata   = {4{pnp_rdata}};
+        end else if (e22_stub_rd) begin
+            isa_rsp.claim   = 1'b1;
+            isa_rsp.iochrdy = 1'b1;
+            isa_rsp.rdata   = {2{3'b111, e22_tog_q, 12'hFFF}};
         end else if (io_busy_cpu_q) begin
             isa_rsp.claim   = 1'b1;
             isa_rsp.iochrdy = io_done_cpu;
@@ -502,7 +534,7 @@ module audio_subsys
         dma_req_meta1 <= dma_req_tog_cpu_q;
         dma_req_meta2 <= dma_req_meta1;
 
-        if (rst_aud) begin
+        if (dev_rst_aud) begin
             io_ack_aud_q       <= 1'b0;
             io_servicing_aud_q <= 1'b0;
             io_rdata_aud_q     <= 16'd0;
@@ -709,7 +741,7 @@ module audio_subsys
 
     sb16_dsp u_sb16 (
         .clk_aud      (clk_aud),
-        .rst_aud      (rst_aud),
+        .rst_aud      (dev_rst_aud),
         .en_awe       (en_sb_aud),
         .reg_rd       (sb_reg_rd),
         .reg_wr       (sb_reg_wr),
@@ -747,7 +779,7 @@ module audio_subsys
 
     ymf262_opl3 u_opl3 (
         .clk_aud   (clk_aud),
-        .rst_aud   (rst_aud),
+        .rst_aud   (dev_rst_aud),
         .en_awe    (en_sb_aud),
         .reg_rd    (opl_reg_rd),
         .reg_wr    (opl_reg_wr),
@@ -768,7 +800,7 @@ module audio_subsys
         if (ENABLE_AWE32) begin : gen_emu8000
             emu8000 u_emu8000 (
                 .clk_aud               (clk_aud),
-                .rst_aud               (rst_aud),
+                .rst_aud               (dev_rst_aud),
                 .en_awe                (en_emu_aud),
                 .slot_idx              (slot_idx),
                 .slot_sub              (slot_sub),
@@ -840,7 +872,7 @@ module audio_subsys
         if (ENABLE_GUS) begin : gen_gf1
             gus_gf1 u_gf1 (
                 .clk_aud        (clk_aud),
-                .rst_aud        (rst_aud),
+                .rst_aud        (dev_rst_aud),
                 .en_gus         (en_gus_aud),
                 .slot_idx       (slot_idx),
                 .slot_sub       (slot_sub),
@@ -914,7 +946,7 @@ module audio_subsys
     logic               pcm_valid_q;
 
     always_ff @(posedge clk_aud) begin
-        if (rst_aud) begin
+        if (dev_rst_aud) begin
             pcm_l_out_q <= 24'sd0;
             pcm_r_out_q <= 24'sd0;
             pcm_valid_q <= 1'b0;

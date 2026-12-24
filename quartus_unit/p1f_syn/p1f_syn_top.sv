@@ -60,6 +60,7 @@ module p1f_syn_top
         .clk_aud     (clk_aud),
         .clk_sdram   (clk_sdram),
         .rst         (rst),
+        .soft_rst    (1'b0),
         .aud_mode    (aud_mode_e'(aud_mode_bits)),
         .isa_req     (isa_req),
         .isa_rsp     (isa_rsp),

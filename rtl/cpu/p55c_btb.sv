@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// F1 Branch Target Buffer (256-entry M10K with embedded 10-bit flush epoch),
-// 64-entry 2-bit gselect MLAB BHT, and 16-entry MLAB RAS.
-// Byte-exact 24-bit tag + 4-bit branch length prevent mid-chunk IQ stream splicing.
+// F1 Branch Target Buffer (256-entry 16B fetch-line M10K with embedded 9-bit flush epoch),
+// 64-entry 2-bit gselect logic BHT, and 16-entry MLAB RAS.
+// 16B chunk indexing + branch start offset & length predict unaligned branches cleanly.
 // Reference: Intel Pentium Processor Family Developer's Manual (241428).
 
 module p55c_btb (
@@ -18,7 +18,8 @@ module p55c_btb (
     output logic        pred_taken,
     output logic [31:0] pred_target,
     output logic [1:0]  pred_btype,
-    output logic [3:0]  pred_len,
+    output logic [4:0]  pred_end_len,
+    output logic [3:0]  pred_br_len,
 
     // WB resolution update
     input  logic        upd_valid,
@@ -31,7 +32,7 @@ module p55c_btb (
     input  logic        upd_mispred
 );
 
-    // 256-entry M10K BTB: {epoch[8:0], cs_d, len[3:0], btype[1:0], tag[23:0], target[31:0]} = 72 bits (2 M10Ks).
+    // 256-entry M10K BTB: {epoch[8:0], cs_d, start_off[3:0], len[3:0], btype[1:0], tag[19:0], target[31:0]} = 72 bits (2 M10Ks).
     (* ramstyle = "M10K" *) logic [71:0] btb_ram [0:255];
     logic [71:0] btb_rdata_q;
 
@@ -51,22 +52,23 @@ module p55c_btb (
     logic [3:0]   ras_wr_idx_q;
     logic [31:0]  ras_wr_val_q;
 
-    wire [7:0]  f1_idx      = lookup_pc[9:2];
-    wire [7:0]  upd_idx     = upd_pc[9:2];
-    wire [5:0]  f1_bht_idx  = lookup_pc[7:2] ^ {ghr_q, 2'b00};
-    wire [5:0]  upd_bht_idx = upd_pc[7:2] ^ {ghr_q, 2'b00};
+    wire [7:0]  f1_idx      = lookup_pc[11:4];
+    wire [7:0]  upd_idx     = upd_pc[11:4];
+    wire [5:0]  f1_bht_idx  = lookup_pc[9:4] ^ {ghr_q, 2'b00};
+    wire [5:0]  upd_bht_idx = upd_pc[9:4] ^ {ghr_q, 2'b00};
     wire [31:0] upd_diff    = upd_ret_pc - upd_pc;
     wire [3:0]  upd_len4    = (upd_diff >= 32'd1 && upd_diff <= 32'd15) ? upd_diff[3:0] : 4'd0;
+    wire        upd_in_16b  = (upd_len4 != 4'd0) && (({1'b0, upd_pc[3:0]} + {1'b0, upd_len4}) <= 5'd16);
 
     wire [5:0]  bht_rd_idx  = (upd_valid && upd_btype == 2'd1) ? upd_bht_idx : f1_bht_idx;
     wire [1:0]  bht_rd_val  = (bht_wr_en_q && (bht_wr_idx_q == bht_rd_idx)) ? bht_wr_val_q : bht_ram[bht_rd_idx];
     wire [31:0] ras_rd_val  = (ras_wr_en_q && (ras_wr_idx_q == ras_tos_q))  ? ras_wr_val_q : ras_ram[ras_tos_q];
 
-    wire        btb_we_c    = sweeping_q || (upd_valid && upd_taken && (upd_len4 != 4'd0));
+    wire        btb_we_c    = sweeping_q || (upd_valid && upd_taken && upd_in_16b);
     wire [7:0]  btb_waddr_c = sweeping_q ? sweep_idx_q : upd_idx;
     wire [7:0]  btb_idx_c   = btb_we_c ? btb_waddr_c : f1_idx;
     wire [71:0] btb_wdata_c = sweeping_q ? 72'd0 :
-                              {epoch_q, upd_cs_d, upd_len4, upd_btype, upd_pc[31:10], upd_pc[1:0], upd_target};
+                              {epoch_q, upd_cs_d, upd_pc[3:0], upd_len4, upd_btype, upd_pc[31:12], upd_target};
 
     // Reset-free Single-Port Write-Through M10K BTB + logic/MLAB BHT/RAS.
     always_ff @(posedge clk_cpu) begin
@@ -83,7 +85,8 @@ module p55c_btb (
 
     // Pipeline F1 metadata to F2 to align with M10K synchronous read output.
     logic        f2_en_q;
-    logic [23:0] f2_tag_q;
+    logic [19:0] f2_tag_q;
+    logic [3:0]  f2_off_q;
     logic        f2_cs_d_q;
     logic [8:0]  f2_epoch_q;
     logic [1:0]  f2_bht_q;
@@ -97,7 +100,8 @@ module p55c_btb (
             ghr_q        <= 4'd0;
             ras_tos_q    <= 4'd0;
             f2_en_q      <= 1'b0;
-            f2_tag_q     <= 24'd0;
+            f2_tag_q     <= 20'd0;
+            f2_off_q     <= 4'd0;
             f2_cs_d_q    <= 1'b0;
             f2_epoch_q   <= 9'd1;
             f2_bht_q     <= 2'b01;
@@ -133,7 +137,8 @@ module p55c_btb (
                 end
             end else begin
                 f2_en_q      <= lookup_en && (!btb_we_c || (btb_waddr_c == f1_idx));
-                f2_tag_q     <= {lookup_pc[31:10], lookup_pc[1:0]};
+                f2_tag_q     <= lookup_pc[31:12];
+                f2_off_q     <= lookup_pc[3:0];
                 f2_cs_d_q    <= lookup_cs_d;
                 f2_epoch_q   <= epoch_q;
                 f2_bht_q     <= bht_rd_val;
@@ -164,19 +169,22 @@ module p55c_btb (
         end
     end
 
-    wire [8:0]  btb_epoch  = btb_rdata_q[71:63];
-    wire        btb_cs_d   = btb_rdata_q[62];
-    wire [3:0]  btb_len    = btb_rdata_q[61:58];
-    wire [1:0]  btb_btype  = btb_rdata_q[57:56];
-    wire [23:0] btb_tag    = btb_rdata_q[55:32];
-    wire [31:0] btb_target = btb_rdata_q[31:0];
-    wire        btb_hit    = f2_en_q && !sweeping_q && (btb_epoch == f2_epoch_q) &&
-                             (btb_cs_d == f2_cs_d_q) && (btb_len != 4'd0) && (btb_tag == f2_tag_q);
+    wire [8:0]  btb_epoch     = btb_rdata_q[71:63];
+    wire        btb_cs_d      = btb_rdata_q[62];
+    wire [3:0]  btb_start_off = btb_rdata_q[61:58];
+    wire [3:0]  btb_len       = btb_rdata_q[57:54];
+    wire [1:0]  btb_btype     = btb_rdata_q[53:52];
+    wire [19:0] btb_tag       = btb_rdata_q[51:32];
+    wire [31:0] btb_target    = btb_rdata_q[31:0];
+    wire        btb_hit       = f2_en_q && !sweeping_q && (btb_epoch == f2_epoch_q) &&
+                                (btb_cs_d == f2_cs_d_q) && (btb_len != 4'd0) &&
+                                (btb_tag == f2_tag_q) && (btb_start_off >= f2_off_q);
 
     always_comb begin
-        pred_btype  = btb_btype;
-        pred_len    = btb_len;
-        pred_target = (btb_btype == 2'd3) ? f2_ras_top_q : btb_target;
+        pred_btype   = btb_btype;
+        pred_br_len  = btb_len;
+        pred_end_len = ({1'b0, btb_start_off} + {1'b0, btb_len}) - {1'b0, f2_off_q};
+        pred_target  = (btb_btype == 2'd3) ? f2_ras_top_q : btb_target;
         if (!btb_hit) begin
             pred_taken = 1'b0;
         end else if (btb_btype == 2'd1) begin

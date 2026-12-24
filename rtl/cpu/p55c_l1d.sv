@@ -339,7 +339,7 @@ module p55c_l1d
                 m_wdata = 11'd0;
             end
             D_IDLE: begin
-                if (m1_val_q && (m1_recheck_q || m1_hold || !m1_tlb_ok)) begin
+                if (m1_val_q && (m1_hold || (m1_recheck_q && m1_tlb_ok))) begin
                     d_addr = {m1_set_q, m1_qw_q};
                     t_addr = m1_set_q;
                 end

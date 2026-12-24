@@ -1486,12 +1486,17 @@ module p55c_fpu_mmx
     wire signed [17:0] fxt_ue_w    = ((mst_q == M_NORM) ? norm_e_q : {3'd0, m_op_a_q[78:64]}) - 18'sd16383;
     wire [17:0]        fxt_ue_mag18 = fxt_ue_w[17] ? (18'd0 - fxt_ue_w) : fxt_ue_w;
 
-    // In-place normalizer control on m_op_a_q[63:0] and m_op_b_q[63:0]
-    wire norm_on_a  = (nret_q == N_FMUL_A) || (nret_q == N_TMUL_A) ||
-                      (nret_q == N_FST_A)  || (nret_q == N_FSC_A)  || (nret_q == N_FXT_A);
-    wire norm_msb   = norm_on_a ? m_op_a_q[63] : m_op_b_q[63];
-    wire norm_tplo_u = (nret_q == N_TPLO) && (norm_e_q <= 18'sd1) && !m_op_b_q[63];
-    wire norm_done  = norm_msb || (norm_cnt_q == 6'd0) || norm_tplo_u;
+    // In-place normalizer control on m_op_a_q[63:0] and m_op_b_q[63:0] (16-bit fast shift on m_op_b_q for FILD)
+    wire        norm_on_a   = (nret_q == N_FMUL_A) || (nret_q == N_TMUL_A) ||
+                              (nret_q == N_FST_A)  || (nret_q == N_FSC_A)  || (nret_q == N_FXT_A);
+    wire        norm_msb    = norm_on_a ? m_op_a_q[63] : m_op_b_q[63];
+    wire        norm_is_tplo = (nret_q == N_TPLO);
+    wire        norm_tplo_u = norm_is_tplo && (norm_e_q <= 18'sd1) && !m_op_b_q[63];
+    wire        norm_done   = norm_msb || (norm_cnt_q == 6'd0) || norm_tplo_u;
+    wire        norm_sh16   = !norm_on_a && (m_op_b_q[63:48] == 16'd0) &&
+                              (norm_cnt_q >= 6'd16) && (!norm_is_tplo || (norm_e_q > 18'sd16));
+    wire [5:0]  norm_sh     = norm_sh16 ? 6'd16 : 6'd1;
+    wire [63:0] norm_sh_b   = norm_sh16 ? {m_op_b_q[47:0], 16'd0} : {m_op_b_q[62:0], 1'b0};
 
     // FIST range check on rnd_fp80 / neg64_out
     logic        fist_oor;
@@ -1702,7 +1707,7 @@ module p55c_fpu_mmx
             2'd0:    opb_grp_a = t_wdata;
             2'd1:    opb_grp_a = (cmd.is_mmx && !cmd.has_mem) ? {48'd0, cmd.gpr_rdata} : cmd.mem_rdata;
             2'd2:    opb_grp_a = rf_rd_b_data;
-            default: opb_grp_a = {m_op_b_q[79], m_op_b_q[63] ? norm_e_q[14:0] : 15'd0, m_op_b_q[62:0], 1'b0};
+            default: opb_grp_a = {m_op_b_q[79], m_op_b_q[63] ? norm_e_q[14:0] : 15'd0, norm_sh_b};
         endcase
 
         begin
@@ -1857,8 +1862,8 @@ module p55c_fpu_mmx
             end
         end else if (mst_q == M_NORM) begin
             if (!norm_done) begin
-                norm_e_q   <= norm_e_q   - 18'sd1;
-                norm_cnt_q <= norm_cnt_q - 6'd1;
+                norm_e_q   <= norm_e_q   - $signed({12'd0, norm_sh});
+                norm_cnt_q <= norm_cnt_q - norm_sh;
             end else begin
                 norm_cnt_q <= 6'd63;
                 case (nret_q)
@@ -2247,6 +2252,9 @@ module p55c_fpu_mmx
                                 XOP_FNSTSW_AX: begin
                                     wb_valid_q <= 1'b1; wb_gpr_we_q <= 1'b1; mst_q <= M_IDLE;
                                 end
+                                XOP_FXCH, XOP_FCHS, XOP_FABS: mst_q <= M_EXEC;
+                                XOP_FLD: mst_q <= (!m_has_mem_q || (dec_src == SRC_M80FP)) ? M_EXEC : M_PREP;
+                                XOP_FST: mst_q <= (!m_has_mem_q || (dec_src == SRC_M80FP)) ? M_EXEC : M_PREP;
                                 default: mst_q <= M_PREP;
                             endcase
                         end
@@ -2257,7 +2265,7 @@ module p55c_fpu_mmx
 
                 M_NORM: if (norm_done) begin
                     case (nret_q)
-                        N_MEM_B: mst_q <= M_PREP;
+                        N_MEM_B: mst_q <= (m_xop_q == XOP_FILD) ? M_EXEC : M_PREP;
                         N_FMUL_A, N_TMUL_A: if (cls_b != CLS_DENORM) begin
                             m_de_q <= 1'b1; mst_q <= (nret_q == N_TMUL_A) ? M_WAIT_TRANS : M_EXEC;
                         end

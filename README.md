@@ -28,19 +28,19 @@ For detailed internal bus contracts, clock domain rules, and pipeline microarchi
 
 Both release bitstreams are compiled from **100% identical RTL** in Quartus Prime `17.0.2 Build 602` (the GUS build only enables the `PENTIUM_SOUND_GUS=1` macro) and close **172 / 172** TimeQuest checks (`>= 0.000 ns`, `TNS = 0.000`) across all four PVT corners (`Slow 1100mV 100C`, `Slow 1100mV -40C`, `Fast 1100mV 100C`, `Fast 1100mV -40C`) at `80.0 MHz` `clk_cpu`, `108.0 MHz` `clk_vga`, `45.1584 MHz` `clk_aud`, `90.3168 MHz` `clk_sdram`, and `148.54 MHz` `clk_hdmi`.
 
-| Metric | `PentiumPC.rbf` (AWE32, Seed 378) | `PentiumPC_GUS.rbf` (GUS, Seed 82) | Cyclone V Limit |
+| Metric | `PentiumPC.rbf` (AWE32, Seed 615) | `PentiumPC_GUS.rbf` (GUS, Seed 233) | Cyclone V Limit |
 |---|---:|---:|---:|
-| **ALMs** | `41,205` (`98%`) | `40,669` (`97%`) | `41,910` |
-| **Registers** | `38,726` | `37,335` | — |
+| **ALMs** | `41,241` (`98%`) | `40,794` (`97%`) | `41,910` |
+| **Registers** | `38,842` | `37,535` | — |
 | **M10K RAM Blocks** | `534` (`97%`) | `530` (`96%`) | `553` |
 | **Block Memory Bits** | `3,861,615` (`68%`) | `3,827,786` (`68%`) | `5,662,720` |
 | **DSP Blocks** | `36` (`32%`) | `35` (`31%`) | `112` |
 | **PLLs** | `5` (`83%`) | `5` (`83%`) | `6` |
 | **4-Corner STA Checks Passed** | `172 / 172` (`TNS = 0.000`) | `172 / 172` (`TNS = 0.000`) | `172` |
-| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.140 ns`** *(Slow 100C; `+0.218 ns` Slow -40C)* | **`+0.295 ns`** *(Slow -40C; `+0.307 ns` Slow 100C)* | `>= 0.000 ns` |
-| **Worst Setup WNS (All Clocks)** | **`+0.140 ns`** *(Slow 100C, `clk_cpu`)* | **`+0.052 ns`** *(Slow 100C, `clk_hdmi`)* | `>= 0.000 ns` |
-| **Worst Hold WNS (All Clocks)** | **`+0.033 ns`** *(Fast -40C, `h2f_user0_clk`; `clk_cpu +0.097 ns`)* | **`+0.112 ns`** *(Fast -40C, `clk_cpu`)* | `>= 0.000 ns` |
-| **Worst Recovery / Removal / MPW** | `+3.794` / `+0.453` / `+0.461 ns` | `+3.893` / `+0.612` / `+0.461 ns` | `>= 0.000 ns` |
+| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.046 ns`** *(Slow 100C; `+0.272 ns` Slow -40C)* | **`+0.218 ns`** *(Slow 100C; `+0.261 ns` Slow -40C)* | `>= 0.000 ns` |
+| **Worst Setup WNS (All Clocks)** | **`+0.046 ns`** *(Slow 100C, `clk_cpu`; `clk_hdmi +0.146 ns`)* | **`+0.218 ns`** *(Slow 100C, `clk_cpu`; `clk_hdmi +0.488 ns`)* | `>= 0.000 ns` |
+| **Worst Hold WNS (All Clocks)** | **`+0.114 ns`** *(Fast -40C, `clk_vga`; `clk_cpu +0.118 ns`)* | **`+0.114 ns`** *(Fast -40C, `clk_cpu`)* | `>= 0.000 ns` |
+| **Worst Recovery / Removal / MPW** | `+4.229` / `+0.339` / `+0.461 ns` | `+3.207` / `+0.374` / `+0.461 ns` | `>= 0.000 ns` |
 
 ---
 
@@ -68,7 +68,7 @@ I include [`fw/build_seabios.sh`](fw/build_seabios.sh) to fetch and build open-s
 #   fw/roms/boot1.rom (64 KB VBE 2.0 Option ROM for 102B:0519)
 ```
 
-The build script applies a small patch to SeaBIOS's `ata_try_dma()` so that `INT 13h` disk requests originating from Virtual-8086 mode (`CR0.PE = 1`) fall back cleanly to ATA PIO instead of handing paged V86 linear addresses to `PIIX4` Bus-Master DMA. Real-mode DOS boots and native 32-bit OS drivers continue using full `SFF-8038i` Bus-Master DMA.
+The build script applies two targeted patches to SeaBIOS: an `ata_try_dma()` guard so `INT 13h` disk requests originating from Virtual-8086 mode (`CR0.PE = 1`) fall back cleanly to ATA PIO instead of handing paged V86 linear addresses to `PIIX4` Bus-Master DMA (real-mode DOS boots and native 32-bit OS drivers continue using full `SFF-8038i` Bus-Master DMA), and an authentic `100 ms` `~1 kHz` PIT Channel 2 Mode 3 POST beep on boot.
 
 ---
 
@@ -88,7 +88,7 @@ The build script applies a small patch to SeaBIOS's `ata_try_dma()` so that `INT
 - **`Ethernet Link`**: `Shared (eth0)` *(default)*, `Off`, `Dedicated (eth1)`, `MACVLAN`, `TAP`. Configures how the `RTL8029AS` PCI NIC's `0x1FF0_0000` DDR3 ring mailbox attaches to the HPS Ethernet bridge.
 - **`Aspect Ratio`**: `Original` (4:3), `Full Screen`, `[ARC1]`, `[ARC2]`.
 - **`Stereo Mix`**: `None`, `25%`, `50%`, `100% (Mono)`.
-- **`Reset PC`**: Asserts platform reset.
+- **`Reset PC`**: Asserts platform soft-reset, safely draining in-flight DDR3 bursts, silencing audio engines while preserving `boot2.rom` in SDRAM, and blanking video immediately.
 - **UART / MIDI**: `COM1` maps to the MiSTer HPS UART (`115200` / `230400` / `460800` baud) and `MPU-401` MIDI TX outputs on `USER_IO`.
 
 ---

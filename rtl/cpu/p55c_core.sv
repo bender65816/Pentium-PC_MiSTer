@@ -150,7 +150,8 @@ module p55c_core
     logic        btb_pred_taken;
     logic [31:0] btb_pred_target;
     logic [1:0]  btb_pred_btype;
-    logic [3:0]  btb_pred_len;
+    logic [4:0]  btb_pred_end_len;
+    logic [3:0]  btb_pred_br_len;
     logic        btb_upd_valid, btb_upd_valid_q;
     logic [31:0] btb_upd_pc, btb_upd_target, btb_upd_ret_pc;
     logic [31:0] btb_upd_pc_q, btb_upd_target_q, btb_upd_ret_pc_q;
@@ -238,17 +239,18 @@ module p55c_core
     end
 
     p55c_btb u_btb (
-        .clk_cpu     (clk_cpu),
-        .rst         (hard_rst),
-        .flush_all   (tlb_flush_all || smc_flush_q || btb_stale_flush_q || dec_btb_recover || dma_btb_flush_q),
-        .lookup_en   (btb_lookup_en),
-        .lookup_pc   (btb_lookup_pc),
-        .lookup_cs_d (default_32_dec_q),
-        .pred_taken  (btb_pred_taken),
-        .pred_target (btb_pred_target),
-        .pred_btype  (btb_pred_btype),
-        .pred_len    (btb_pred_len),
-        .upd_valid   (btb_upd_valid_q),
+        .clk_cpu      (clk_cpu),
+        .rst          (hard_rst),
+        .flush_all    (tlb_flush_all || invlpg_pulse || l1i_inv_all || smc_flush_q || btb_stale_flush_q || dec_btb_recover || dma_btb_flush_q),
+        .lookup_en    (btb_lookup_en),
+        .lookup_pc    (btb_lookup_pc),
+        .lookup_cs_d  (default_32_dec_q),
+        .pred_taken   (btb_pred_taken),
+        .pred_target  (btb_pred_target),
+        .pred_btype   (btb_pred_btype),
+        .pred_end_len (btb_pred_end_len),
+        .pred_br_len  (btb_pred_br_len),
+        .upd_valid    (btb_upd_valid_q),
         .upd_pc      (btb_upd_pc_q),
         .upd_cs_d    (btb_upd_cs_d_q),
         .upd_target  (btb_upd_target_q),
@@ -403,7 +405,8 @@ module p55c_core
     logic [31:0]  f2b_fall_eip_q;
     logic [3:0]   f2b_off_q;
     logic         f2b_pred_ok_q;
-    logic [3:0]   f2b_btb_len_q;
+    logic [4:0]   f2b_btb_end_len_q;
+    logic [3:0]   f2b_btb_br_len_q;
     logic         f2b_rel_bor_q;
     logic [31:0]  f2b_rel_tgt_q;
 
@@ -411,6 +414,7 @@ module p55c_core
     logic [127:0] f2_pkt_data_q;
     logic [3:0]   f2_pkt_off_q;
     logic [4:0]   f2_pkt_len_q;
+    logic [3:0]   f2_pkt_br_len_q;
     logic [31:0]  f2_pkt_eip_q;
     logic         f2_pkt_pred_t_q;
     logic [31:0]  f2_pkt_pred_tgt_q;
@@ -433,9 +437,9 @@ module p55c_core
     assign btb_lookup_en = f1_can_run && !f1_cs_gp;
 
     wire [32:0] f2a_rel_sub    = {1'b0, btb_pred_target} - {1'b0, seg_q[SEG_CS].base};
-    wire        f2a_btb_ok     = btb_pred_taken && (({1'b0, f2a_off_q} + {1'b0, btb_pred_len}) <= 5'd16);
+    wire        f2a_btb_ok     = btb_pred_taken && (({1'b0, f2a_off_q} + btb_pred_end_len) <= 5'd16);
     wire        f2b_pred_ok_c  = f2b_pred_ok_q && !f2b_rel_bor_q && (f2b_rel_tgt_q <= seg_q[SEG_CS].limit);
-    wire [4:0]  f2b_push_len_c = f2b_pred_ok_c ? {1'b0, f2b_btb_len_q} : (5'd16 - {1'b0, f2b_off_q});
+    wire [4:0]  f2b_push_len_c = f2b_pred_ok_c ? f2b_btb_end_len_q : (5'd16 - {1'b0, f2b_off_q});
 
     assign l1i_f1_vaddr  = f2a_lin_q;
     assign l1i_f1_valid  = f2a_val_q && f2_itlb_hit && !f2_itlb_perm_fault && !l1i_f1_busy;
@@ -458,12 +462,14 @@ module p55c_core
             f2b_fall_eip_q    <= 32'd0;
             f2b_off_q         <= 4'd0;
             f2b_pred_ok_q     <= 1'b0;
-            f2b_btb_len_q     <= 4'd0;
+            f2b_btb_end_len_q <= 5'd0;
+            f2b_btb_br_len_q  <= 4'd0;
             f2b_rel_bor_q     <= 1'b0;
             f2_pkt_val_q      <= 1'b0;
             f2_pkt_data_q     <= 128'd0;
             f2_pkt_off_q      <= 4'd0;
             f2_pkt_len_q      <= 5'd0;
+            f2_pkt_br_len_q   <= 4'd0;
             f2_pkt_pred_t_q   <= 1'b0;
             f2_pkt_pf_q       <= 1'b0;
             f2_pkt_gp_q       <= 1'b0;
@@ -500,6 +506,7 @@ module p55c_core
                     f2_pkt_data_q     <= l1i_f2_data;
                     f2_pkt_off_q      <= f2b_off_q;
                     f2_pkt_len_q      <= f2b_push_len_c;
+                    f2_pkt_br_len_q   <= f2b_btb_br_len_q;
                     f2_pkt_eip_q      <= f2b_eip_q;
                     f2_pkt_pred_t_q   <= f2b_pred_ok_c;
                     f2_pkt_pred_tgt_q <= f2b_rel_tgt_q;
@@ -530,11 +537,12 @@ module p55c_core
                     f2b_pcd_q      <= f2_itlb_pcd;
                     f2b_eip_q      <= f2a_eip_q;
                     f2b_fall_eip_q <= f2a_eip_q + {27'd0, 5'd16 - {1'b0, f2a_off_q}};
-                    f2b_off_q      <= f2a_off_q;
-                    f2b_pred_ok_q  <= f2a_btb_ok;
-                    f2b_btb_len_q  <= btb_pred_len;
-                    f2b_rel_bor_q  <= f2a_rel_sub[32];
-                    f2b_rel_tgt_q  <= f2a_rel_sub[31:0];
+                    f2b_off_q         <= f2a_off_q;
+                    f2b_pred_ok_q     <= f2a_btb_ok;
+                    f2b_btb_end_len_q <= btb_pred_end_len;
+                    f2b_btb_br_len_q  <= btb_pred_br_len;
+                    f2b_rel_bor_q     <= f2a_rel_sub[32];
+                    f2b_rel_tgt_q     <= f2a_rel_sub[31:0];
                 end
             end else if (f1_itlb_ptw_q) begin
                 if (f1_itlb_ptw_req_q) begin
@@ -653,6 +661,7 @@ module p55c_core
         .iq_push_data        (f2_pkt_data_q),
         .iq_push_off         (f2_pkt_off_q),
         .iq_push_len         (f2_pkt_len_q),
+        .iq_push_br_len      (f2_pkt_br_len_q),
         .iq_push_eip         (f2_pkt_eip_q),
         .iq_push_pred_taken  (f2_pkt_pred_t_q),
         .iq_push_pred_target (f2_pkt_pred_tgt_q),
@@ -1461,8 +1470,8 @@ module p55c_core
             if (u.aux_op == 4'd4 && c.is_0f && c.opcode == 8'hAF) sb = R_INST_REG;
         end
 
-        fpu_ud_d2 = is_ur && (d2_uop_q.alu_op == ALU_FPU_MMX) && c.is_mmx && cr0_q[2];
-        fpu_nm_d2 = is_ur && (d2_uop_q.alu_op == ALU_FPU_MMX) && !fpu_ud_d2 && (
+        fpu_ud_d2 = (d2_uop_q.alu_op == ALU_FPU_MMX) && c.is_mmx && cr0_q[2];
+        fpu_nm_d2 = (d2_uop_q.alu_op == ALU_FPU_MMX) && !fpu_ud_d2 && (
                     (c.is_mmx && cr0_q[3]) ||
                     (c.is_fwait && cr0_q[1] && cr0_q[3]) ||
                     (!c.is_mmx && !c.is_fwait && (cr0_q[2] || cr0_q[3])));

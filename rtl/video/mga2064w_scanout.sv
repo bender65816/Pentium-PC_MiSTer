@@ -489,14 +489,14 @@ module mga2064w_scanout
 
     // Stage 0 -> Stage 1 -> Stage 2 video pipeline signals
     // (s0_lut_r/g/b_q doubles as TrueColor RGB -> eliminates 24 duplicate FFs & muxes!)
-    logic        s0_de_q, s0_hs_q, s0_vs_q;
+    logic        s0_de_q, s0_blank_q, s0_hs_q, s0_vs_q;
     logic        s0_use_lut_q;
     logic [7:0]  s0_lut_r_q, s0_lut_g_q, s0_lut_b_q;
     logic        s0_cur_hit_q;
     logic [2:0]  s0_cur_bit_q;
     logic [8:0]  s0_cur_addr_q;
 
-    logic        s1_de_q, s1_hs_q, s1_vs_q;
+    logic        s1_de_q, s1_blank_q, s1_hs_q, s1_vs_q;
     logic        s1_use_lut_q;
     logic [7:0]  s1_tc_r_q, s1_tc_g_q, s1_tc_b_q;
     logic        s1_cur_hit_q;
@@ -657,12 +657,14 @@ module mga2064w_scanout
             rd_inflight_q     <= 1'b0;
 
             s0_de_q           <= 1'b0;
+            s0_blank_q        <= 1'b1;
             s0_hs_q           <= 1'b1;
             s0_vs_q           <= 1'b1;
             s0_use_lut_q      <= 1'b1;
             s0_cur_hit_q      <= 1'b0;
 
             s1_de_q           <= 1'b0;
+            s1_blank_q        <= 1'b1;
             s1_hs_q           <= 1'b1;
             s1_vs_q           <= 1'b1;
             s1_use_lut_q      <= 1'b1;
@@ -726,7 +728,8 @@ module mga2064w_scanout
                 hs_raw = (hcnt_q >= scan_cfg.h_sync_start) && (hcnt_q < scan_cfg.h_sync_end);
                 vs_raw = (vcnt_q >= scan_cfg.v_sync_start) && (vcnt_q < scan_cfg.v_sync_end);
 
-                s0_de_q       <= active_de && !scan_cfg.screen_off;
+                s0_de_q       <= active_de;
+                s0_blank_q    <= scan_cfg.screen_off;
                 s0_hs_q       <= scan_cfg.hsync_pol ? ~hs_raw : hs_raw;
                 s0_vs_q       <= scan_cfg.vsync_pol ? ~vs_raw : vs_raw;
                 s0_use_lut_q  <= s0_use_lut_d;
@@ -830,6 +833,7 @@ module mga2064w_scanout
             // Stage 1: Capture s0 metadata alongside M10K LUT & cursor outputs
             if (ce_pix_s1_q) begin
                 s1_de_q      <= s0_de_q;
+                s1_blank_q   <= s0_blank_q;
                 s1_hs_q      <= s0_hs_q;
                 s1_vs_q      <= s0_vs_q;
                 s1_use_lut_q <= s0_use_lut_q;
@@ -861,8 +865,8 @@ module mga2064w_scanout
                 vga_de <= s1_de_q;
                 vga_hs <= s1_hs_q;
                 vga_vs <= s1_vs_q;
-                if (!s1_de_q) {vga_r, vga_g, vga_b} <= 24'd0;
-                else          {vga_r, vga_g, vga_b} <= use_col ? cur_rgb : base_rgb;
+                if (!s1_de_q || s1_blank_q) {vga_r, vga_g, vga_b} <= 24'd0;
+                else                        {vga_r, vga_g, vga_b} <= use_col ? cur_rgb : base_rgb;
             end
         end
     end

@@ -228,6 +228,7 @@ struct AudioHarness {
         dut->clk_aud   = 0;
         dut->clk_sdram = 0;
         dut->rst       = 1;
+        dut->soft_rst  = 0;
         dut->aud_mode  = 2; // AUD_BOTH
         set_isa_req(dut->isa_req, false, false, false, 0, 0, 0);
         dut->ioctl_rom = 0;
@@ -1133,6 +1134,105 @@ int main(int argc, char** argv) {
           m_opl, m_sb, m_gf1, m_emu);
     std::printf("  PASS: AUD_BOTH RMS=(%.3f,%.3f), peaks OPL=%.3f SB=%.3f GF1=%.3f EMU=%.3f\n",
                 mix_rms_l, mix_rms_r, m_opl, m_sb, m_gf1, m_emu);
+
+    // ------------------------------------------------------------------------
+    // TEST 7: Round-15 Regressions (DCYSUSV Bit-15 Release, Sticky HWCF1/2,
+    //         0x24A/0x24F GUS Probe, Non-AWE32 0x0E22 WC Tick, & soft_rst)
+    // ------------------------------------------------------------------------
+    std::printf("[TEST 7] Round-15 regressions (DCYSUSV 0x807F release, HWCF1/2, GF1 0x24A, 0x0E22 stub, soft_rst)...\n");
+
+    // 7A: GF1 0x248->0x24A readback probe & 0x24F bank guard on 0x24B
+    tb.io_write8(0x248, 0xAA);
+    CHECK(tb.io_read8(0x24A) == 0xAA, "GF1 0x24A readback expected 0xAA");
+    tb.io_write8(0x248, 0x55);
+    CHECK(tb.io_read8(0x24A) == 0x55, "GF1 0x24A readback expected 0x55");
+    tb.io_write8(0x24F, 0x05);
+    tb.io_write8(0x240, 0x49);
+    tb.io_write8(0x24B, 0x00); // Bank 5 status clear must NOT clobber IRQ11 latch!
+    tb.io_write8(0x24F, 0x00);
+
+    // 7B: Sticky HWCF1 (0x0058) & HWCF2 (0x0003) readback after teardown writes 0x0020/0x0000
+    tb.emu_w16_d1(1, 29, 0x0020);
+    tb.emu_w16_d1(1, 30, 0x0000);
+    uint16_t hwcf1_rb = tb.emu_r16_d1(1, 29);
+    uint16_t hwcf2_rb = tb.emu_r16_d1(1, 30);
+    CHECK((hwcf1_rb & 0x0058) == 0x0058, "HWCF1 expected sticky 0x0058, got 0x%04X", hwcf1_rb);
+    CHECK((hwcf2_rb & 0x0003) == 0x0003, "HWCF2 expected sticky 0x0003, got 0x%04X", hwcf2_rb);
+    tb.emu_w16_d1(1, 29, 0x0059);
+    tb.emu_w16_d1(1, 30, 0x0020);
+
+    // 7C: DCYSUSV bit-15 Note-Off release (0x807F -> fast release to 0, zero stuck tone!)
+    tb.dma5_enable = false;
+    tb.io_write8(0x22C, 0xD5); // Pause SB16 DMA16
+    tb.io_write8(0x22C, 0x10); tb.io_write8(0x22C, 0x80); // Zero SB16 DAC hold register
+    tb.opl_w(false, 0x4B, 0x3F);
+    tb.opl_w(false, 0x8B, 0xFF);
+    tb.opl_w(false, 0xB0, 0x00); // Silence OPL3
+    tb.gf1_w8(0x4C, 0x00);       // Mute GF1
+    tb.emu_w16_d2(3, 0, 1);      // Damp TEST 4/6 SDRAM reverb tank feedback
+    tb.emu_w16_d2(3, 2, 1);      // Damp TEST 4/6 SDRAM reverb wet gain
+    tb.emu_w16_d2(3, 3, 1);      // Damp TEST 4/6 SDRAM chorus wet gain
+    tb.emu_w32_d0(1, 0, 0x40000000); // Reverb send = 0
+    tb.emu_w32_d0(7, 0, (0x00U << 24) | (EMU_BASE + EMU_LEN)); // Chorus send = 0
+    tb.emu_w16_d1(4, 0, 0x8000); // ENVVOL = 0 delay
+    tb.emu_w16_d2(4, 0, 0x7F7F); // ATKHLDV: fast attack
+    tb.emu_w16_d1(5, 0, 0x7F7F); // DCYSUSV: Note-On (bit15=0, bit7=0), full sustain
+    tb.run_frames(600);
+    tb.clear_cap();
+    tb.run_frames(400);
+    double rel_on_rms = calc_rms(tb.cap_l, 50, 300);
+    double rel_on_689 = dft_mag_at(tb.cap_l, 50, 300, 689.1);
+    CHECK(rel_on_rms > 0.04 && rel_on_689 > 0.01,
+          "EMU8000 Note-On RMS/689Hz before 0x807F release too low: rms=%.4f m689=%.4f",
+          rel_on_rms, rel_on_689);
+    tb.emu_w16_d1(5, 0, 0x807F); // Note-Off: bit 15 = PHASE_RELEASE, bit 7 = 0, fast release 0x7F!
+    tb.clear_cap();
+    tb.run_frames(2200);
+    double rel_off_689 = dft_mag_at(tb.cap_l, 1500, 600, 689.1);
+    double rel_off_rms = calc_rms(tb.cap_l, 1500, 600);
+    CHECK(rel_off_689 < 0.0005 && rel_off_rms < 0.01,
+          "EMU8000 stuck tone after DCYSUSV=0x807F release! m689=%.6f rms=%.6f",
+          rel_off_689, rel_off_rms);
+
+    // 7D: Non-AWE32 mode (AUD_GUS = 1): 0x0E20 unclaimed, 0x0E22 claims & toggles bit 12!
+    tb.dut->aud_mode = 1; // AUD_GUS (en_emu_cpu == 0 -> ldn2_active == 0)
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    set_isa_req(tb.dut->isa_req, true, false, false, 0x0E20, 0, 0x3);
+    IsaRsp e20_rsp = tb.step_pci_bus_cycle();
+    set_isa_req(tb.dut->isa_req, false, false, false, 0, 0, 0);
+    tb.step_pci_bus_cycle();
+    CHECK(!e20_rsp.claim, "0x0E20 must remain unclaimed when EMU8000 is inactive");
+    bool e22_claimed = false;
+    uint16_t e22_first = tb.io_read16(0x0E22, &e22_claimed);
+    CHECK(e22_claimed, "0x0E22 stub must claim IOR when EMU8000 is inactive");
+    bool saw_e22_toggle = false;
+    for (int poll = 0; poll < 2500; ++poll) {
+        uint16_t v = tb.io_read16(0x0E22);
+        if ((v ^ e22_first) & 0x1000) { saw_e22_toggle = true; break; }
+    }
+    CHECK(saw_e22_toggle, "0x0E22 bit 12 did not toggle when EMU8000 is inactive");
+    tb.dut->aud_mode = 2; // Restore AUD_BOTH
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+
+    // 7E: soft_rst silences active voices while preserving boot2.rom in external SDRAM!
+    uint16_t rom_before_0 = tb.sdram.mem[0];
+    uint16_t rom_before_1 = tb.sdram.mem[1];
+    CHECK(rom_before_0 != 0 || rom_before_1 != 0, "Expected non-zero ROM words in SDRAM before soft_rst");
+    tb.emu_w16_d1(5, 0, 0x7F7F);
+    tb.run_frames(300);
+    tb.dut->soft_rst = 1;
+    for (int i = 0; i < 64; ++i) tb.step_sdram(false);
+    tb.dut->soft_rst = 0;
+    tb.run_frames(600); // Allow EMU8000/GF1 M10K reset sweep to complete
+    tb.clear_cap();
+    tb.run_frames(300);
+    double post_srst_rms = calc_rms(tb.cap_l, 50, 200);
+    CHECK(post_srst_rms == 0.0, "Audio not silent after soft_rst: RMS=%.6f", post_srst_rms);
+    CHECK(tb.sdram.mem[0] == rom_before_0 && tb.sdram.mem[1] == rom_before_1,
+          "soft_rst corrupted boot2.rom in external SDRAM!");
+    std::printf("  PASS: Round-15 regressions (DCYSUSV release RMS %.4f->%.6f, HWCF=0x%04X/0x%04X, 0x24A, 0x0E22, soft_rst)\n",
+                rel_on_rms, rel_off_rms, hwcf1_rb, hwcf2_rb);
+
     std::printf("  SDRAM stats: reads=%d writes=%d refreshes=%d\n",
                 tb.sdram.read_count, tb.sdram.write_count, tb.sdram.ref_count);
     std::printf("ALL P1F AUDIO TESTS PASSED (100%%)!\n");

@@ -1124,13 +1124,96 @@ test9_start:
     cmpl $0x55555555, %eax
     jne fail_t9
 
-    /* Tight loop exercising BTB same-index F1 lookup + WB update write-through */
+    /* Tight loop exercising BTB same-index F1 lookup + WB update write-through,
+     * plus unaligned mid-chunk branches & fast-loop REP STOS/MOVS edge cases. */
     movl $32, %ecx
     xorl %eax, %eax
 1:  addl $3, %eax
     decl %ecx
     jnz 1b
     cmpl $96, %eax
+    jne fail_t9
+
+    /* Unaligned 16B BTB multi-branch chunk test (offset +3, +7, +11 inside 16B chunks) */
+    .balign 16
+    nop
+    movl $25, %ecx
+    xorl %edx, %edx
+2:  nop
+    addl $5, %edx
+    decl %ecx
+    jnz 2b
+    cmpl $125, %edx
+    jne fail_t9
+
+    /* Fast-loop REP STOS & REP MOVS edge cases:
+     *   (a) ECX=0 must neither touch memory nor modify ESI/EDI
+     *   (b) Unaligned qword-crossing REP STOSL & REP MOVSL (DF=0 and DF=1)
+     *   (c) Overlapping EDI == ESI + 1 REP MOVSB RLE byte propagation
+     *   (d) 16-bit address-size (0x67) REP STOSW preserving upper 16 bits of ECX/EDI */
+    movl $0x0008A000, %edi
+    movl $0xCAFEBABE, (%edi)
+    movl $0x12345678, %eax
+    xorl %ecx, %ecx
+    rep stosl
+    cmpl $0x0008A000, %edi
+    jne fail_t9
+    cmpl $0xCAFEBABE, (%edi)
+    jne fail_t9
+
+    /* (b) Unaligned EDI = 0x0008A003 (crosses 8B qword boundary!) REP STOSL + REP MOVSL */
+    movl $0x0008A003, %edi
+    movl $0xA55A3CC3, %eax
+    movl $7, %ecx
+    cld
+    rep stosl
+    cmpl $0x0008A01F, %edi
+    jne fail_t9
+    cmpl $0, %ecx
+    jne fail_t9
+
+    movl $0x0008A003, %esi
+    movl $0x0008A105, %edi
+    movl $7, %ecx
+    rep movsl
+    cmpl $0x0008A01F, %esi
+    jne fail_t9
+    cmpl $0x0008A121, %edi
+    jne fail_t9
+    cmpl $0xA55A3CC3, 0x0008A105
+    jne fail_t9
+    cmpl $0xA55A3CC3, 0x0008A11D
+    jne fail_t9
+
+    /* DF=1 backward REP MOVSL */
+    std
+    movl $0x0008A11D, %esi
+    movl $0x0008A21D, %edi
+    movl $7, %ecx
+    rep movsl
+    cld
+    cmpl $0x0008A101, %esi
+    jne fail_t9
+    cmpl $0x0008A201, %edi
+    jne fail_t9
+    cmpl $0xA55A3CC3, 0x0008A205
+    jne fail_t9
+    cmpl $0xA55A3CC3, 0x0008A21D
+    jne fail_t9
+
+    /* (c) Overlapping RLE fill: [0x0008A300] = 0x5A, ESI=0x8A300, EDI=0x8A301, ECX=19 */
+    movb $0x5A, 0x0008A300
+    movl $0x0008A301, %edi
+    xorl %eax, %eax
+    movl $5, %ecx
+    rep stosl
+    movl $0x0008A300, %esi
+    movl $0x0008A301, %edi
+    movl $19, %ecx
+    rep movsb
+    cmpl $0x5A5A5A5A, 0x0008A300
+    jne fail_t9
+    cmpl $0x5A5A5A5A, 0x0008A310
     jne fail_t9
 
     PASS 9

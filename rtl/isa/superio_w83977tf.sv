@@ -488,7 +488,7 @@ module superio_w83977tf
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
         .cfg_cpu_freq(cfg_cpu_freq),
-        .rst         (rst),
+        .rst         (sub_rst),
         .io_sel_mpu  (sel_mpu),
         .io_sel_game (sel_game),
         .io_sel_lm78 (sel_lm78),

@@ -62,7 +62,8 @@ module l2_cache
         ST_HIT_RD_PRE  = 5'd27,
         ST_EVICT_PRE   = 5'd28,
         ST_SNP_RD_PRE  = 5'd29,
-        ST_SNP_INV     = 5'd30
+        ST_SNP_INV     = 5'd30,
+        ST_FILL_PRE    = 5'd31
     } l2_state_e;
 
     (* syn_encoding = "user", maxfan = 64 *) l2_state_e state_q;
@@ -283,9 +284,9 @@ module l2_cache
         plru_upd_vec[req_sub * 3 +: 3] = plru_update(meta_plru_q[req_sub * 3 +: 3], active_way_q);
     end
 
-    wire [1:0] fill_qw          = fill_is_wb_alloc_q ? beat_q[1:0] : (req_qw ^ beat_q[1:0]);
-    wire [1:0] fill_next_qw     = fill_is_wb_alloc_q ? (beat_q[1:0] + 2'd1) : (req_qw ^ (beat_q[1:0] + 2'd1));
-    wire       lookup_vic_dirty = cur_valid[victim_way] && cur_dirty[victim_way];
+    wire [1:0]  fill_qw          = fill_is_wb_alloc_q ? beat_q[1:0] : (req_qw ^ beat_q[1:0]);
+    wire [1:0]  fill_next_qw     = fill_is_wb_alloc_q ? (beat_q[1:0] + 2'd1) : (req_qw ^ (beat_q[1:0] + 2'd1));
+    wire        lookup_vic_dirty = cur_valid[victim_way] && cur_dirty[victim_way];
 
     always_ff @(posedge clk_cpu) begin
         if (lbuf_we) line_buf_ram[lbuf_waddr] <= lbuf_wdata;
@@ -324,12 +325,17 @@ module l2_cache
                 lbuf_raddr = beat_q[1:0] + 2'd1;
             end
             ST_FILL_WAIT: begin
-                lbuf_raddr = req_qw;
-                lbuf_waddr = req_qw ^ beat_q[1:0];
+                // Keep lbuf_raddr != 2'd3 so M10K no_rw_check never collides on beat 3 write;
+                // when req_qw == 2'd3, 1-cycle ST_FILL_PRE prefetches line_buf_ram[2'd3].
+                lbuf_raddr = (req_qw == 2'd3) ? 2'd0 : req_qw;
+                lbuf_waddr = beat_q[1:0];
                 lbuf_wdata = mrsp_rdata_q;
                 if (mrsp_rvalid_q) begin
                     lbuf_we = 1'b1;
                 end
+            end
+            ST_FILL_PRE: begin
+                lbuf_raddr = 2'd3;
             end
             ST_FILL_WR: begin
                 lbuf_raddr = fill_next_qw;
@@ -420,7 +426,7 @@ module l2_cache
             end
 
             ST_FILL_WAIT: begin
-                if (mrsp_rvalid_q) begin
+                if (mrsp_rvalid_q && (req_qw == 2'b00)) begin
                     cpu_rsp.rvalid = 1'b1;
                     cpu_rsp.rdata  = mrsp_rdata_q;
                     cpu_rsp.ken_n  = mrsp_ken_n_q;
@@ -444,21 +450,28 @@ module l2_cache
             end
 
             ST_FILL_WR: begin
-                data_addr  = {active_way_q, req_set, fill_qw};
-                data_we    = 1'b1;
-                data_be    = 8'hFF;
-                data_wdata = lbuf_rdata_q;
-                if (beat_q == 3'd3) begin
-                    tag_addr    = req_set;
-                    tag_we      = 4'b0001 << active_way_q;
-                    tag_wdata   = req_tag;
-                    meta_addr   = req_set[SET_BITS-1:3];
-                    valid_we    = 1'b1;
-                    valid_wdata = meta_valid_q | meta_bit_mask;
-                    dirty_we    = 1'b1;
-                    dirty_wdata = fill_is_wb_alloc_q ? (meta_dirty_q | meta_bit_mask) :
-                                                       (meta_dirty_q & ~meta_bit_mask);
-                    plru_we     = 1'b1;
+                if (!fill_is_wb_alloc_q && (req_qw != 2'b00)) begin
+                    cpu_rsp.rvalid = 1'b1;
+                    cpu_rsp.rdata  = lbuf_rdata_q;
+                    cpu_rsp.ken_n  = fill_ken_n_q;
+                end
+                if (!fill_ken_n_q || fill_is_wb_alloc_q) begin
+                    data_addr  = {active_way_q, req_set, fill_qw};
+                    data_we    = 1'b1;
+                    data_be    = 8'hFF;
+                    data_wdata = lbuf_rdata_q;
+                    if (beat_q == 3'd3) begin
+                        tag_addr    = req_set;
+                        tag_we      = 4'b0001 << active_way_q;
+                        tag_wdata   = req_tag;
+                        meta_addr   = req_set[SET_BITS-1:3];
+                        valid_we    = 1'b1;
+                        valid_wdata = meta_valid_q | meta_bit_mask;
+                        dirty_we    = 1'b1;
+                        dirty_wdata = fill_is_wb_alloc_q ? (meta_dirty_q | meta_bit_mask) :
+                                                           (meta_dirty_q & ~meta_bit_mask);
+                        plru_we     = 1'b1;
+                    end
                 end
             end
 
@@ -677,7 +690,7 @@ module l2_cache
                                 mem_req_q.valid     <= 1'b1;
                                 mem_req_q.we        <= 1'b0;
                                 mem_req_q.burst4    <= 1'b1;
-                                mem_req_q.addr[2:0] <= 3'b000;
+                                mem_req_q.addr[4:0] <= 5'b00000;
                                 state_q             <= ST_FILL_ISSUE;
                             end
                         end else if (!req_q.we && !req_q.burst4) begin
@@ -724,11 +737,17 @@ module l2_cache
                         if (beat_q == 3'd0) fill_ken_n_q <= mrsp_ken_n_q;
                         if (beat_q == 3'd3) begin
                             beat_q  <= 3'd0;
-                            state_q <= fill_ken_n_q ? ST_IDLE : ST_FILL_WR;
+                            state_q <= (req_qw == 2'd3) ? ST_FILL_PRE :
+                                       (fill_ken_n_q && (req_qw == 2'b00)) ? ST_IDLE : ST_FILL_WR;
                         end else begin
                             beat_q <= beat_q + 3'd1;
                         end
                     end
+                end
+
+                ST_FILL_PRE: begin
+                    beat_q  <= 3'd0;
+                    state_q <= ST_FILL_WR;
                 end
 
                 ST_EVICT_PRE: begin
@@ -760,7 +779,7 @@ module l2_cache
                             mem_req_q.valid     <= 1'b1;
                             mem_req_q.we        <= 1'b0;
                             mem_req_q.burst4    <= 1'b1;
-                            mem_req_q.addr[2:0] <= 3'b000;
+                            mem_req_q.addr[4:0] <= 5'b00000;
                             beat_q              <= 3'd0;
                             state_q             <= ST_FILL_ISSUE;
                         end else begin

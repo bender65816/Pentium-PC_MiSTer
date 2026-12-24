@@ -60,6 +60,7 @@ module ddr3_burst_arb
 ) (
     input  logic      clk_cpu,
     input  logic      rst,
+    input  logic      soft_rst,
 
     input  ddr3_req_t req_scan,
     output ddr3_rsp_t rsp_scan,
@@ -78,13 +79,14 @@ module ddr3_burst_arb
 );
 
     // Isolate all four DDR3 master ports via 2-entry registered skid buffers
+    wire       skid_rst = rst || soft_rst;
     ddr3_req_t scan_req_s, chip_req_s, draw_req_s, nic_req_s;
     logic      scan_in_ready, scan_pop, chip_in_ready, chip_pop;
     logic      draw_in_ready, draw_pop, nic_in_ready, nic_pop;
 
     ddr3_req_skid u_scan_skid (
         .clk_cpu   (clk_cpu),
-        .rst       (rst),
+        .rst       (skid_rst),
         .in_req    (req_scan),
         .in_ready  (scan_in_ready),
         .out_req   (scan_req_s),
@@ -93,7 +95,7 @@ module ddr3_burst_arb
 
     ddr3_req_skid u_chip_skid (
         .clk_cpu   (clk_cpu),
-        .rst       (rst),
+        .rst       (skid_rst),
         .in_req    (req_chipset),
         .in_ready  (chip_in_ready),
         .out_req   (chip_req_s),
@@ -102,7 +104,7 @@ module ddr3_burst_arb
 
     ddr3_req_skid u_draw_skid (
         .clk_cpu   (clk_cpu),
-        .rst       (rst),
+        .rst       (skid_rst),
         .in_req    (req_draw),
         .in_ready  (draw_in_ready),
         .out_req   (draw_req_s),
@@ -111,7 +113,7 @@ module ddr3_burst_arb
 
     ddr3_req_skid u_nic_skid (
         .clk_cpu   (clk_cpu),
-        .rst       (rst),
+        .rst       (skid_rst),
         .in_req    (req_nic),
         .in_ready  (nic_in_ready),
         .out_req   (nic_req_s),
@@ -130,6 +132,7 @@ module ddr3_burst_arb
 
     // Write-burst lock state (prevents interleaving multi-beat Avalon-MM writes)
     logic       wr_lock_q;
+    logic       wr_drain_q;
     logic [1:0] wr_owner_q;
     logic [7:0] wr_rem_q;
 
@@ -139,6 +142,8 @@ module ddr3_burst_arb
 
     // In-flight pipelined read-burst tracking: active head + MLAB overflow FIFO
     logic        rd_act_q;
+    logic        rd_act_poison_q;
+    logic [4:0]  poison_bursts_q;
     logic [1:0]  rd_act_id_q;
     logic [7:0]  rd_act_rem_q;
 
@@ -169,7 +174,10 @@ module ddr3_burst_arb
         sel_valid = 1'b0;
         sel_id    = 2'd0;
 
-        if (wr_lock_q) begin
+        if (wr_drain_q) begin
+            sel_valid = 1'b1;
+            sel_id    = wr_owner_q;
+        end else if (wr_lock_q) begin
             sel_id = wr_owner_q;
             case (wr_owner_q)
                 2'd0: sel_valid = scan_req_s.valid;
@@ -177,24 +185,26 @@ module ddr3_burst_arb
                 2'd2: sel_valid = draw_req_s.valid;
                 2'd3: sel_valid = nic_req_s.valid;
             endcase
-        end else if (p0_elig) begin
-            sel_valid = 1'b1;
-            sel_id    = 2'd0;
-        end else if ((p1_streak_q >= 3'd4) && (p2_elig || p3_elig)) begin
-            sel_valid = 1'b1;
-            sel_id    = p2_elig ? 2'd2 : 2'd3;
-        end else if (p1_elig) begin
-            sel_valid = 1'b1;
-            sel_id    = 2'd1;
-        end else if ((p2_streak_q >= 3'd4) && p3_elig) begin
-            sel_valid = 1'b1;
-            sel_id    = 2'd3;
-        end else if (p2_elig) begin
-            sel_valid = 1'b1;
-            sel_id    = 2'd2;
-        end else if (p3_elig) begin
-            sel_valid = 1'b1;
-            sel_id    = 2'd3;
+        end else if (!soft_rst) begin
+            if (p0_elig) begin
+                sel_valid = 1'b1;
+                sel_id    = 2'd0;
+            end else if ((p1_streak_q >= 3'd4) && (p2_elig || p3_elig)) begin
+                sel_valid = 1'b1;
+                sel_id    = p2_elig ? 2'd2 : 2'd3;
+            end else if (p1_elig) begin
+                sel_valid = 1'b1;
+                sel_id    = 2'd1;
+            end else if ((p2_streak_q >= 3'd4) && p3_elig) begin
+                sel_valid = 1'b1;
+                sel_id    = 2'd3;
+            end else if (p2_elig) begin
+                sel_valid = 1'b1;
+                sel_id    = 2'd2;
+            end else if (p3_elig) begin
+                sel_valid = 1'b1;
+                sel_id    = 2'd3;
+            end
         end
 
         case (sel_id)
@@ -204,12 +214,21 @@ module ddr3_burst_arb
             2'd3: sel_req = nic_req_s;
         endcase
 
-        sel_forbidden = ddr3_addr_is_forbidden(sel_req.addr);
-        sel_burst_eff = (sel_req.burstcnt == 8'd0) ? 8'd1 : sel_req.burstcnt;
-
-        ddr3_req          = sel_req;
-        ddr3_req.valid    = sel_valid && !sel_forbidden;
-        ddr3_req.burstcnt = sel_burst_eff;
+        if (wr_drain_q) begin
+            sel_forbidden     = 1'b0;
+            sel_burst_eff     = 8'd1;
+            ddr3_req          = '0;
+            ddr3_req.valid    = 1'b1;
+            ddr3_req.we       = 1'b1;
+            ddr3_req.be       = 8'h00;
+            ddr3_req.burstcnt = 8'd1;
+        end else begin
+            sel_forbidden     = ddr3_addr_is_forbidden(sel_req.addr);
+            sel_burst_eff     = (sel_req.burstcnt == 8'd0) ? 8'd1 : sel_req.burstcnt;
+            ddr3_req          = sel_req;
+            ddr3_req.valid    = sel_valid && !sel_forbidden;
+            ddr3_req.burstcnt = sel_burst_eff;
+        end
     end
 
     wire req_accepted = ddr3_req.valid && ddr3_rsp.ready;
@@ -255,7 +274,7 @@ module ddr3_burst_arb
         rsp_draw.rdata    = ddr3_rdata_q;
         rsp_nic.rdata     = ddr3_rdata_q;
 
-        if (req_accepted) begin
+        if (req_accepted && !wr_drain_q) begin
             case (sel_id)
                 2'd0: scan_pop = 1'b1;
                 2'd1: chip_pop = 1'b1;
@@ -264,7 +283,7 @@ module ddr3_burst_arb
             endcase
         end
 
-        if (rd_act_q && ddr3_rvalid_q) begin
+        if (rd_act_q && !rd_act_poison_q && !soft_rst && ddr3_rvalid_q) begin
             case (rd_act_id_q)
                 2'd0: rsp_scan.rvalid    = 1'b1;
                 2'd1: rsp_chipset.rvalid = 1'b1;
@@ -277,18 +296,30 @@ module ddr3_burst_arb
     // Sequential burst-lock, fairness, and read-queue tracking
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            wr_lock_q    <= 1'b0;
-            wr_owner_q   <= 2'd0;
-            wr_rem_q     <= 8'd0;
-            p1_streak_q  <= 3'd0;
-            p2_streak_q  <= 3'd0;
+            wr_lock_q         <= 1'b0;
+            wr_drain_q        <= 1'b0;
+            wr_owner_q        <= 2'd0;
+            wr_rem_q          <= 8'd0;
+            p1_streak_q       <= 3'd0;
+            p2_streak_q       <= 3'd0;
             rd_act_q          <= 1'b0;
+            rd_act_poison_q   <= 1'b0;
+            poison_bursts_q   <= 5'd0;
             rd_act_id_q       <= 2'd0;
             rd_act_rem_q      <= 8'd0;
             rdq_almost_full_q <= 1'b0;
         end else begin
             rdq_almost_full_q <= (rdq_fifo_cnt >= 5'd14);
-            // Write-burst locking
+
+            if (soft_rst) begin
+                p1_streak_q <= 3'd0;
+                p2_streak_q <= 3'd0;
+                if (wr_lock_q && !(req_accepted && ddr3_req.we && (wr_rem_q <= 8'd1))) begin
+                    wr_drain_q <= 1'b1;
+                end
+            end
+
+            // Write-burst locking (with dummy-beat drain across soft_rst)
             if (req_accepted && ddr3_req.we) begin
                 if (!wr_lock_q) begin
                     if (sel_burst_eff > 8'd1) begin
@@ -298,8 +329,9 @@ module ddr3_burst_arb
                     end
                 end else begin
                     if (wr_rem_q <= 8'd1) begin
-                        wr_lock_q <= 1'b0;
-                        wr_rem_q  <= 8'd0;
+                        wr_lock_q  <= 1'b0;
+                        wr_drain_q <= 1'b0;
+                        wr_rem_q   <= 8'd0;
                     end else begin
                         wr_rem_q <= wr_rem_q - 8'd1;
                     end
@@ -307,7 +339,7 @@ module ddr3_burst_arb
             end
 
             // Anti-starvation streak tracking on burst start
-            if (req_accepted && !wr_lock_q) begin
+            if (!soft_rst && req_accepted && !wr_lock_q) begin
                 case (sel_id)
                     2'd1: begin
                         if (p2_elig || p3_elig) begin
@@ -332,21 +364,35 @@ module ddr3_burst_arb
                 endcase
             end
 
-            // Active read-burst tracking head
+            // Active read-burst tracking head + soft_rst stale-beat poisoning
+            if (soft_rst) begin
+                if (rd_act_q) rd_act_poison_q <= 1'b1;
+                poison_bursts_q <= rdq_fifo_pop ? (rdq_fifo_cnt - 5'd1) : rdq_fifo_cnt;
+            end
+
             if (!rd_act_q) begin
                 if (rd_new) begin
-                    rd_act_q     <= 1'b1;
-                    rd_act_id_q  <= sel_id;
-                    rd_act_rem_q <= sel_burst_eff;
+                    rd_act_q        <= 1'b1;
+                    rd_act_poison_q <= 1'b0;
+                    rd_act_id_q     <= sel_id;
+                    rd_act_rem_q    <= sel_burst_eff;
                 end
             end else if (ddr3_rvalid_q) begin
                 if (rd_act_rem_q == 8'd1) begin
                     if (!rdq_fifo_empty) begin
                         {rd_act_id_q, rd_act_rem_q} <= rdq_fifo_rdata;
+                        if (!soft_rst) begin
+                            rd_act_poison_q <= (poison_bursts_q != 5'd0);
+                            if (poison_bursts_q != 5'd0) poison_bursts_q <= poison_bursts_q - 5'd1;
+                        end else begin
+                            rd_act_poison_q <= 1'b1;
+                        end
                     end else if (rd_new) begin
                         {rd_act_id_q, rd_act_rem_q} <= {sel_id, sel_burst_eff};
+                        rd_act_poison_q             <= 1'b0;
                     end else begin
-                        rd_act_q <= 1'b0;
+                        rd_act_q        <= 1'b0;
+                        rd_act_poison_q <= 1'b0;
                     end
                 end else begin
                     rd_act_rem_q <= rd_act_rem_q - 8'd1;

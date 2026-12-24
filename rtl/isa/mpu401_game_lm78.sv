@@ -101,15 +101,13 @@ module mpu401_game_lm78 (
     logic       ovf_req_q;
     logic       c2h_req_q;
 
-    // Zero-DSP 192-PPQN tempo DDS: exact 400 kHz prescaler on clk_cpu, acc mod 1,000,000.
+    // DSP-backed 192-PPQN tempo DDS: exact 400 kHz prescaler on clk_cpu, acc mod 1,000,000.
     logic [7:0]  dds_pre_q;
     logic [19:0] dds_acc_q;
     logic        tempo_pend_q;
 
-    wire [10:0] tempo_x_k = (timebase_k_q[3] ? {tempo_q, 3'b000} : 11'd0) +
-                            (timebase_k_q[2] ? {1'b0, tempo_q, 2'b00} : 11'd0) +
-                            (timebase_k_q[1] ? {2'b00, tempo_q, 1'b0} : 11'd0) +
-                            (timebase_k_q[0] ? {3'b000, tempo_q} : 11'd0);
+    (* multstyle = "dsp" *) wire [11:0] tempo_mul_w = tempo_q * timebase_k_q;
+    wire [10:0] tempo_x_k = tempo_mul_w[10:0];
 
     wire        dds_pre_hit    = (dds_pre_q >= dds_pre_max);
     wire [20:0] dds_acc_next   = {1'b0, dds_acc_q} + {10'd0, tempo_x_k};

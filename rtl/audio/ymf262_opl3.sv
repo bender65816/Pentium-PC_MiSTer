@@ -410,6 +410,35 @@ module ymf262_opl3 (
                        {(t1_flag_q || t2_flag_q), t1_flag_q, t2_flag_q, 5'd0} : 8'hFF;
     assign tick_49k7 = (tick_acc_q >= 20'd705776);
 
+    // DSP-backed phase increment & exp right-shifter (2 x 18x18 -> 1 Cyclone V DSP block)
+    wire [9:0]  opl_fnum_w = (cur_is_4op_q && cur_pos4_q[1]) ?
+                             {ch_a_cache_q[9:8], ch_a_cache_q[7:0]} :
+                             {w_ch_q[9:8], w_ch_q[7:0]};
+    wire [2:0]  opl_blk_w  = (cur_is_4op_q && cur_pos4_q[1]) ?
+                             ch_a_cache_q[12:10] : w_ch_q[12:10];
+    wire [11:0] opl_m2sh_w = {7'd0, mult_x2(w_op0_q[3:0])} << opl_blk_w;
+    (* multstyle = "dsp" *) wire [21:0] opl_fmul_w = opl_fnum_w * opl_m2sh_w;
+
+    logic [12:0] exp_inv_pow2;
+    always_comb begin
+        case (total_att_q[11:8])
+            4'd0:    exp_inv_pow2 = 13'd4096;
+            4'd1:    exp_inv_pow2 = 13'd2048;
+            4'd2:    exp_inv_pow2 = 13'd1024;
+            4'd3:    exp_inv_pow2 = 13'd512;
+            4'd4:    exp_inv_pow2 = 13'd256;
+            4'd5:    exp_inv_pow2 = 13'd128;
+            4'd6:    exp_inv_pow2 = 13'd64;
+            4'd7:    exp_inv_pow2 = 13'd32;
+            4'd8:    exp_inv_pow2 = 13'd16;
+            4'd9:    exp_inv_pow2 = 13'd8;
+            4'd10:   exp_inv_pow2 = 13'd4;
+            4'd11:   exp_inv_pow2 = 13'd2;
+            default: exp_inv_pow2 = 13'd1;
+        endcase
+    end
+    (* multstyle = "dsp" *) wire [24:0] opl_expmul_w = {1'b1, lut_q[9:0], 1'b0} * exp_inv_pow2;
+
     // M10K address & write control mux
     always_comb begin
         logic [2:0]  ws;
@@ -686,12 +715,11 @@ module ymf262_opl3 (
                         logic [1:0]  eg_st;
                         logic [8:0]  eg_att;
                         logic [6:0]  rate;
-                        logic [3:0]  r_hi;
+                        logic [3:0]  r_nib, r_hi;
                         logic        eg_step_en;
                         logic [13:0] shift_mask;
-                        logic [24:0] f_prod;
                         logic [19:0] f_inc;
-                        logic signed [15:0] mod_sig;
+                        logic signed [15:0] mod_sig, fb_sum, fb_sh;
                         logic [19:0] ph_mod;
                         logic [9:0]  ph10;
                         logic [2:0]  ws;
@@ -740,15 +768,31 @@ module ymf262_opl3 (
 
                         ksn = {blk, nts_q ? fnum[8] : fnum[9]};
                         case (eg_st)
-                            2'd0: rate = (ar == 4'd0) ? 7'd0 : ({1'b0, ar, 2'd0} + (ksr ? {3'd0, ksn} : {5'd0, ksn[3:2]}));
-                            2'd1: rate = (dr == 4'd0) ? 7'd0 : ({1'b0, dr, 2'd0} + (ksr ? {3'd0, ksn} : {5'd0, ksn[3:2]}));
-                            2'd2: rate = egt ? 7'd0 : ((rr == 4'd0) ? 7'd0 : ({1'b0, rr, 2'd0} + (ksr ? {3'd0, ksn} : {5'd0, ksn[3:2]})));
-                            2'd3: rate = (rr == 4'd0) ? 7'd0 : ({1'b0, rr, 2'd0} + (ksr ? {3'd0, ksn} : {5'd0, ksn[3:2]}));
+                            2'd0: r_nib = ar;
+                            2'd1: r_nib = dr;
+                            2'd2: r_nib = egt ? 4'd0 : rr;
+                            2'd3: r_nib = rr;
                         endcase
+                        rate = (r_nib == 4'd0) ? 7'd0 : ({1'b0, r_nib, 2'd0} + (ksr ? {3'd0, ksn} : {5'd0, ksn[3:2]}));
                         if (rate > 7'd63) rate = 7'd63;
                         r_hi = rate[5:2];
 
-                        shift_mask = (r_hi >= 4'd13) ? 14'd0 : ((14'd1 << (4'd13 - r_hi)) - 14'd1);
+                        case (r_hi)
+                            4'd0:    shift_mask = 14'h1FFF;
+                            4'd1:    shift_mask = 14'h0FFF;
+                            4'd2:    shift_mask = 14'h07FF;
+                            4'd3:    shift_mask = 14'h03FF;
+                            4'd4:    shift_mask = 14'h01FF;
+                            4'd5:    shift_mask = 14'h00FF;
+                            4'd6:    shift_mask = 14'h007F;
+                            4'd7:    shift_mask = 14'h003F;
+                            4'd8:    shift_mask = 14'h001F;
+                            4'd9:    shift_mask = 14'h000F;
+                            4'd10:   shift_mask = 14'h0007;
+                            4'd11:   shift_mask = 14'h0003;
+                            4'd12:   shift_mask = 14'h0001;
+                            default: shift_mask = 14'h0000;
+                        endcase
                         eg_step_en = (rate != 7'd0) && ((eg_cnt_q & shift_mask) == 14'd0);
 
                         if (eg_step_en) begin
@@ -778,18 +822,8 @@ module ymf262_opl3 (
                         new_eg_st_q <= eg_st;
                         new_att_q   <= eg_att;
 
-                        // Shift-add phase increment (0 DSPs): f_inc = ((fnum << blk) * mult_x2) >> 1
-                        begin
-                            logic [4:0] m2;
-                            m2     = mult_x2(mult_reg);
-                            f_prod = ({15'd0, fnum} << blk);
-                            f_inc  = ({20{m2[0]}} & f_prod[19:0]) +
-                                     ({20{m2[1]}} & {f_prod[18:0], 1'b0}) +
-                                     ({20{m2[2]}} & {f_prod[17:0], 2'b0}) +
-                                     ({20{m2[3]}} & {f_prod[16:0], 3'b0}) +
-                                     ({20{m2[4]}} & {f_prod[15:0], 4'b0});
-                        end
-                        f_inc  = f_inc >> 1;
+                        // DSP-backed phase increment: f_inc = ((fnum << blk) * mult_x2) >> 1
+                        f_inc = {1'b0, opl_fmul_w[19:1]};
                         if (vib_en && eg_cnt_q[10]) begin
                             logic [9:0] vib_d;
                             vib_d = fnum >> (reg_bd_q[6] ? 3'd6 : 3'd7);
@@ -800,20 +834,28 @@ module ymf262_opl3 (
                         fb      = cur_is_4op_q ? ch_a_cache_q[19:17] : w_ch_q[19:17];
                         cnt0    = cur_is_4op_q ? ch_a_cache_q[16]    : w_ch_q[16];
                         cnt1    = w_ch_q[16];
+                        fb_sum  = $signed(op_rdata_q[15:0]) + $signed(op_rdata_q[31:16]);
+                        case (fb)
+                            3'd1:    fb_sh = fb_sum >>> 8;
+                            3'd2:    fb_sh = fb_sum >>> 7;
+                            3'd3:    fb_sh = fb_sum >>> 6;
+                            3'd4:    fb_sh = fb_sum >>> 5;
+                            3'd5:    fb_sh = fb_sum >>> 4;
+                            3'd6:    fb_sh = fb_sum >>> 3;
+                            3'd7:    fb_sh = fb_sum >>> 2;
+                            default: fb_sh = 16'sd0;
+                        endcase
                         mod_sig = 16'sd0;
                         if (cur_is_4op_q) begin
                             case (cur_pos4_q)
-                                2'd0: if (fb != 3'd0) mod_sig = ($signed(op_rdata_q[15:0]) + $signed(op_rdata_q[31:16])) >>> (4'd9 - {1'b0, fb});
-                                2'd1: if (!cnt0)      mod_sig = prev_op_out_q >>> 1;
+                                2'd0: mod_sig = fb_sh;
+                                2'd1: if (!cnt0)         mod_sig = prev_op_out_q >>> 1;
                                 2'd2: if (!cnt1 || cnt0) mod_sig = prev_op_out_q >>> 1;
                                 2'd3: if (!(cnt0 && cnt1)) mod_sig = prev_op_out_q >>> 1;
                             endcase
                         end else begin
-                            if (!slot_q[0]) begin
-                                if (fb != 3'd0) mod_sig = ($signed(op_rdata_q[15:0]) + $signed(op_rdata_q[31:16])) >>> (4'd9 - {1'b0, fb});
-                            end else if (!cnt0) begin
-                                mod_sig = prev_op_out_q >>> 1;
-                            end
+                            if (!slot_q[0])   mod_sig = fb_sh;
+                            else if (!cnt0)   mod_sig = prev_op_out_q >>> 1;
                         end
 
                         ph_mod = w_op2_q[19:0] + {mod_sig[9:0], 10'd0};
@@ -873,7 +915,7 @@ module ymf262_opl3 (
                         if (zero_wave_q || (total_att_q[13:8] >= 6'd13)) begin
                             val = 16'sd0;
                         end else begin
-                            lin = ({1'b0, 1'b1, lut_q[9:0], 1'b0}) >> total_att_q[11:8];
+                            lin = {1'b0, opl_expmul_w[23:12]};
                             val = sign_q ? -$signed({3'd0, lin}) : $signed({3'd0, lin});
                         end
                         op_out_q <= val;

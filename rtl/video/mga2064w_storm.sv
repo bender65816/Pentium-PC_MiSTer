@@ -391,14 +391,14 @@ module mga2064w_storm
     assign blt_is_mono = ((dwg_bltmod_q == BLTMOD_BMONOLEF) || (dwg_bltmod_q == BLTMOD_BMONOWF)) && dwg_linear_q;
     assign cur_px_idx  = y_px_base_q + {{10{cur_x_q[12]}}, cur_x_q};
 
-    always_comb begin
-        case (pix_pw_q)
-            MGA_PW8:  begin shared_px_baddr = cur_px_idx; blt_px_baddr = blt_src_cur_q; end
-            MGA_PW16: begin shared_px_baddr = {cur_px_idx[21:0], 1'b0}; blt_px_baddr = {blt_src_cur_q[21:0], 1'b0}; end
-            MGA_PW24: begin shared_px_baddr = {cur_px_idx[21:0], 1'b0} + cur_px_idx; blt_px_baddr = {blt_src_cur_q[21:0], 1'b0} + blt_src_cur_q; end
-            default:  begin shared_px_baddr = {cur_px_idx[20:0], 2'b00}; blt_px_baddr = {blt_src_cur_q[20:0], 2'b00}; end
-        endcase
-    end
+    // DSP-backed pixel-byte address scaling (replaces two 23-bit *3 adders + two 4:1 23-bit muxes)
+    wire [2:0] pw_bytes_w = (pix_pw_q == MGA_PW8)  ? 3'd1 :
+                            (pix_pw_q == MGA_PW16) ? 3'd2 :
+                            (pix_pw_q == MGA_PW24) ? 3'd3 : 3'd4;
+    (* multstyle = "dsp" *) wire [25:0] px_baddr_mul_w  = cur_px_idx    * pw_bytes_w;
+    (* multstyle = "dsp" *) wire [25:0] blt_baddr_mul_w = blt_src_cur_q * pw_bytes_w;
+    assign shared_px_baddr = px_baddr_mul_w[22:0];
+    assign blt_px_baddr    = blt_baddr_mul_w[22:0];
 
     assign baddr_eff = cur_baddr_q + {21'd0, pw24_byte_q};
 
@@ -689,7 +689,7 @@ module mga2064w_storm
     assign host_dw_fmt = (dwg_bltmod_q == BLTMOD_BU32RGB)
                          ? {8'h00, host_dw_q[7:0], host_dw_q[15:8], host_dw_q[23:16]} : host_dw_q;
 
-    // Factored cur_pix_q write bus (cuts 35:1 224-LE mux down to 4:1 + 3:1 byte!)
+    // Factored cur_pix_q write bus (keep narrow selects to prevent Quartus flattening 4:1 back to 13:1)
     logic        cpx_w_en, cpx_b_en;
     logic [1:0]  cpx_w_sel, cpx_b_idx;
     logic [7:0]  cpx_b_val;

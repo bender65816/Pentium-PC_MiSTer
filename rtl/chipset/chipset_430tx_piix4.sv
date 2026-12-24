@@ -659,15 +659,17 @@ module chipset_430tx_piix4
     assign int_io_any_claim = pic_claim | dma8237_claim | rtc_claim | acpi_claim | ide_claim | sel_io_f0;
 
     always_comb begin
+        logic [7:0] int_io_rbyte;
         int_io_ready   = (io_dma_hit_q ? dma8237_ready : 1'b1) &&
                          (io_rtc_hit_q ? rtc_ready     : 1'b1) &&
                          (io_ide_hit_q ? ide_ready     : 1'b1);
-        int_io_rdata32 = (io_pic_hit_q  ? {4{pic_rdata}}     : 32'd0) |
-                         (io_dma_hit_q  ? {4{dma8237_rdata}} : 32'd0) |
-                         (io_rtc_hit_q  ? {4{rtc_rdata}}     : 32'd0) |
-                         (io_acpi_hit_q ? acpi_rdata         : 32'd0) |
-                         (io_ide_hit_q  ? ide_rdata          : 32'd0) |
-                         (io_f0_hit_q   ? 32'hFFFF_FFFF      : 32'd0);
+        int_io_rbyte   = (io_pic_hit_q ? pic_rdata     : 8'd0) |
+                         (io_dma_hit_q ? dma8237_rdata : 8'd0) |
+                         (io_rtc_hit_q ? rtc_rdata     : 8'd0) |
+                         (io_f0_hit_q  ? 8'hFF         : 8'd0);
+        int_io_rdata32 = {4{int_io_rbyte}} |
+                         (io_acpi_hit_q ? acpi_rdata : 32'd0) |
+                         (io_ide_hit_q  ? ide_rdata  : 32'd0);
     end
 
     assign flash_req_valid  = (h_fsm_q == H_FLASH_REQ);

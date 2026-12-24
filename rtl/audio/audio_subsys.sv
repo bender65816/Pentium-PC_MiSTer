@@ -931,22 +931,12 @@ module audio_subsys
     endgenerate
 
     // ------------------------------------------------------------------------
-    // 24-Bit Signed Stereo 44.1 kHz Master Mixer (0 DSPs via 5-bit shift-add)
+    // 24-Bit Signed Stereo 44.1 kHz Master Mixer (2 Cyclone V DSP blocks)
     // ------------------------------------------------------------------------
-    function automatic logic signed [23:0] scale16_to_24(
-        input logic signed [15:0] s,
-        input logic [4:0]         g
-    );
-        logic signed [23:0] s_ext, acc;
-        s_ext = {{8{s[15]}}, s};
-        acc   = (g[0] ? s_ext : 24'sd0) +
-                (g[1] ? (s_ext <<< 1) : 24'sd0) +
-                (g[2] ? (s_ext <<< 2) : 24'sd0) +
-                (g[3] ? (s_ext <<< 3) : 24'sd0) +
-                (g[4] ? (s_ext <<< 4) : 24'sd0);
-        // Scale 16b * 5b = 21b up by << 2 -> +/- 2^22 headroom in 24b
-        scale16_to_24 = acc <<< 2;
-    endfunction
+    (* multstyle = "dsp" *) wire signed [21:0] sb_l_mul  = sb_pcm_l * $signed({1'b0, mix_voice_l});
+    (* multstyle = "dsp" *) wire signed [21:0] sb_r_mul  = sb_pcm_r * $signed({1'b0, mix_voice_r});
+    (* multstyle = "dsp" *) wire signed [21:0] fm_l_mul  = opl3_l   * $signed({1'b0, mix_midi_l});
+    (* multstyle = "dsp" *) wire signed [21:0] fm_r_mul  = opl3_r   * $signed({1'b0, mix_midi_r});
 
     logic signed [23:0] pcm_l_out_q, pcm_r_out_q;
     logic               pcm_valid_q;
@@ -962,10 +952,10 @@ module audio_subsys
                 logic signed [25:0] mix_l, mix_r;
                 logic signed [23:0] sb_l24, sb_r24, fm_l24, fm_r24;
 
-                sb_l24 = scale16_to_24(sb_pcm_l, mix_voice_l);
-                sb_r24 = scale16_to_24(sb_pcm_r, mix_voice_r);
-                fm_l24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_l, mix_midi_l);
-                fm_r24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_r, mix_midi_r);
+                sb_l24 = {sb_l_mul, 2'b00};
+                sb_r24 = {sb_r_mul, 2'b00};
+                fm_l24 = fm_passthrough_active ? 24'sd0 : {fm_l_mul, 2'b00};
+                fm_r24 = fm_passthrough_active ? 24'sd0 : {fm_r_mul, 2'b00};
 
                 mix_l = (en_sb_aud  ? ({{2{sb_l24[23]}}, sb_l24} +
                                        {{2{fm_l24[23]}}, fm_l24}) : 26'sd0) +

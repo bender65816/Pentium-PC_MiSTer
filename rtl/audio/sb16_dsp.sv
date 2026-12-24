@@ -251,22 +251,24 @@ module sb16_dsp (
 
     // Exact 0xE2 Creative DMA challenge computation
     function automatic logic [7:0] e2_calc(input logic [7:0] prev, input logic [7:0] arg, input logic [1:0] cnt);
-        logic [7:0] acc;
         logic [7:0] mask_neg;
-        acc = prev;
         case (cnt)
             2'd0: mask_neg = 8'b1001_0110; // -2, -4, -16, -128
             2'd1: mask_neg = 8'b1010_0101; // -1, -4, -32, -128
             2'd2: mask_neg = 8'b1101_1010; // -2, -8, -16, -64, -128
             2'd3: mask_neg = 8'b1110_1001; // -1, -8, -32, -64, -128
         endcase
-        for (int b = 0; b < 8; b++) begin
-            if (arg[b]) begin
-                if (mask_neg[b]) acc = acc - (8'd1 << b);
-                else             acc = acc + (8'd1 << b);
-            end
-        end
-        e2_calc = acc;
+        e2_calc = prev + (arg & ~mask_neg) - (arg & mask_neg);
+    endfunction
+
+    function automatic logic [2:0] dsp_cmd_args(input logic [7:0] op);
+        casez (op)
+            8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F: return 3'd1;
+            8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
+            8'h74, 8'h75, 8'h76, 8'h77, 8'h80:                       return 3'd2;
+            8'b1011_????, 8'b1100_????:                              return 3'd3;
+            default:                                                 return 3'd0;
+        endcase
     endfunction
 
     // Decode IRQ / DMA channel numbers from CT1745 regs 0x80 / 0x81
@@ -327,12 +329,12 @@ module sb16_dsp (
         endcase
     end
 
-    // Time-constant period: (256 - tc) * 45.15625 clk_aud cycles (~1 us * (256-tc), 0 DSPs)
+    // Time-constant period: (256 - tc) * 45.125 = ((256 - tc) * 361) >> 3 (DSP)
     logic [8:0]  tc_diff;
     logic [15:0] tc_period;
-    assign tc_diff   = 9'd256 - {1'b0, time_const_q};
-    assign tc_period = {2'd0, tc_diff, 5'd0} + {4'd0, tc_diff, 3'd0} +
-                       {5'd0, tc_diff, 2'd0} + {7'd0, tc_diff} + {10'd0, tc_diff[8:3]};
+    assign tc_diff = 9'd256 - {1'b0, time_const_q};
+    (* multstyle = "dsp" *) wire [17:0] tc_mul_w = tc_diff * 9'd361;
+    assign tc_period = {1'b0, tc_mul_w[17:3]};
 
     // Sample-rate tick generator
     always_comb begin
@@ -392,16 +394,10 @@ module sb16_dsp (
                     push_val_q_c = 8'hAA;
                 end else if (reg_off == 4'hC) begin
                     if (arg_need_q == 3'd0) begin
-                        casez (reg_wdata)
-                            8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F,
-                            8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
-                            8'h74, 8'h75, 8'h76, 8'h77, 8'h80,
-                            8'b1011_????, 8'b1100_????: ;
-                            default: begin
-                                cmd_exec_c = 1'b1;
-                                cmd_op_c   = reg_wdata;
-                            end
-                        endcase
+                        if (dsp_cmd_args(reg_wdata) == 3'd0) begin
+                            cmd_exec_c = 1'b1;
+                            cmd_op_c   = reg_wdata;
+                        end
                     end else if ((arg_idx_q + 3'd1) == arg_need_q) begin
                         cmd_exec_c = 1'b1;
                         cmd_op_c   = cur_cmd_q;
@@ -659,26 +655,16 @@ module sb16_dsp (
 
                     4'hC: begin
                         if (arg_need_q == 3'd0) begin
+                            logic [2:0] need_n;
+                            need_n    = dsp_cmd_args(reg_wdata);
                             cur_cmd_q <= reg_wdata;
                             arg_idx_q <= 3'd0;
-                            // Determine expected argument byte count
-                            casez (reg_wdata)
-                                8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F: begin
-                                    arg_need_q <= 3'd1;
-                                end
-                                8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
-                                8'h74, 8'h75, 8'h76, 8'h77, 8'h80: begin
-                                    arg_need_q <= 3'd2;
-                                end
-                                8'b1011_????, 8'b1100_????: begin
-                                    arg_need_q <= 3'd3; // mode, len_lo, len_hi
-                                end
-                                default: begin
-                                    // 0-argument command executes immediately
-                                    cmd_exec = 1'b1;
-                                    cmd_op   = reg_wdata;
-                                end
-                            endcase
+                            if (need_n != 3'd0) begin
+                                arg_need_q <= need_n;
+                            end else begin
+                                cmd_exec = 1'b1;
+                                cmd_op   = reg_wdata;
+                            end
                         end else begin
                             arg_buf_q[arg_idx_q[1:0]] <= reg_wdata;
                             if (arg_idx_q + 3'd1 == arg_need_q) begin
@@ -893,6 +879,7 @@ module sb16_dsp (
                     end else begin
                         logic        have_byte;
                         logic [7:0]  cur_b;
+                        logic [2:0]  ad_mag, ad_max, ad_up;
                         logic [10:0] dec;
                         have_byte = (adpcm_sub_q != 2'd0) || (dfifo_cnt_q >= 4'd1);
                         if (have_byte) begin
@@ -904,30 +891,27 @@ module sb16_dsp (
                             end
 
                             if (dma_fmt_q == FMT_ADPCM4) begin
-                                dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                        cur_b[7], cur_b[6:4], 3'd3, 3'd5);
+                                ad_mag = cur_b[6:4]; ad_max = 3'd3; ad_up = 3'd5;
                                 adpcm_byte_q <= {cur_b[3:0], 4'd0};
                                 adpcm_sub_q  <= (adpcm_sub_q == 2'd0) ? 2'd1 : 2'd0;
                             end else if (dma_fmt_q == FMT_ADPCM3) begin
+                                ad_max = 3'd4; ad_up = 3'd3;
                                 if (adpcm_sub_q == 2'd1) begin
-                                    // 3rd sample in byte is 2-bit (sign + 1-bit mag)
-                                    dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                            cur_b[7], {2'd0, cur_b[6]}, 3'd4, 3'd3);
+                                    ad_mag       = {2'd0, cur_b[6]};
                                     adpcm_sub_q <= 2'd0;
                                 end else begin
-                                    dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                            cur_b[7], {1'b0, cur_b[6:5]}, 3'd4, 3'd3);
+                                    ad_mag        = {1'b0, cur_b[6:5]};
                                     adpcm_byte_q <= {cur_b[4:0], 3'd0};
                                     adpcm_sub_q  <= (adpcm_sub_q == 2'd0) ? 2'd2 : 2'd1;
                                 end
                             end else begin
-                                // 2-bit ADPCM (4 samples per byte)
-                                dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                        cur_b[7], {2'd0, cur_b[6]}, 3'd5, 3'd1);
+                                ad_mag = {2'd0, cur_b[6]}; ad_max = 3'd5; ad_up = 3'd1;
                                 adpcm_byte_q <= {cur_b[5:0], 2'd0};
                                 adpcm_sub_q  <= (adpcm_sub_q == 2'd0) ? 2'd3 : (adpcm_sub_q - 2'd1);
                             end
 
+                            dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
+                                                    cur_b[7], ad_mag, ad_max, ad_up);
                             adpcm_ref_q  <= dec[7:0];
                             adpcm_step_q <= dec[10:8];
                             pcm_l_q      <= $signed({dec[7:0] ^ 8'h80, 8'h00});

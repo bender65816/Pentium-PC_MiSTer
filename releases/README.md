@@ -4,43 +4,42 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 
 ---
 
-## 2026-12-24 Beta Release (Round-15 Frozen RTL)
+## 2026-12-24 Beta Release (Round-16 Frozen RTL)
 
 - **Release Date**: `2026-12-24`
-- **Source Commit**: `09136c99309a05d28b7531a5bfe3f97740a1ac4c`
+- **Source Commit**: `6d387155d40de2cfc72ec398422dc4c7a4910792`
 - **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
 
 ### Release Files & Checksums
 
 | File | Audio Configuration | Seed | Size | MD5 | SHA-256 |
 |---|---|---:|---:|---|---|
-| `Pentium-PC-bender-beta_20261224.rbf` | Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `615` | `4,602,440` B | `4ead862a4fd0507308a9bad5eae0e2fa` | `285706f36c7cbf8d65c917664e3145378e0fed0250245e737f2c88518825e5c9` |
-| `Pentium-PC_GUS-bender-beta_20261224.rbf` | Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `233` | `4,583,404` B | `b7ed9609a8e7dd84529f6fbbebc305b2` | `aa8305bc91173108af4c8dcd46a7586e78ec15dbc482dd40c44c56eeb171df55` |
+| `Pentium-PC-bender-beta_20261224.rbf` | Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `145` | `4,616,980` B | `6915d664b38fe4c809c8730c787dbaac` | `263ef79ac9d9aee234d7625801924b88683acd10175ece3d05bcd35dda7ee9d7` |
+| `Pentium-PC_GUS-bender-beta_20261224.rbf` | Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `13` | `4,590,044` B | `e1576dc93a18b47f66078f7c4e23bc90` | `505d655e2af7982aae65564de8f5177cae0d1ae7d059db3651c22d194009dbdc` |
 
 ### Cyclone V Fit & 4-Corner TimeQuest STA Summary (`80.0 MHz` `clk_cpu`)
 
-| Variant | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | Block Mem Bits (`/ 5,662,720`) | DSPs (`/ 112`) | PLLs (`/ 6`) | `clk_cpu` Setup WNS | Worst Setup WNS | Worst Hold WNS | 4-Corner STA |
+| Variant | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | Block Mem Bits (`/ 5,662,720`) | DSPs (`/ 112`) | PLLs (`/ 6`) | `clk_cpu` Setup WNS | `pll_hdmi` Setup WNS | Worst Hold WNS | 4-Corner STA |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `Pentium-PC` (AWE32, Seed 615) | `41,241` (`98%`) | `38,842` | `534` (`97%`) | `3,861,615` (`68%`) | `36` (`32%`) | `5` (`83%`) | `+0.046 ns` *(Slow 100C; `+0.272 ns` Slow -40C)* | `+0.046 ns` *(`clk_hdmi +0.146 ns`)* | `+0.114 ns` *(Fast -40C, `clk_vga`; `clk_cpu +0.118 ns`)* | `172/172 PASS` (`0.000 TNS`) |
-| `Pentium-PC_GUS` (GUS, Seed 233) | `40,794` (`97%`) | `37,535` | `530` (`96%`) | `3,827,786` (`68%`) | `35` (`31%`) | `5` (`83%`) | `+0.218 ns` *(Slow 100C; `+0.261 ns` Slow -40C)* | `+0.218 ns` *(`clk_hdmi +0.488 ns`)* | `+0.114 ns` *(Fast -40C, `clk_cpu`)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC` (AWE32, Seed 145) | `41,269` (`98%`) | `38,940` | `534` (`97%`, `0` drops) | `3,861,615` (`68%`) | `36` (`32%`) | `5` (`83%`) | `+0.036 ns` *(Slow 100C; `+0.041 ns` Slow -40C)* | `+0.477 ns` *(Slow 100C; `+0.341 ns` Slow -40C)* | `+0.116 ns` *(Fast -40C, `clk_aud`/`clk_vga`; `clk_cpu +0.118 ns`)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_GUS` (GUS, Seed 13) | `40,808` (`97%`) | `37,472` | `530` (`96%`, `0` drops) | `3,827,786` (`68%`) | `35` (`31%`) | `5` (`83%`) | `+0.206 ns` *(Slow 100C; `+0.475 ns` Slow -40C)* | `+0.256 ns` *(Slow 100C; `+0.102 ns` Slow -40C)* | `+0.114 ns` *(Fast -40C, `clk_cpu`)* | `172/172 PASS` (`0.000 TNS`) |
 
 ### Installation & ROM Setup
 
 1. Copy either (or both) `.rbf` files into `/media/fat/_Computer/` (or `/media/fat/_Test/`) on your MiSTer SD card.
 2. Place firmware ROMs in `/media/fat/games/Pentium-PC/`:
-   - `boot0.rom` (`256 KB`): System BIOS — rebuild open-source SeaBIOS `rel-1.16.3` with `./fw/build_seabios.sh` to get both the Virtual-8086 `INT 13h` PIO fallback fix for Windows 95 and the authentic `100 ms` `~1 kHz` PIT Channel 2 POST beep.
-   - `boot1.rom` (`64 KB`): PCI VGA / VESA VBE 2.0 Option ROM (`102B:0519`) — built alongside `boot0.rom` by `./fw/build_seabios.sh` (or use a retail Matrox Millennium MGA-2064W 64 KB BIOS).
+   - `boot0.rom` (`256 KB`): System BIOS — either build open-source SeaBIOS `rel-1.16.3` with [`./fw/build_seabios.sh`](../fw/build_seabios.sh) (stock no-beep SeaBIOS plus the Virtual-8086 `INT 13h` PIO fallback fix for Windows 95) or drop in a retail 256 KB Socket 7 Intel 430TX Award Modular BIOS v4.51PG image.
+   - `boot1.rom` (`64 KB`): PCI VGA / VESA VBE 2.0 Option ROM (`102B:0519`) — built alongside `boot0.rom` by [`./fw/build_seabios.sh`](../fw/build_seabios.sh) (or use a retail Matrox Millennium MGA-2064W 64 KB BIOS).
    - `boot2.rom` (`1 MB`, optional, AWE32 variant only): Creative `EMU8000` 1 MB General MIDI Wave ROM.
 3. Keep `Memory: 256MB` (default) for Windows 95 / 98 / NT 4.0 and `CPU Frequency: 80 MHz` (default) for 4-corner timing-signed operation (`75 / 90 / 100 MHz` presets are also available in the OSD).
 
-### Round-15 Highlights & Changelog
+### Round-16 Highlights & Changelog
 
-- **`EMU8000` Volume-Envelope Release & Sticky `HWCF1`/`HWCF2`**: Separated `DCYSUSV`/`DCYSUS` bit 15 (`PHASE_RELEASE`, `0x8000`) from `DCYSUSV` bit 7 (`ENV_ENGINE_OFF`, `0x0080`) so DOS AWE32 note-off writes (`DCYSUSV = 0x807F`) release envelopes cleanly instead of freezing active voices at peak gain; preserved sticky `HWCF1`/`HWCF2` readback bits so repeat launches and warm reboots reliably re-detect the AWE32; ensured `OSD -> Audio Card = Off` flushes audio output cleanly to zero.
-- **Continuous `VGA_DE` Across `SR01[5]` Screen Blanking**: Kept `VGA_DE` continuous in `mga2064w_scanout` while `SR01[5] = 1` blanks RGB to pure black, eliminating pre-splash torn/barcode frames during VESA VBE 2.0 (`INT 10h AX=4F02h`) framebuffer mode transitions.
-- **Safe OSD `Reset PC` (`status[0]`)**: Added dedicated soft-reset handling across `ddr3_burst_arb` (draining in-flight writes with masked byte enables and discarding stale pre-reset read beats), `audio_subsys` (resetting PnP/SB16/OPL3/EMU8000/GF1/mixer while keeping `aud_sdram_ctrl` and `boot2.rom` intact), `mpu401_game_lm78`, and `mga2064w_vga_dac` (`SR01[5] = 1` on reset) for instant screen blanking and immediate audio silence on reboot.
-- **Authentic PC Speaker POST Beep & Audible Gain**: Added a `100 ms` `~1 kHz` PIT Channel 2 Mode 3 POST beep to [`fw/build_seabios.sh`](../fw/build_seabios.sh), boosted the PC speaker output in `audio_out_resampler` by `4x` (`-12.0 dBFS`), and added 8254 Mode 3 `GATE2 = 0 -> OUT2 = 1` bit-bang compatibility.
-- **`Pentium-PC_GUS` AWE32-Probe Non-Hang & GF1 `0x24A`/`0x24F` Readback**: Added a `~39 kHz` bit-12 toggle responder on `0x0E22` when `LDN 2` (`EMU8000`) is inactive so DOS drivers probing for AWE32 on the GUS bitstream fail detection cleanly instead of hanging, and added `0x24A` timer index readback and `0x24F` bank guarding in `gus_gf1` for reliable `UltraProbe(0x240)` detection.
-- **`+28%–31%` P55C / x87 / BTB / L2 Performance Uplift**: Added single-uop `UROM_FPU_OP` fast-path decode, 16-bit/1-bit `M_NORM` normalization and `M_PREP` bypass in `p55c_fpu_mmx` (`3.53x` faster `FILD`), 16-byte fetch-line BTB lookup in `p55c_btb`, and aligned 4-beat critical-word-first fills in `l2_cache` (`+31.2%` Dhrystone DMIPS and `+28.1%` Quake 1.06 3D FPS at `80.0 MHz`), plus a split-quadword M10K relaunch fix in `p55c_l1d`.
+- **Retail Socket 7 Award Modular BIOS v4.51PG Compatibility (`boot0.rom`)**: Added `MC146818A` RTC `UIP` (`~2.228 ms` pre-rollover) timing, pre-seeded checksum-valid CMOS Setup defaults (`Quick POST`, L1/L2 cache enabled, `Boot Sequence = A,C`, dynamic `Floppy A:` presence sync) with warm-reset NVRAM persistence in `piix4_rtc_spd`, and relocated `PIIX4` southbridge functions to standard PCI `00:01.0..3` so unmodified retail 430TX Award v4.51PG boots cleanly out of the box and updates ESCD without manual CMOS setup.
+- **ISA PnP v1.0a `CTL0044` Auto-Configuration & Probe Hygiene**: Fixed `sb16_awe_pnp` and `audio_subsys` so Award Plug-and-Play BIOS cleanly enumerates and activates `Card-01: SB AWE32 PnP` (`A220 I5 D1 H5 P330 E620`) while keeping unmapped `0x0E20..0x0E23` clean during PnP port-conflict probes and keeping `EMU8000` probe teardown loops non-hanging on `Pentium-PC_GUS`.
+- **`82077AA` Single-`SIS` Reset Polling Fix**: Updated `fdc_82077aa` and `superio_w83977tf` so single-`SIS` BIOS floppy reset sequences (including Award v4.51PG floppy boot) complete cleanly on mounted `Floppy A:` `.img` disks.
+- **Stock No-Beep SeaBIOS Build**: Removed the synthetic `src/post.c` beep patch from [`fw/build_seabios.sh`](../fw/build_seabios.sh) so SeaBIOS builds keep stock upstream behavior while retaining the Virtual-8086 `INT 13h` PIO fallback fix (retaining authentic hardware PC speaker gain and 8254 Mode 3 `GATE2 = 0 -> OUT2 = 1` bit-bang compatibility in RTL for BIOSes and DOS software that drive PIT Channel 2 directly).
+- **Round-15 Carry-Over Fixes**: Retains `EMU8000` `PHASE_RELEASE`/`ENV_ENGINE_OFF` separation and sticky `HWCF1`/`HWCF2` readback, continuous `VGA_DE` across `SR01[5]` blanking (eliminating VBE mode-switch barcode frames), safe OSD `Reset PC` DDR3/audio/video draining, `Pentium-PC_GUS` `0x24A`/`0x24F` GF1 readback fixes, and the `+28%–31%` P55C/x87/BTB/L2 performance uplift.
 
 ---
 

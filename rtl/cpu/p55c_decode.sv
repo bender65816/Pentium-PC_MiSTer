@@ -127,6 +127,8 @@ module p55c_decode
     endfunction
 
     wire        peel_one_pfx = (iq_cnt_q >= 5'd1) && is_prefix_byte(win[0]) && (pfx_cnt_q < 4'd15);
+    wire        peel_two_pfx = (iq_cnt_q >= 5'd2) && is_prefix_byte(win[0]) && is_prefix_byte(win[1]) && (pfx_cnt_q <= 4'd13);
+    wire [3:0]  peel_amt_c   = peel_two_pfx ? 4'd2 : 4'd1;
     wire        s1_op32      = pfx_op_q ? ~default_32 : default_32;
     wire        s1_ad32      = pfx_ad_q ? ~default_32 : default_32;
 
@@ -407,13 +409,23 @@ module p55c_decode
     // 2-stage logarithmic byte shifters for push (0..10B left) and pop (1..11B right).
     logic [207:0] push_shifted_c;
     logic [207:0] pop_shifted_c;
+    logic         do_iq_push;
+    logic         pd_ready;
+    logic         btb_mismatch_c;
+    logic         simul_pop_ok_c;
+    logic         do_peel_c;
+    logic         do_emit_pop_c;
+    logic [3:0]   eff_pop_amt_c;
+    logic [4:0]   iq_dst_off_c;
 
     always_comb begin
         logic [127:0] r4, r1, pmask, pchunk;
         logic [207:0] l4, p4;
         logic [3:0]   pop_amt;
 
-        pop_amt = peel_one_pfx ? 4'd1 : cur_len;
+        pop_amt       = peel_one_pfx ? peel_amt_c : cur_len;
+        eff_pop_amt_c = (do_peel_c || do_emit_pop_c) ? pop_amt : 4'd0;
+        iq_dst_off_c  = iq_cnt_q - {1'b0, eff_pop_amt_c};
 
         case (iq_push_off[3:2])
             2'd0:    r4 = iq_push_data;
@@ -432,12 +444,12 @@ module p55c_decode
         end
         pchunk = r1 & pmask;
 
-        case (iq_cnt_q[3:2])
+        case (iq_dst_off_c[3:2])
             2'd0:    l4 = {80'd0, pchunk};
             2'd1:    l4 = {48'd0, pchunk, 32'd0};
             default: l4 = {16'd0, pchunk, 64'd0};
         endcase
-        case (iq_cnt_q[1:0])
+        case (iq_dst_off_c[1:0])
             2'd0:    push_shifted_c = l4;
             2'd1:    push_shifted_c = {l4[199:0], 8'd0};
             2'd2:    push_shifted_c = {l4[191:0], 16'd0};
@@ -495,8 +507,8 @@ module p55c_decode
 
     wire [31:0] s1_start_eip    = (pfx_cnt_q != 4'd0) ? pfx_start_eip_q : iq_eip_q;
     wire [31:0] s1_end_eip      = iq_eip_q + {28'd0, cur_len};
-    wire        do_iq_push      = iq_push_valid && iq_can_push;
-    wire        pd_ready        = !pd_skid_q.valid;
+    assign      do_iq_push      = iq_push_valid && iq_can_push;
+    assign      pd_ready        = !pd_skid_q.valid;
     wire [5:0]  iq_rem_with_pfx = {1'b0, iq_cnt_q} + {2'b00, pfx_cnt_q};
     wire [5:0]  iq_pre_budget_c = {1'b0, iq_cnt_q} - {1'b0, iq_pred_len_q};
     wire        btb_pre_ok_c    = bytes_ready &&
@@ -505,13 +517,19 @@ module p55c_decode
     wire        btb_exact_c     = bytes_ready &&
                                   (iq_rem_with_pfx == {1'b0, iq_pred_len_q}) &&
                                   (iq_cnt_q == {1'b0, cur_len});
-    wire        btb_mismatch_c  = iq_pred_t_q && !peel_one_pfx && !iq_pf_q && !iq_gp_q &&
+    assign      btb_mismatch_c  = iq_pred_t_q && !peel_one_pfx && !iq_pf_q && !iq_gp_q &&
                                   !btb_pre_ok_c && !btb_exact_c;
+    assign      simul_pop_ok_c  = !do_iq_push ||
+                                  ((iq_cnt_q != 5'd0) && !iq_pred_t_q && !iq_pf_q && !iq_gp_q &&
+                                   !iq_push_fault_pf && !iq_push_fault_gp);
+    assign      do_peel_c       = simul_pop_ok_c && pd_ready && !dec_btb_recover_q && peel_one_pfx;
+    assign      do_emit_pop_c   = simul_pop_ok_c && pd_ready && !dec_btb_recover_q && !peel_one_pfx &&
+                                  !btb_mismatch_c && bytes_ready;
 
     always_comb begin
-        d1a_emit_c            = !do_iq_push && pd_ready && !peel_one_pfx &&
+        d1a_emit_c            = pd_ready && !peel_one_pfx &&
                                 !btb_mismatch_c && !dec_btb_recover_q &&
-                                (bytes_ready || iq_pf_q || iq_gp_q);
+                                (do_emit_pop_c || (!do_iq_push && (iq_pf_q || iq_gp_q)));
         d1a_pkt_c             = '0;
         d1a_pkt_c.valid       = d1a_emit_c;
         d1a_pkt_c.eip         = s1_start_eip;
@@ -580,7 +598,56 @@ module p55c_decode
             end
             pd_q.valid <= d1_stall ? (pd_q.valid || d1a_emit_c) : (pd_skid_q.valid || d1a_emit_c);
 
-            if (do_iq_push) begin
+            // Prefix / instruction consume (can run simultaneously with non-faulting do_iq_push).
+            if (do_peel_c) begin
+                if (pfx_cnt_q == 4'd0) pfx_start_eip_q <= iq_eip_q;
+                pfx_cnt_q <= pfx_cnt_q + peel_amt_c;
+                if (win[0] == 8'hF0) pfx_lock_q <= 1'b1;
+                if ((win[0] == 8'hF2) || (win[0] == 8'hF3))
+                    pfx_rep_q <= win[0][0] ? 2'd2 : 2'd1;
+                if ((win[0] == 8'h26) || (win[0] == 8'h2E) || (win[0] == 8'h36) ||
+                    (win[0] == 8'h3E) || (win[0] == 8'h64) || (win[0] == 8'h65)) begin
+                    pfx_seg_en_q <= 1'b1;
+                    pfx_seg_q    <= win[0][6] ? (win[0][0] ? SEG_GS : SEG_FS) :
+                                    (win[0][4] ? (win[0][3] ? SEG_DS : SEG_SS) :
+                                                 (win[0][3] ? SEG_CS : SEG_ES));
+                end
+                if (win[0] == 8'h66) pfx_op_q <= 1'b1;
+                if (win[0] == 8'h67) pfx_ad_q <= 1'b1;
+                if (peel_two_pfx) begin
+                    if (win[1] == 8'hF0) pfx_lock_q <= 1'b1;
+                    if ((win[1] == 8'hF2) || (win[1] == 8'hF3))
+                        pfx_rep_q <= win[1][0] ? 2'd2 : 2'd1;
+                    if ((win[1] == 8'h26) || (win[1] == 8'h2E) || (win[1] == 8'h36) ||
+                        (win[1] == 8'h3E) || (win[1] == 8'h64) || (win[1] == 8'h65)) begin
+                        pfx_seg_en_q <= 1'b1;
+                        pfx_seg_q    <= win[1][6] ? (win[1][0] ? SEG_GS : SEG_FS) :
+                                        (win[1][4] ? (win[1][3] ? SEG_DS : SEG_SS) :
+                                                     (win[1][3] ? SEG_CS : SEG_ES));
+                    end
+                    if (win[1] == 8'h66) pfx_op_q <= 1'b1;
+                    if (win[1] == 8'h67) pfx_ad_q <= 1'b1;
+                end
+            end else if (do_emit_pop_c) begin
+                pfx_op_q     <= 1'b0;
+                pfx_ad_q     <= 1'b0;
+                pfx_seg_en_q <= 1'b0;
+                pfx_rep_q    <= 2'd0;
+                pfx_lock_q   <= 1'b0;
+                pfx_cnt_q    <= 4'd0;
+            end
+
+            if (do_iq_push && (do_peel_c || do_emit_pop_c)) begin
+                if (iq_push_pred_taken) begin
+                    iq_pred_t_q   <= 1'b1;
+                    iq_pred_len_q <= {1'b0, iq_push_br_len};
+                    iq_pred_tgt_q <= iq_push_pred_target;
+                end
+                iq_vec_q  <= pop_shifted_c | push_shifted_c;
+                iq_zero_q <= 1'b0;
+                iq_cnt_q  <= iq_dst_off_c + iq_push_len;
+                iq_eip_q  <= iq_eip_q + {28'd0, eff_pop_amt_c};
+            end else if (do_iq_push) begin
                 if (iq_push_fault_pf) begin
                     iq_pf_q       <= 1'b1;
                     iq_pf_err_q   <= iq_push_pf_err;
@@ -600,26 +667,21 @@ module p55c_decode
                     iq_zero_q <= 1'b0;
                     iq_cnt_q  <= iq_cnt_q + iq_push_len;
                 end
+            end else if (do_peel_c) begin
+                iq_vec_q <= pop_shifted_c;
+                iq_cnt_q <= iq_dst_off_c;
+                iq_eip_q <= iq_eip_q + {28'd0, peel_amt_c};
+            end else if (do_emit_pop_c) begin
+                iq_vec_q <= pop_shifted_c;
+                iq_cnt_q <= iq_dst_off_c;
+                if (iq_pred_t_q && btb_exact_c) begin
+                    iq_pred_t_q <= 1'b0;
+                    iq_eip_q    <= iq_pred_tgt_q;
+                end else begin
+                    iq_eip_q    <= s1_end_eip;
+                end
             end else if (pd_ready && !dec_btb_recover_q) begin
-                if (peel_one_pfx) begin
-                    if (pfx_cnt_q == 4'd0) pfx_start_eip_q <= iq_eip_q;
-                    pfx_cnt_q <= pfx_cnt_q + 4'd1;
-                    if (win[0] == 8'hF0) pfx_lock_q <= 1'b1;
-                    if ((win[0] == 8'hF2) || (win[0] == 8'hF3))
-                        pfx_rep_q <= win[0][0] ? 2'd2 : 2'd1;
-                    if ((win[0] == 8'h26) || (win[0] == 8'h2E) || (win[0] == 8'h36) ||
-                        (win[0] == 8'h3E) || (win[0] == 8'h64) || (win[0] == 8'h65)) begin
-                        pfx_seg_en_q <= 1'b1;
-                        pfx_seg_q    <= win[0][6] ? (win[0][0] ? SEG_GS : SEG_FS) :
-                                        (win[0][4] ? (win[0][3] ? SEG_DS : SEG_SS) :
-                                                     (win[0][3] ? SEG_CS : SEG_ES));
-                    end
-                    if (win[0] == 8'h66) pfx_op_q <= 1'b1;
-                    if (win[0] == 8'h67) pfx_ad_q <= 1'b1;
-                    iq_vec_q <= pop_shifted_c;
-                    iq_cnt_q <= iq_cnt_q - 5'd1;
-                    iq_eip_q <= iq_eip_q + 32'd1;
-                end else if (btb_mismatch_c) begin
+                if (btb_mismatch_c) begin
                     dec_btb_recover_q   <= 1'b1;
                     dec_btb_redir_eip_q <= s1_start_eip;
                     iq_zero_q           <= 1'b1;
@@ -632,21 +694,6 @@ module p55c_decode
                     pfx_lock_q          <= 1'b0;
                     pfx_cnt_q           <= 4'd0;
                     iq_eip_q            <= s1_start_eip;
-                end else if (bytes_ready) begin
-                    pfx_op_q     <= 1'b0;
-                    pfx_ad_q     <= 1'b0;
-                    pfx_seg_en_q <= 1'b0;
-                    pfx_rep_q    <= 2'd0;
-                    pfx_lock_q   <= 1'b0;
-                    pfx_cnt_q    <= 4'd0;
-                    iq_vec_q     <= pop_shifted_c;
-                    iq_cnt_q     <= iq_cnt_q - {1'b0, cur_len};
-                    if (iq_pred_t_q && btb_exact_c) begin
-                        iq_pred_t_q <= 1'b0;
-                        iq_eip_q    <= iq_pred_tgt_q;
-                    end else begin
-                        iq_eip_q    <= s1_end_eip;
-                    end
                 end else if (iq_pf_q || iq_gp_q) begin
                     iq_pf_q      <= 1'b0;
                     iq_gp_q      <= 1'b0;

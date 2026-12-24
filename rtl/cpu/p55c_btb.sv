@@ -19,6 +19,7 @@ module p55c_btb (
 
     // F1 lookup
     input  logic        lookup_en,
+    input  logic        f2_hold,
     input  logic [31:0] lookup_pc,
     input  logic        lookup_cs_d,
     input  logic        lookup_seq_fall,
@@ -170,14 +171,25 @@ module p55c_btb (
 
     wire [31:0] ras_rd_val  = (ras_wr_en_q && (ras_wr_idx_q == spec_ras_tos_q)) ? ras_wr_val_q : ras_ram[spec_ras_tos_q];
 
+    logic        f2_en_q;
+    logic [7:0]  f2_idx_q;
+    logic [19:0] f2_tag_q;
+    logic [3:0]  f2_off_q;
+    logic        f2_cs_d_q;
+    logic        f2_seq_fall_q;
+    logic [2:0]  f2_epoch_q;
+    logic [31:0] f2_ras_top_q;
+
+    wire [7:0]  btb_raddr_c   = f2_hold ? f2_idx_q : f1_idx;
+
     // Reset-free Simple Dual-Port M10Ks + 1-cycle deferred MLAB writes.
     always_ff @(posedge clk_cpu) begin
         if (btb_we0_c) btb_w0[btb_waddr_c] <= btb_wdata_c;
         if (btb_we1_c) btb_w1[btb_waddr_c] <= btb_wdata_c;
-        btb_r0_raw_q <= btb_w0[f1_idx];
-        btb_r1_raw_q <= btb_w1[f1_idx];
-        byp_w0_q     <= btb_we0_c && (btb_waddr_c == f1_idx);
-        byp_w1_q     <= btb_we1_c && (btb_waddr_c == f1_idx);
+        btb_r0_raw_q <= btb_w0[btb_raddr_c];
+        btb_r1_raw_q <= btb_w1[btb_raddr_c];
+        byp_w0_q     <= btb_we0_c && (btb_waddr_c == btb_raddr_c);
+        byp_w1_q     <= btb_we1_c && (btb_waddr_c == btb_raddr_c);
         byp_wdata_q  <= btb_wdata_c;
 
         if (dir_wr_en_q) dir_mlab[dir_wr_idx_q] <= dir_wr_val_q;
@@ -185,15 +197,6 @@ module p55c_btb (
 
         if (ras_wr_en_q) ras_ram[ras_wr_idx_q] <= ras_wr_val_q;
     end
-
-    // Pipeline F1 lookup metadata to F2A to align with M10K read outputs.
-    logic        f2_en_q;
-    logic [19:0] f2_tag_q;
-    logic [3:0]  f2_off_q;
-    logic        f2_cs_d_q;
-    logic        f2_seq_fall_q;
-    logic [2:0]  f2_epoch_q;
-    logic [31:0] f2_ras_top_q;
 
     wire [3:0] arch_ras_next_c = wb_ras_push ? (arch_ras_tos_q + 4'd1) :
                                  wb_ras_pop  ? (arch_ras_tos_q - 4'd1) : arch_ras_tos_q;
@@ -212,6 +215,7 @@ module p55c_btb (
             ras_bak_idx_q  <= 4'd0;
             ras_bak_val_q  <= 32'd0;
             f2_en_q        <= 1'b0;
+            f2_idx_q       <= 8'd0;
             f2_tag_q       <= 20'd0;
             f2_off_q       <= 4'd0;
             f2_cs_d_q      <= 1'b0;
@@ -276,9 +280,11 @@ module p55c_btb (
                     ras_wr_val_q   <= spec_call_ret_pc;
                 end else if (spec_ret_pop) begin
                     spec_ras_tos_q <= spec_ras_tos_q - 4'd1;
-                    ras_bak_en_q   <= 1'b1;
-                    ras_bak_idx_q  <= spec_ras_tos_q;
-                    ras_bak_val_q  <= f2_ras_top_q;
+                    if (!ras_bak_en_q || (spec_ras_tos_q >= ras_bak_idx_q)) begin
+                        ras_bak_en_q  <= 1'b1;
+                        ras_bak_idx_q <= spec_ras_tos_q;
+                        ras_bak_val_q <= f2_ras_top_q;
+                    end
                 end
             end
 
@@ -304,13 +310,18 @@ module p55c_btb (
                     epoch_q <= epoch_q + 3'd1;
                 end
             end else begin
-                f2_en_q       <= lookup_en && !wb_flush && !recover_ras_en;
-                f2_tag_q      <= lookup_pc[31:12];
-                f2_off_q      <= lookup_pc[3:0];
-                f2_cs_d_q     <= lookup_cs_d;
-                f2_seq_fall_q <= lookup_seq_fall;
-                f2_epoch_q    <= epoch_q;
-                f2_ras_top_q  <= ras_rd_val;
+                if (wb_flush || recover_ras_en) begin
+                    f2_en_q <= 1'b0;
+                end else if (!f2_hold) begin
+                    f2_en_q       <= lookup_en;
+                    f2_idx_q      <= f1_idx;
+                    f2_tag_q      <= lookup_pc[31:12];
+                    f2_off_q      <= lookup_pc[3:0];
+                    f2_cs_d_q     <= lookup_cs_d;
+                    f2_seq_fall_q <= lookup_seq_fall;
+                    f2_epoch_q    <= epoch_q;
+                    f2_ras_top_q  <= ras_rd_val;
+                end
 
                 if (clr_both_c || upd_do_wr_c) begin
                     dir_wr_en_q  <= 1'b1;

@@ -18,6 +18,9 @@ module mga2064w_vga_dac
     input  logic        disp_de_cpu,
     input  logic        disp_vsync_cpu,
 
+    input  logic        fast_3da_clr,
+    output logic [7:0]  fast_3da_rdata,
+
     input  logic        vga_io_valid,
     input  logic        vga_io_we,
     input  logic [6:0]  vga_io_port,
@@ -383,10 +386,11 @@ module mga2064w_vga_dac
         endcase
     end
 
-    assign vga_io_rdata = rd_mux_val;
-    assign dac_rdata    = rd_mux_val;
-    assign vga_io_ready = vga_io_we ? 1'b1 : (io_rd_pend_q && !io_rd_is_dac_q);
-    assign dac_ready    = dac_we    ? 1'b1 : (io_rd_pend_q &&  io_rd_is_dac_q);
+    assign vga_io_rdata   = rd_mux_val;
+    assign dac_rdata      = rd_mux_val;
+    assign vga_io_ready   = vga_io_we ? 1'b1 : (io_rd_pend_q && !io_rd_is_dac_q);
+    assign dac_ready      = dac_we    ? 1'b1 : (io_rd_pend_q &&  io_rd_is_dac_q);
+    assign fast_3da_rdata = {4'd0, disp_vsync_cpu, 2'b00, ~disp_de_cpu};
 
     // -------------------------------------------------------------------------
     // Register, TVP3026, DDC2B I2C & 10-bit PLL NCO Sequential Block
@@ -602,6 +606,7 @@ module mga2064w_vga_dac
             end
 
             if (pci_ce) begin
+                if (fast_3da_clr) attr_ff_q <= 1'b0;
                 if (io_rd_pend_q) begin
                     io_rd_pend_q <= 1'b0;
                 end else if (any_dac_valid) begin

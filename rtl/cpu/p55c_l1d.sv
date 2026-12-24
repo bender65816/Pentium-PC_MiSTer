@@ -187,6 +187,7 @@ module p55c_l1d
     logic [6:0]   evict_set_q;
     logic         fill_ken_n_q;
     logic         fill_aborted_q;
+    logic         uc_rdy_q;
     logic [63:0]  uc_rdata_q;
     logic         uc_is_io_q;
     logic [7:0]   uc_be_q;
@@ -536,7 +537,7 @@ module p55c_l1d
         m1_hit_vec[2] = meta_q[2] && (t2_q == m1_paddr[31:12]);
         m1_hit_vec[3] = meta_q[3] && (t3_q == m1_paddr[31:12]);
 
-        is_uc_rdy     = (st_q == D_UC_RDY);
+        is_uc_rdy     = uc_rdy_q;
         m1_cache_qual = m1_val_q && m1_tlb_ok && !m1_recheck_q && !m1_io_q && !m1_pcd &&
                         !(m1_paddr[31:17] == 15'h0005) && (st_q == D_IDLE);
         m1_uc_hit     = m1_val_q && m1_tlb_ok && is_uc_rdy &&
@@ -796,6 +797,7 @@ module p55c_l1d
             evict_set_q     <= 7'd0;
             fill_ken_n_q    <= 1'b1;
             fill_aborted_q  <= 1'b0;
+            uc_rdy_q        <= 1'b0;
             uc_rdata_q      <= 64'd0;
             uc_is_io_q      <= 1'b0;
             uc_be_q         <= 8'h00;
@@ -827,15 +829,17 @@ module p55c_l1d
             if (m1_flush) begin
                 m1_val_q     <= 1'b0;
                 m1_recheck_q <= 1'b0;
+                uc_rdy_q     <= 1'b0;
                 if (st_q != D_IDLE) fill_aborted_q <= 1'b1;
             end else if (!m1_hold && !(m1_val_q && m1_tlb_ok && !m1_hit)) begin
+                if (uc_rdy_q && m1_uc_hit) uc_rdy_q <= 1'b0;
                 m1_val_q     <= a1_rd_valid;
                 m1_recheck_q <= a1_rd_valid && (st_q != D_IDLE);
                 m1_set_q     <= a1_vaddr[11:5];
                 m1_qw_q      <= a1_vaddr[4:3];
                 m1_io_q      <= a1_is_io;
                 m1_lock_q    <= a1_lock;
-            end else if (st_q != D_IDLE && st_q != D_UC_RDY) begin
+            end else if (st_q != D_IDLE && !uc_rdy_q) begin
                 m1_recheck_q <= 1'b1;
             end else if (st_q == D_IDLE && m1_recheck_q) begin
                 m1_recheck_q <= 1'b0;
@@ -854,6 +858,7 @@ module p55c_l1d
 
                 D_IDLE: begin
                     beat_q      <= 2'd0;
+                    uc_rdy_q    <= 1'b0;
                     evict_tag_q <= sel_tag20(pick_victim(meta_q[3:0], meta_q[10:8]), t0_q, t1_q, t2_q, t3_q);
                     if (snoop_req.valid && !snp_done_q) begin
                         snp_addr_q <= snoop_req.addr;
@@ -880,7 +885,9 @@ module p55c_l1d
                     end else if (m1_val_q && m1_recheck_q) begin
                         st_q <= D_IDLE;
                     end else if (!sb_empty && (sb_full || m1_hold || l1i_req_valid || !(m1_val_q && m1_tlb_ok && m1_hit))) begin
-                        st_q <= sb_head_e.is_io ? D_SB_UC_WR : D_SB_RD_TAG;
+                        automatic logic sb0_bypass_tag = sb_head_e.is_io ||
+                            ((sb_head_e.paddr[31:28] != 4'h0) && (sb_head_e.paddr[31:17] != 15'h7F6D) && (sb_head_e.paddr[31:16] != 16'hFFFF));
+                        st_q <= sb0_bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
                     end else if (m1_val_q && m1_tlb_ok && !m1_hit && !m1_flush) begin
                         fill_aborted_q <= 1'b0;
                         cur_pa_q       <= m1_paddr;
@@ -949,11 +956,13 @@ module p55c_l1d
                         if (beat_q == 2'd0) begin
                             fill_ken_n_q <= host_rsp.ken_n;
                             uc_rdata_q   <= host_rsp.rdata;
+                            if (!fill_aborted_q && !m1_flush) uc_rdy_q <= 1'b1;
                         end
                         if (beat_q == 2'd3) begin
                             beat_q <= 2'd0;
                             if ((beat_q == 2'd0 ? host_rsp.ken_n : fill_ken_n_q)) begin
-                                st_q <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
+                                st_q <= (fill_aborted_q || m1_flush || (!uc_rdy_q && beat_q != 2'd0) ||
+                                         (uc_rdy_q && !m1_hold && m1_uc_hit)) ? D_IDLE : D_UC_RDY;
                             end else begin
                                 st_q <= D_FILL_WR;
                             end
@@ -966,7 +975,8 @@ module p55c_l1d
                 D_FILL_WR: begin
                     if (beat_q == 2'd3) begin
                         beat_q <= 2'd0;
-                        st_q   <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
+                        st_q   <= (fill_aborted_q || m1_flush || !uc_rdy_q ||
+                                   (uc_rdy_q && !m1_hold && m1_uc_hit)) ? D_IDLE : D_UC_RDY;
                     end else begin
                         beat_q <= beat_q + 2'd1;
                     end
@@ -976,7 +986,12 @@ module p55c_l1d
                     if (host_rsp.ready) begin
                         if (host_rsp.rvalid) begin
                             uc_rdata_q <= host_rsp.rdata;
-                            st_q       <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
+                            if (!fill_aborted_q && !m1_flush) begin
+                                uc_rdy_q <= 1'b1;
+                                st_q     <= D_UC_RDY;
+                            end else begin
+                                st_q <= D_IDLE;
+                            end
                         end else begin
                             st_q <= D_UC_RD_WT;
                         end
@@ -986,12 +1001,20 @@ module p55c_l1d
                 D_UC_RD_WT: begin
                     if (host_rsp.rvalid) begin
                         uc_rdata_q <= host_rsp.rdata;
-                        st_q       <= (fill_aborted_q || m1_flush) ? D_IDLE : D_UC_RDY;
+                        if (!fill_aborted_q && !m1_flush) begin
+                            uc_rdy_q <= 1'b1;
+                            st_q     <= D_UC_RDY;
+                        end else begin
+                            st_q <= D_IDLE;
+                        end
                     end
                 end
 
                 D_UC_RDY: begin
-                    st_q <= D_IDLE;
+                    if (!m1_hold || m1_flush || fill_aborted_q || !m1_val_q) begin
+                        uc_rdy_q <= 1'b0;
+                        st_q     <= D_IDLE;
+                    end
                 end
 
                 D_SB_RD_TAG: begin
@@ -1011,10 +1034,24 @@ module p55c_l1d
 
                 D_SB_WR_HIT: begin
                     sb_entry_t e;
-                    e = sb_head_e;
+                    logic      can_chain, sb1_cache_ok, sb1_bypass_tag;
+                    e              = sb_head_e;
+                    can_chain      = (sb_cnt_q == 2'd2) && !(snoop_req.valid && !snp_done_q) &&
+                                     !spec_req_valid && !ptw_req_valid && !a1_rd_valid && !m1_val_q && !l1i_req_valid;
+                    sb1_cache_ok   = !sb_q[1].is_io && !sb_q[1].uncached && !sb_q[1].lock &&
+                                     !cache_disable && (sb_q[1].paddr[31:17] != 15'h0005);
+                    sb1_bypass_tag = sb_q[1].is_io ||
+                                     ((sb_q[1].paddr[31:28] != 4'h0) && (sb_q[1].paddr[31:17] != 15'h7F6D) && (sb_q[1].paddr[31:16] != 16'hFFFF));
                     if (e.is_io || e.uncached || e.lock || cache_disable ||
                         (e.paddr[31:17] == 15'h0005)) begin
                         st_q <= D_SB_UC_WR;
+                    end else if (can_chain && sb1_cache_ok && (sb_q[1].paddr[31:5] == e.paddr[31:5])) begin
+                        cur_meta_q <= {plru_upd(cur_meta_q[10:8], cur_way_q),
+                                       cur_meta_q[7:4] | cur_way_mask,
+                                       cur_meta_q[3:0]};
+                        st_q       <= D_SB_WR_HIT;
+                    end else if (can_chain) begin
+                        st_q <= sb1_bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
                     end else begin
                         st_q <= D_IDLE;
                     end
@@ -1022,7 +1059,12 @@ module p55c_l1d
 
                 D_SB_UC_WR: begin
                     if (host_rsp.ready) begin
-                        st_q <= D_IDLE;
+                        automatic logic can_chain = (sb_cnt_q == 2'd2) && !(snoop_req.valid && !snp_done_q) &&
+                                                    !spec_req_valid && !ptw_req_valid && !a1_rd_valid && !m1_val_q && !l1i_req_valid;
+                        automatic logic sb1_bypass_tag = sb_q[1].is_io ||
+                                                    ((sb_q[1].paddr[31:28] != 4'h0) && (sb_q[1].paddr[31:17] != 15'h7F6D) && (sb_q[1].paddr[31:16] != 16'hFFFF));
+                        if (can_chain) st_q <= sb1_bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
+                        else           st_q <= D_IDLE;
                     end
                 end
 

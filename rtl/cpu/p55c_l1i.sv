@@ -94,6 +94,8 @@ module p55c_l1i (
     logic         fill_rvalid_q;
     logic [63:0]  fill_rdata_q;
     logic         fill_rken_n_q;
+    logic         early_rdy_q;
+    logic         early_done_q;
 
     assign f1_busy = (fill_st_q != IF_IDLE) || inv_all || inv_pend_q;
 
@@ -147,7 +149,8 @@ module p55c_l1i (
         if (fbuf_we_lo) fill_buf_lo[fbuf_widx] <= fill_rdata_q;
         if (fbuf_we_hi) fill_buf_hi[fbuf_widx] <= fill_rdata_q;
         fbuf_lo_q <= fill_buf_lo[fbuf_ridx];
-        fbuf_hi_q <= fill_buf_hi[fbuf_ridx];
+        fbuf_hi_q <= ((fill_st_q == IF_WAIT) && fill_rvalid_q && (fill_beat_q == 2'd1)) ?
+                     fill_rdata_q : fill_buf_hi[fbuf_ridx];
     end
 
     logic [7:0]   d_addr;
@@ -277,7 +280,7 @@ module p55c_l1i (
                      (|hit_vec) && (fill_st_q == IF_IDLE) && !inv_all && !inv_pend_q &&
                      !(snp_d1_q && (snp_line_d1_q == {f2_paddr[31:12], f2_set_q}));
         uc_hit     = f2_val_q && !f2_cancel && !fill_inv_q && !snp_fill_hit &&
-                     !inv_all && !inv_pend_q && (fill_st_q == IF_UC_RDY);
+                     !inv_all && !inv_pend_q && ((fill_st_q == IF_UC_RDY) || early_rdy_q);
 
         if (hit_vec[0])      hit_way = 2'd0;
         else if (hit_vec[1]) hit_way = 2'd1;
@@ -320,6 +323,8 @@ module p55c_l1i (
             fill_inv_q     <= 1'b0;
             inv_pend_q     <= 1'b0;
             fill_rvalid_q  <= 1'b0;
+            early_rdy_q    <= 1'b0;
+            early_done_q   <= 1'b0;
             f2_val_q       <= 1'b0;
             f2_set_q       <= 7'd0;
             f2_half_q      <= 1'b0;
@@ -339,6 +344,8 @@ module p55c_l1i (
             byp_tb_q        <= (ta_addr == tb_addr) ? ta_we : 4'b0000;
             byp_tdata_q     <= ta_wdata;
             fill_rvalid_q   <= fill_rsp_rvalid;
+            early_rdy_q     <= 1'b0;
+            if (early_rdy_q && uc_hit && !f2_flush) early_done_q <= 1'b1;
             snp_d1_q        <= snoop_inv_valid;
             snp_smc_d1_q    <= snoop_is_smc;
             snp_line_d1_q   <= snoop_inv_line;
@@ -372,7 +379,8 @@ module p55c_l1i (
                 end
 
                 IF_IDLE: begin
-                    fill_inv_q <= 1'b0;
+                    fill_inv_q   <= 1'b0;
+                    early_done_q <= 1'b0;
                     if (inv_all || inv_pend_q) begin
                         inv_pend_q  <= 1'b0;
                         sweep_cnt_q <= 7'd0;
@@ -400,13 +408,16 @@ module p55c_l1i (
                         if (fill_beat_q == 2'd0) begin
                             fill_ken_n_q <= fill_rken_n_q;
                         end
+                        if ((fill_beat_q == 2'd1) && !fill_inv_q && !snp_fill_hit &&
+                            !inv_all && !inv_pend_q && f2_val_q && !f2_flush && !f2_cancel) begin
+                            early_rdy_q <= 1'b1;
+                        end
                         if (fill_beat_q == 2'd3) begin
-                            if (fill_inv_q || snp_fill_hit || inv_all || inv_pend_q || !f2_val_q || f2_flush) begin
+                            if (fill_inv_q || snp_fill_hit || inv_all || inv_pend_q) begin
                                 fill_inv_q <= 1'b0;
                                 fill_st_q  <= IF_IDLE;
-                            end else if (cache_disable || fill_pcd_q ||
-                                         (fill_beat_q == 2'd0 ? fill_rken_n_q : fill_ken_n_q)) begin
-                                fill_st_q <= IF_UC_RDY;
+                            end else if (cache_disable || fill_pcd_q || fill_ken_n_q) begin
+                                fill_st_q <= (early_done_q || !f2_val_q || f2_flush) ? IF_IDLE : IF_UC_RDY;
                             end else begin
                                 fill_st_q <= IF_WR0;
                             end
@@ -422,7 +433,8 @@ module p55c_l1i (
 
                 IF_WR1: begin
                     if (!snp_wr_hit) begin
-                        if (fill_inv_q || snp_fill_hit || inv_all || inv_pend_q || !f2_val_q || f2_flush) begin
+                        if (fill_inv_q || snp_fill_hit || inv_all || inv_pend_q ||
+                            early_done_q || !f2_val_q || f2_flush) begin
                             fill_inv_q <= 1'b0;
                             fill_st_q  <= IF_IDLE;
                         end else begin

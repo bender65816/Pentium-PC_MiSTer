@@ -525,6 +525,11 @@ module fdc_82077aa
                             cmd_mt_q    <= io_wdata[7];
                             phase_len_q <= op_clen_w;
                             phase_idx_q <= 4'd1;
+                            if (io_wdata[4:0] != 5'h08) begin
+                                pend_int_q <= pend_int_q & ~pend_rst_q;
+                                pend_rst_q <= 4'b0000;
+                                irq_q      <= |(pend_int_q & ~pend_rst_q);
+                            end
                             if (op_clen_w == 4'd1) begin
                                 phase_idx_q <= 4'd0;
                                 res_mode_q  <= 2'd1;

@@ -660,6 +660,12 @@ int main(int argc, char** argv) {
 
     tb.io_write8(0x279, 0x03); tb.io_write8(0xA79, 0x01);
     tb.io_write8(0x279, 0x04);
+    uint8_t wake_hdr[9] = {};
+    for (int i = 0; i < 9; ++i) wake_hdr[i] = tb.io_read8(0x20B);
+    CHECK(wake_hdr[0] == 0x0E && wake_hdr[1] == 0x8C && wake_hdr[2] == 0x00 &&
+          wake_hdr[3] == 0x44 && wake_hdr[8] == 0x2C,
+          "PnP Wake[1] must rewind Resource Data to 9-byte Serial ID header (got %02X %02X %02X %02X .. %02X)",
+          wake_hdr[0], wake_hdr[1], wake_hdr[2], wake_hdr[3], wake_hdr[8]);
     std::vector<uint8_t> res_bytes;
     uint8_t res_sum = 0;
     while (res_bytes.size() < 128) {
@@ -673,9 +679,11 @@ int main(int argc, char** argv) {
             break;
         }
     }
-    CHECK(res_bytes.size() == 95 && res_bytes[0] == 0x0A && res_bytes[93] == 0x79,
+    CHECK(res_bytes.size() == 109 && res_bytes[0] == 0x0A && res_bytes[107] == 0x79,
           "PnP Resource Data stream length/end-tag mismatch (len=%zu)", res_bytes.size());
     CHECK(res_sum == 0x00, "PnP Resource Data End-Tag checksum sum != 0x00 (got 0x%02X)", res_sum);
+    CHECK(tb.dut->mpu_io_en == 1 && tb.dut->mpu_io_base == 0x198,
+          "PnP default MPU-401 decode expected en=1 base=0x198 (0x330)");
 
     // Verify LDN 1 (CTL7001, 0 I/O descriptors) returns 0x00 on 0x60..0x65 and LDN 0/2 return defaults
     tb.io_write8(0x279, 0x07); tb.io_write8(0xA79, 0x01);

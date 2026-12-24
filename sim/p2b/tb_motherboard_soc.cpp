@@ -1092,18 +1092,18 @@ int main(int argc, char** argv) {
     }
     env.check(pci_found == 7, "T2: Bus 0 scan discovered exactly 7 PCI functions");
     env.check(env.pci_cfg_rd32(0, 0, 0x00) == 0x71008086u, "T2: 00:00.0 = 8086:7100 (430TX)");
-    env.check(env.pci_cfg_rd32(7, 0, 0x00) == 0x71108086u, "T2: 00:07.0 = 8086:7110 (PIIX4 ISA)");
-    env.check(env.pci_cfg_rd32(7, 1, 0x00) == 0x71118086u, "T2: 00:07.1 = 8086:7111 (PIIX4 IDE)");
-    env.check(env.pci_cfg_rd32(7, 2, 0x00) == 0x71128086u, "T2: 00:07.2 = 8086:7112 (PIIX4 USB)");
-    env.check(env.pci_cfg_rd32(7, 3, 0x00) == 0x71138086u, "T2: 00:07.3 = 8086:7113 (PIIX4 ACPI)");
+    env.check(env.pci_cfg_rd32(1, 0, 0x00) == 0x71108086u, "T2: 00:01.0 = 8086:7110 (PIIX4 ISA)");
+    env.check(env.pci_cfg_rd32(1, 1, 0x00) == 0x71118086u, "T2: 00:01.1 = 8086:7111 (PIIX4 IDE)");
+    env.check(env.pci_cfg_rd32(1, 2, 0x00) == 0x71128086u, "T2: 00:01.2 = 8086:7112 (PIIX4 USB)");
+    env.check(env.pci_cfg_rd32(1, 3, 0x00) == 0x71138086u, "T2: 00:01.3 = 8086:7113 (PIIX4 ACPI)");
     env.check(env.pci_cfg_rd32(9, 0, 0x00) == 0x0519102Bu, "T2: 00:09.0 = 102B:0519 (MGA-2064W)");
     env.check(env.pci_cfg_rd32(11, 0, 0x00) == 0x802910ECu, "T2: 00:0B.0 = 10EC:8029 (RTL8029AS)");
     env.check((env.pci_cfg_rd32(11, 0, 0x08) >> 8) == 0x020000u, "T2: RTL8029AS Class = 0x020000, Rev = 0x00");
     env.check(((env.pci_cfg_rd32(11, 0, 0x3C) >> 8) & 0xFFu) == 0x02u, "T2: RTL8029AS INTERRUPT_PIN = 0x02 (INTB#)");
 
     // Program PIIX4 Fn1 BAR4 (0xF000), Matrox BAR0/BAR1/ROMBASE, RTL8029AS BAR0/BAR1
-    env.pci_cfg_wr32(7, 1, 0x20, 0x0000F001u);
-    env.pci_cfg_wr8(7, 1, 0x04, 0x05u); // IOSE + BME
+    env.pci_cfg_wr32(1, 1, 0x20, 0x0000F001u);
+    env.pci_cfg_wr8(1, 1, 0x04, 0x05u); // IOSE + BME
 
     env.pci_cfg_wr32(9, 0, 0x10, 0xE0000000u); // MGABASE1
     env.pci_cfg_wr32(9, 0, 0x14, 0xE1000000u); // MGABASE2
@@ -1525,8 +1525,8 @@ int main(int argc, char** argv) {
               prom8[14] == 0x57u && prom8[15] == 0x57u && ((env.nic_r8(0x07) & 0x40u) != 0),
               "T6b: NE2000 PROM 8-bit RDMA w/ DCR.WTS=1 steps by 2 (undoubled MAC + 0x5757 + ISR.RDC)");
 
-    // 6c) Route PIIX4 PIRQD# (00:07.0 reg 0x63) -> IRQ10 (level-triggered in ELCR2 0x4D1 bit 2)
-    env.pci_cfg_wr8(7, 0, 0x63, 0x0Au); // PIRQD# -> IRQ10
+    // 6c) Route PIIX4 PIRQD# (00:01.0 reg 0x63) -> IRQ10 (level-triggered in ELCR2 0x4D1 bit 2)
+    env.pci_cfg_wr8(1, 0, 0x63, 0x0Au); // PIRQD# -> IRQ10
     env.io_outb(0x4D1, 0x04u);          // IRQ10 level-triggered
 
     // Configure RTL8029AS ring (PSTART=0x46, PSTOP=0x80, BNRY=0x46, CURR=0x47), IMR=PRX|PTX

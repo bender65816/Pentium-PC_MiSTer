@@ -57,6 +57,8 @@ module p1d_syn_top
         .fdd_blk_i     (fdd_blk_i),
         .fdd_blk_o     (fdd_blk_o),
         .awe_mfben     (awe_mfben),
+        .mpu_io_en     (in_sr_q[0]),
+        .mpu_io_base   (in_sr_q[11:1]),
         .ps2_key       (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),

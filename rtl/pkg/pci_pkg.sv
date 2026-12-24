@@ -17,10 +17,10 @@ package pci_pkg;
 
     // PCI Bus 0 BDF constants: {bus[7:0], dev[4:0], fn[2:0]}
     localparam logic [15:0] PCI_BDF_430TX   = 16'h0000; // 00:00.0
-    localparam logic [15:0] PCI_BDF_PIIX4_0 = 16'h0038; // 00:07.0 PCI-ISA
-    localparam logic [15:0] PCI_BDF_PIIX4_1 = 16'h0039; // 00:07.1 IDE
-    localparam logic [15:0] PCI_BDF_PIIX4_2 = 16'h003A; // 00:07.2 USB
-    localparam logic [15:0] PCI_BDF_PIIX4_3 = 16'h003B; // 00:07.3 ACPI/SMBus
+    localparam logic [15:0] PCI_BDF_PIIX4_0 = 16'h0008; // 00:01.0 PCI-ISA
+    localparam logic [15:0] PCI_BDF_PIIX4_1 = 16'h0009; // 00:01.1 IDE
+    localparam logic [15:0] PCI_BDF_PIIX4_2 = 16'h000A; // 00:01.2 USB
+    localparam logic [15:0] PCI_BDF_PIIX4_3 = 16'h000B; // 00:01.3 ACPI/SMBus
     localparam logic [15:0] PCI_BDF_MATROX  = 16'h0048; // 00:09.0 MGA-2064W
     localparam logic [15:0] PCI_BDF_RTL8029 = 16'h0058; // 00:0B.0 RTL8029AS
 

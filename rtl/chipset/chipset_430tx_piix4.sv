@@ -14,6 +14,7 @@ module chipset_430tx_piix4
     input  logic             pci_ce,
     input  logic             rst,
     input  logic             por_rst,
+    input  logic             fdd0_present,
     input  logic [1:0]       cfg_cpu_freq,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,   // 0=256MB, 1=128MB, 2=64MB, 3=32MB, 4=16MB
@@ -49,10 +50,10 @@ module chipset_430tx_piix4
     //    Initialized by 1024-cycle cold-reset sweep; serves all 5 internal BDFs
     //    directly from M10K so zero large combinational config read muxes exist.
     //    0x000..0x0FF: 430TX 00:00.0 (256B)
-    //    0x100..0x1FF: PIIX4 Fn0 00:07.0 (256B)
-    //    0x200..0x27F: PIIX4 Fn1 00:07.1 (128B)
-    //    0x280..0x2FF: PIIX4 Fn2 00:07.2 (128B)
-    //    0x300..0x3FF: PIIX4 Fn3 00:07.3 (256B)
+    //    0x100..0x1FF: PIIX4 Fn0 00:01.0 (256B)
+    //    0x200..0x27F: PIIX4 Fn1 00:01.1 (128B)
+    //    0x280..0x2FF: PIIX4 Fn2 00:01.2 (128B)
+    //    0x300..0x3FF: PIIX4 Fn3 00:01.3 (256B)
     // -------------------------------------------------------------------------
     (* ramstyle = "M10K" *) logic [7:0] pci_cfg_ram [0:1023];
     logic [9:0] cfg_ram_addr;
@@ -300,6 +301,8 @@ module chipset_430tx_piix4
     piix4_rtc_spd u_rtc_spd (
         .clk_cpu      (clk_cpu),
         .rst          (rst),
+        .por_rst      (por_rst),
+        .fdd0_present (fdd0_present),
         .cfg_ram_sz   (cfg_ram_sz),
         .hps_rtc      (hps_rtc),
         .pit_tick     (pit_tick),
@@ -996,8 +999,14 @@ module chipset_430tx_piix4
             inta_req         <= 1'b0;
         end else begin
             inta_req <= 1'b0;
-            if (cpurst_cnt_q != 4'd0)    cpurst_cnt_q    <= cpurst_cnt_q - 4'd1;
-            if (soft_init_cnt_q != 4'd0) soft_init_cnt_q <= soft_init_cnt_q - 4'd1;
+            if (cpurst_cnt_q != 4'd0) begin
+                cpurst_cnt_q <= cpurst_cnt_q - 4'd1;
+                if (cpurst_cnt_q == 4'd1) rc_0cf9_q[2] <= 1'b0;
+            end
+            if (soft_init_cnt_q != 4'd0) begin
+                soft_init_cnt_q <= soft_init_cnt_q - 4'd1;
+                if (soft_init_cnt_q == 4'd1) rc_0cf9_q[2] <= 1'b0;
+            end
 
             if (cfg_sweep_q) begin
                 if (cfg_sweep_idx_q == 10'd1023) cfg_sweep_q <= 1'b0;

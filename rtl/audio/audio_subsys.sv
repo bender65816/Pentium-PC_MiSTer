@@ -26,6 +26,8 @@ module audio_subsys
     input  aud_ioctl_rom_t ioctl_rom,
     output logic           ioctl_wait,
     output logic           awe_mfben,
+    output logic           mpu_io_en,
+    output logic [10:0]    mpu_io_base,
     output aud_pcm_t       pcm_out,
     output logic           sdram_cke,
     output logic [12:0]    sdram_a,
@@ -145,7 +147,7 @@ module audio_subsys
     logic        pnp_claim;
     logic [7:0]  pnp_rdata;
     logic        pnp_ldn0_active, pnp_ldn2_active;
-    logic [15:0] pnp_sb_base, pnp_opl_base, emu_base0, emu_base1, emu_base2;
+    logic [15:0] pnp_sb_base, pnp_mpu_base, pnp_opl_base, emu_base0, emu_base1, emu_base2;
     logic [3:0]  pnp_irq;
     logic [2:0]  pnp_dma8, pnp_dma16;
     logic        pnp_irq_ovr, pnp_dma8_ovr, pnp_dma16_ovr;
@@ -166,6 +168,7 @@ module audio_subsys
                 .rdata         (pnp_rdata),
                 .ldn0_active   (pnp_ldn0_active),
                 .sb_base       (pnp_sb_base),
+                .mpu_base      (pnp_mpu_base),
                 .opl_base      (pnp_opl_base),
                 .pnp_irq       (pnp_irq),
                 .pnp_irq_ovr   (pnp_irq_ovr),
@@ -183,6 +186,7 @@ module audio_subsys
             assign pnp_rdata       = 8'h00;
             assign pnp_ldn0_active = 1'b0;
             assign pnp_sb_base     = 16'h0220;
+            assign pnp_mpu_base    = 16'h0330;
             assign pnp_opl_base    = 16'h0388;
             assign pnp_irq         = 4'd5;
             assign pnp_irq_ovr     = 1'b0;
@@ -201,6 +205,8 @@ module audio_subsys
     wire        ldn2_active = en_emu_cpu && pnp_ldn2_active;
     wire [15:0] sb_base     = en_emu_cpu ? pnp_sb_base  : 16'h0220;
     wire [15:0] opl_base    = en_emu_cpu ? pnp_opl_base : 16'h0388;
+    assign      mpu_io_en   = ldn0_active;
+    assign      mpu_io_base = en_emu_cpu ? pnp_mpu_base[11:1] : 11'h198;
 
     logic [15:0] emu_b0_r_q, emu_b0_p2_q;
     logic [15:0] emu_b1_r_q, emu_b1_p2_q;
@@ -224,10 +230,10 @@ module audio_subsys
     end
 
     // Non-AWE32 ~39 kHz bit-12 sample-tick responder on port 0x0E22 (emu_base2+2) when
-    // EMU8000 is inactive so bounded-less WC-tick teardown loops exit cleanly in <30 us
-    // while leaving 0x0E20 unmapped (0xFFFF) so AWE32 presence probes reject cleanly.
+    // EMU8000 mode is disabled so bounded-less WC-tick teardown loops exit cleanly in <30 us
+    // while leaving 0x0E20..0x0E23 unmapped during PnP BIOS port-conflict probes.
     wire e22_stub_rd = !isa_req.aen && isa_req.ior && !pnp_claim &&
-                       !ldn2_active && (isa_req.addr[15:0] == emu_b2_p2_q);
+                       !en_emu_cpu && (isa_req.addr[15:0] == emu_b2_p2_q);
 
     // ------------------------------------------------------------------------
     // ISA Address Decode (clk_cpu domain) -> Target Selection

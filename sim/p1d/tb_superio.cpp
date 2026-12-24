@@ -607,6 +607,20 @@ void test_fdc_82077aa(TestBench& sim) {
     }
     check_eq("FDC IRQ6 cleared after 4 SIS", (sim.dut.isa_irq >> 6) & 1, 0);
 
+    // Award 4.51PG reset pattern: pulse DOR reset, issue only ONE SIS (0x08 -> 0xC0),
+    // then immediately issue SPECIFY (0x03); verify unserviced reset-polling slots
+    // cancel cleanly so subsequent RECALIBRATE generates a fresh 0->1 IRQ6 edge.
+    sim.isa_outb(0x3F2, 0x08);
+    sim.tick_pci(2);
+    sim.isa_outb(0x3F2, 0x1C);
+    sim.tick_pci(2);
+    check_eq("FDC Award DOR reset asserts IRQ6", (sim.dut.isa_irq >> 6) & 1, 1);
+    sim.fdc_send_cmd({0x08});
+    check_eq("FDC Award single SIS ST0 == 0xC0", sim.fdc_read_result(2)[0], 0xC0);
+    sim.fdc_send_cmd({0x03, 0xDF, 0x02});
+    sim.tick_pci(2);
+    check_eq("FDC IRQ6 deasserts on non-SIS command after 1x SIS", (sim.dut.isa_irq >> 6) & 1, 0);
+
     // VERSION -> 0x90, CONFIGURE, LOCK, DUMPREG.
     sim.fdc_send_cmd({0x10});
     check_eq("FDC VERSION == 0x90", sim.fdc_read_result(1)[0], 0x90);

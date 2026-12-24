@@ -305,6 +305,7 @@ struct FullSystemSim {
     } fdd_svc, ide0_svc, ide2_svc;
 
     uint64_t cyc           = 0;
+    uint32_t aud24_acc     = 0;
     bool     trace_en      = false;
     bool     capturing_vga = false;
     uint8_t  ps2_tog_bit   = 0;
@@ -328,6 +329,22 @@ struct FullSystemSim {
     uint8_t  last_exc_vec     = 0;
     uint32_t last_exc_eip     = 0;
 
+    // PC speaker & 48 kHz audio_out_resampler telemetry
+    bool     prev_spkr           = false;
+    uint64_t spkr_rise_cnt       = 0;
+    uint64_t spkr_fall_cnt       = 0;
+    uint64_t first_spkr_rise_cyc = 0;
+    uint64_t last_spkr_rise_cyc  = 0;
+    uint64_t last_spkr_fall_cyc  = 0;
+    uint64_t sum_spkr_period_cyc = 0;
+    uint64_t spkr_period_samples = 0;
+    int16_t  aud_min_l           = 0;
+    int16_t  aud_max_l           = 0;
+    int16_t  aud_min_r           = 0;
+    int16_t  aud_max_r           = 0;
+    int16_t  prev_aud_l          = 0;
+    uint64_t aud_zero_crossings  = 0;
+
     // Recent PC ring buffer for hang/fault backtrace
     static constexpr size_t PC_HIST = 64;
     uint32_t pc_ring[PC_HIST] = {};
@@ -346,7 +363,7 @@ struct FullSystemSim {
     }
 
     void init_pins() {
-        dut.clk_cpu = 0; dut.clk_aud = 0; dut.clk_sdram = 0; dut.clk_vga = 0;
+        dut.clk_cpu = 0; dut.clk_aud = 0; dut.clk_audio = 0; dut.clk_sdram = 0; dut.clk_vga = 0;
         dut.rst          = 1;
         dut.pc_rst       = 1;
         dut.por_rst      = 1;
@@ -476,6 +493,15 @@ struct FullSystemSim {
         bool slow_periph = capturing_vga || dut.rst || dut.pc_rst || dut.rom_download || dut.aud_rom_download || ((cyc & 7ULL) == 0);
         bool aud_en      = slow_periph && (dut.rst || dut.pc_rst || (((cyc >> 3) & 1ULL) == 0));
 
+        // Exact 24.576 MHz CLK_AUDIO relative to 80.000 MHz clk_cpu (0 extra evals)
+        aud24_acc += 24576u;
+        bool aud24_en = (dut.rst != 0) || (dut.pc_rst != 0);
+        if (aud24_acc >= 80000u) {
+            aud24_acc -= 80000u;
+            aud24_en = true;
+        }
+        bool aud_samp_ev = aud24_en && (dut.aud_sample_tick != 0);
+
         bool     req_v   = (dut.ddr3_valid != 0);
         bool     req_we  = (dut.ddr3_we != 0);
         uint32_t req_a   = dut.ddr3_addr;
@@ -502,6 +528,7 @@ struct FullSystemSim {
 
         // Rising edge of synchronous sim clocks
         dut.clk_cpu = 1;
+        if (aud24_en) dut.clk_audio = 1;
         if (slow_periph) {
             dut.clk_vga   = 1;
             dut.clk_sdram = 1;
@@ -531,6 +558,41 @@ struct FullSystemSim {
             exc_count++;
             last_exc_vec = dut.dbg_exc_vec;
             last_exc_eip = pc;
+        }
+
+        if (trace_en) {
+            bool spkr = (dut.pc_spkr_out != 0);
+            if (spkr != prev_spkr) {
+                if (spkr) {
+                    if (spkr_rise_cnt == 0) {
+                        first_spkr_rise_cyc = cyc;
+                    } else {
+                        uint64_t per = cyc - last_spkr_rise_cyc;
+                        if (per >= 4000ULL && per <= 400000ULL) {
+                            sum_spkr_period_cyc += per;
+                            spkr_period_samples++;
+                        }
+                    }
+                    last_spkr_rise_cyc = cyc;
+                    spkr_rise_cnt++;
+                } else {
+                    last_spkr_fall_cyc = cyc;
+                    spkr_fall_cnt++;
+                }
+                prev_spkr = spkr;
+            }
+            if (aud_samp_ev) {
+                int16_t al = int16_t(dut.audio_l);
+                int16_t ar = int16_t(dut.audio_r);
+                if (al < aud_min_l) aud_min_l = al;
+                if (al > aud_max_l) aud_max_l = al;
+                if (ar < aud_min_r) aud_min_r = ar;
+                if (ar > aud_max_r) aud_max_r = ar;
+                if ((prev_aud_l < 0 && al >= 0) || (prev_aud_l >= 0 && al < 0)) {
+                    aud_zero_crossings++;
+                }
+                prev_aud_l = al;
+            }
         }
 
         if (trace_en && dut.port80_post != last_post80) {
@@ -564,6 +626,7 @@ struct FullSystemSim {
 
         // Falling edge
         dut.clk_cpu = 0;
+        if (aud24_en) dut.clk_audio = 0;
         if (slow_periph) {
             dut.clk_vga    = 0;
             dut.clk_sdram  = 0;
@@ -653,6 +716,12 @@ struct FullSystemSim {
         saw_reset_vec = saw_pam_unlock = saw_smm_enter = saw_smbase_reloc = false;
         saw_smm_rsm = saw_vga_optrom = saw_int19_7c00 = saw_prot_mode = false;
         exc_count = 0;
+        prev_spkr = false;
+        spkr_rise_cnt = spkr_fall_cnt = 0;
+        first_spkr_rise_cyc = last_spkr_rise_cyc = last_spkr_fall_cyc = 0;
+        sum_spkr_period_cyc = spkr_period_samples = 0;
+        aud_min_l = aud_max_l = aud_min_r = aud_max_r = prev_aud_l = 0;
+        aud_zero_crossings = 0;
 
         init_pins();
         dut.cfg_id_440fx = id_440fx ? 1 : 0;
@@ -773,15 +842,21 @@ struct FullSystemSim {
         saw_reset_vec = saw_pam_unlock = saw_smm_enter = saw_smbase_reloc = false;
         saw_smm_rsm = saw_vga_optrom = saw_int19_7c00 = saw_prot_mode = false;
         exc_count = 0;
+        prev_spkr = false;
+        spkr_rise_cnt = spkr_fall_cnt = 0;
+        first_spkr_rise_cyc = last_spkr_rise_cyc = last_spkr_fall_cyc = 0;
+        sum_spkr_period_cyc = spkr_period_samples = 0;
+        aud_min_l = aud_max_l = aud_min_r = aud_max_r = prev_aud_l = 0;
+        aud_zero_crossings = 0;
     }
 
-    void send_ps2_key(uint8_t set2_scancode) {
+    void send_ps2_key(uint8_t set2_scancode, int hold_cycs = 4000, int gap_cycs = 4000) {
         ps2_tog_bit ^= 1u;
         dut.ps2_key = uint16_t((uint16_t(ps2_tog_bit) << 10) | (1u << 9) | set2_scancode);
-        for (int i = 0; i < 4000; ++i) tick();
+        for (int i = 0; i < hold_cycs; ++i) tick();
         ps2_tog_bit ^= 1u;
         dut.ps2_key = uint16_t((uint16_t(ps2_tog_bit) << 10) | (0u << 9) | set2_scancode);
-        for (int i = 0; i < 4000; ++i) tick();
+        for (int i = 0; i < gap_cycs; ++i) tick();
     }
 
     // Dump 80x25 VGA text buffer from Matrox planar WRAM (plane 0 = char, plane 1 = attr)
@@ -999,6 +1074,8 @@ int main(int argc, char** argv) {
                   "A1: Exported booted DOS screenshot (/tmp/pentium_shots/p3_dos_boot.png + latest.png)");
         sim.check(boot_sector_done && vga_txt.find("DOS BOOT SECTOR OK") != std::string::npos,
                   "A1: 82077AA Floppy INT 19h booted fast_dos_test.img ('DOS BOOT SECTOR OK', Port 0x80 == 0xD0)");
+        sim.check(sim.spkr_rise_cnt == 0,
+                  "A1: Stock SeaBIOS emits zero synthetic POST beeps");
         sim.check(sim.ddr.forbidden_hits == 0,
                   "A1: Zero DDR3 accesses in reserved ascal window (0x2000_0000..0x207F_FFFF)");
     }
@@ -1172,60 +1249,120 @@ int main(int argc, char** argv) {
             "/tmp/pentium_roms/fast_dos_test.img",
             "/tmp/pentium_roms/dos98_scratch.vhd");
 
-        uint64_t limit = max_cyc_override ? max_cyc_override : 220000000ULL;
+        uint64_t limit = max_cyc_override ? max_cyc_override : 600000000ULL;
         bool saw_award_banner = false;
-        bool sent_award_esc   = false;
-        uint64_t award_banner_cyc = 0;
-        uint64_t next_poll = 2000000ULL;
+        bool saw_pnp_awe32    = false;
+        bool saw_escd_ok      = false;
+        bool saw_cmos_err     = false;
+        bool award_dos_done   = false;
+        bool award_png_ok     = false;
+        int  esc_tries        = 0;
+        int  f4_tries         = 0;
+        uint64_t next_esc_cyc = 0;
+        uint64_t next_f4_cyc  = 0;
+        uint64_t next_poll    = 2000000ULL;
 
         while (sim.cyc < limit) {
             sim.tick();
 
+            if (sim.dut.port80_post == 0xD0u) {
+                award_dos_done = true;
+                break;
+            }
+
             if (sim.cyc >= next_poll) {
                 next_poll += 2000000ULL;
                 std::string vga_txt = sim.dump_vga_text_screen();
-                if (!sent_award_esc &&
-                    (vga_txt.find("Award") != std::string::npos ||
-                     vga_txt.find("Pentium") != std::string::npos)) {
-                    sim.send_ps2_key(0x76u); // PS/2 Set-2 ESC (0x76 -> XT 0x01) skips RAM march
-                    sent_award_esc = true;
+                if (vga_txt.find("CMOS checksum error") != std::string::npos ||
+                    vga_txt.find("Press F1 to continue") != std::string::npos) {
+                    saw_cmos_err = true;
+                }
+                if (esc_tries < 4 && sim.cyc >= next_esc_cyc &&
+                    vga_txt.find("ESC to skip memory test") != std::string::npos) {
+                    sim.send_ps2_key(0x76u, 40000, 80000); // ESC skips RAM march
+                    esc_tries++;
+                    next_esc_cyc = sim.cyc + 6000000ULL;
+                }
+                if (f4_tries < 12 && sim.cyc >= next_f4_cyc &&
+                    vga_txt.find("Press F4 to skip") != std::string::npos) {
+                    sim.send_ps2_key(0x0Cu, 40000, 80000); // F4 skips empty IDE slot wait
+                    f4_tries++;
+                    next_f4_cyc = sim.cyc + 4000000ULL;
                 }
                 if (!saw_award_banner &&
-                    (vga_txt.find("Award Modular BIOS") != std::string::npos ||
-                     vga_txt.find("Pentium") != std::string::npos)) {
-                    if (vga_txt.find("Pentium") != std::string::npos ||
-                        vga_txt.find("Award Modular BIOS") != std::string::npos) {
-                        saw_award_banner = true;
-                        award_banner_cyc = sim.cyc;
-                        std::printf("    [AWARD 4.51PG] POST screen rendered @ cyc=%llu:\n%s",
-                                    static_cast<unsigned long long>(sim.cyc),
-                                    vga_txt.c_str());
-                        std::fflush(stdout);
-                    }
-                }
-                if (saw_award_banner && (sim.cyc - award_banner_cyc >= 6000000ULL)) {
-                    std::printf("    [AWARD 4.51PG] Updated POST screen @ cyc=%llu:\n%s",
+                    vga_txt.find("Award Modular BIOS") != std::string::npos) {
+                    saw_award_banner = true;
+                    std::printf("    [AWARD 4.51PG] POST screen rendered @ cyc=%llu:\n%s",
                                 static_cast<unsigned long long>(sim.cyc),
                                 vga_txt.c_str());
                     std::fflush(stdout);
-                    break;
+                }
+                if (!saw_pnp_awe32 &&
+                    vga_txt.find("Card-01: SB AWE32 PnP") != std::string::npos &&
+                    vga_txt.find("PNP Init Completed") != std::string::npos) {
+                    saw_pnp_awe32 = true;
+                    award_png_ok  = sim.capture_vga_png("/tmp/pentium_shots/p3_award_post.png");
+                    std::printf("    [AWARD 4.51PG] ISA PnP enumerated CTL0044 @ cyc=%llu:\n%s",
+                                static_cast<unsigned long long>(sim.cyc),
+                                vga_txt.c_str());
+                    std::fflush(stdout);
+                }
+                if (!saw_escd_ok &&
+                    vga_txt.find("Update ESCD Successfully") != std::string::npos) {
+                    saw_escd_ok = true;
+                    std::printf("    [AWARD 4.51PG] ESCD flash update succeeded @ cyc=%llu:\n%s",
+                                static_cast<unsigned long long>(sim.cyc),
+                                vga_txt.c_str());
+                    std::fflush(stdout);
                 }
             }
         }
 
-        if (!saw_award_banner) {
-            sim.dump_hang_diagnostics("Boot Test B Award 4.51PG POST check");
+        if (!saw_award_banner || !award_dos_done) {
+            sim.dump_hang_diagnostics("Boot Test B Award 4.51PG full boot check");
+        } else {
+            std::printf("%s", sim.dump_vga_text_screen().c_str());
         }
-        bool award_png_ok = sim.capture_vga_png("/tmp/pentium_shots/p3_award_post.png");
+        if (!award_png_ok) {
+            award_png_ok = sim.capture_vga_png("/tmp/pentium_shots/p3_award_post.png");
+        }
+        bool award_dos_png_ok = sim.capture_vga_png("/tmp/pentium_shots/p3_award_dos_boot.png");
+        std::string award_vga_txt = sim.dump_vga_text_screen();
+
+        double beep_dur_ms = (sim.spkr_rise_cnt > 0 && sim.last_spkr_fall_cyc >= sim.first_spkr_rise_cyc)
+                                 ? double(sim.last_spkr_fall_cyc - sim.first_spkr_rise_cyc) / 80000.0
+                                 : 0.0;
+        double beep_hz = (sim.spkr_period_samples > 0)
+                             ? (80000000.0 / (double(sim.sum_spkr_period_cyc) / double(sim.spkr_period_samples)))
+                             : 0.0;
+        std::printf("    [AWARD 4.51PG BEEP] rises=%llu dur=%.2f ms freq=%.2f Hz audio_l=[%d,+%d] audio_r=[%d,+%d] zc=%llu\n",
+                    static_cast<unsigned long long>(sim.spkr_rise_cnt),
+                    beep_dur_ms, beep_hz,
+                    int(sim.aud_min_l), int(sim.aud_max_l),
+                    int(sim.aud_min_r), int(sim.aud_max_r),
+                    static_cast<unsigned long long>(sim.aud_zero_crossings));
 
         sim.check(sim.saw_pam_unlock,
                   "B: Award 4.51PG unlocked 430TX PAM shadow RAM & decompressed LZH BIOS");
         sim.check(sim.saw_vga_optrom,
                   "B: Award 4.51PG initialized retail Matrox MGA-2064W VBE 2.0 Option ROM");
-        sim.check(saw_award_banner,
-                  "B: Award 4.51PG rendered Pentium-MMX CPU POST screen");
-        sim.check(award_png_ok,
-                  "B: Exported Award 4.51PG POST screenshot (/tmp/pentium_shots/p3_award_post.png)");
+        sim.check(sim.spkr_rise_cnt >= 30 && beep_hz >= 880.0 && beep_hz <= 915.0 &&
+                  beep_dur_ms >= 35.0 && beep_dur_ms <= 45.0,
+                  "B: Award 4.51PG emitted native ~896.5 Hz PIT Ch2 POST beep on pc_spkr_out (~38.5 ms)");
+        sim.check(sim.aud_min_l <= -5000 && sim.aud_max_l >= 10000 &&
+                  sim.aud_min_r <= -5000 && sim.aud_max_r >= 10000 &&
+                  sim.aud_zero_crossings >= 60,
+                  "B: audio_out_resampler mixed native Award POST beep cleanly at 48 kHz stereo");
+        sim.check(saw_award_banner && !saw_cmos_err,
+                  "B: Award 4.51PG rendered POST screen with zero CMOS checksum errors");
+        sim.check(saw_pnp_awe32,
+                  "B: Award 4.51PG PnP BIOS v1.0A enumerated & activated CTL0044 ('Card-01: SB AWE32 PnP')");
+        sim.check(saw_escd_ok,
+                  "B: Award 4.51PG unlocked PIIX4 00:01.0 BIOSWE & wrote ESCD ('Update ESCD Successfully')");
+        sim.check(award_dos_done && award_vga_txt.find("DOS BOOT SECTOR OK") != std::string::npos,
+                  "B: Award 4.51PG INT 19h booted fast_dos_test.img ('DOS BOOT SECTOR OK', Port 0x80 == 0xD0)");
+        sim.check(award_png_ok && award_dos_png_ok,
+                  "B: Exported Award 4.51PG POST & DOS boot screenshots");
     }
 
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

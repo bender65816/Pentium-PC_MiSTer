@@ -117,6 +117,8 @@ module tb_superio_wrap
         .fdd_blk_i     (fdd_blk_i),
         .fdd_blk_o     (fdd_blk_o),
         .awe_mfben     (awe_mfben),
+        .mpu_io_en     (1'b1),
+        .mpu_io_base   (11'h198),
         .ps2_key       (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),

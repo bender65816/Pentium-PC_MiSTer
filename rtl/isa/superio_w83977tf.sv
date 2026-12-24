@@ -19,6 +19,8 @@ module superio_w83977tf
     input  blk_hps_i_t [1:0]   fdd_blk_i,    // [0]=Floppy A:, [1]=Floppy B:
     output blk_hps_o_t [1:0]   fdd_blk_o,
     input  logic               awe_mfben,
+    input  logic               mpu_io_en,
+    input  logic [10:0]        mpu_io_base,
     input  logic [10:0]        ps2_key,
     input  logic [24:0]        ps2_mouse,
     input  logic [15:0]        ps2_mouse_ext,
@@ -311,7 +313,7 @@ module superio_w83977tf
     wire sel_com2     = io_page0 && !cfg_sel && ldn3_en_q && (io_addr[11:3] == ldn3_base_q);
     wire sel_kbc_data = io_page0 && !cfg_sel && ldn5_en_q && (io_addr == ldn5_base0_q);
     wire sel_kbc_cmd  = io_page0 && !cfg_sel && ldn5_en_q && (io_addr == ldn5_base1_q);
-    wire sel_mpu      = io_page0 && !cfg_sel && (io_addr[11:1] == 11'h198); // 0x330..0x331
+    wire sel_mpu      = io_page0 && !cfg_sel && mpu_io_en && (io_addr[11:1] == mpu_io_base);
     wire sel_game     = io_page0 && !cfg_sel && (io_addr == 12'h201);
     wire sel_lm78     = io_page0 && !cfg_sel && ((io_addr == 12'h295) || (io_addr == 12'h296));
 

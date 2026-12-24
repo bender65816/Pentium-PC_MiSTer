@@ -8,6 +8,7 @@ module tb_pentium_full_wrap
 (
     input  logic        clk_cpu,
     input  logic        clk_aud,
+    input  logic        clk_audio,
     input  logic        clk_sdram,
     input  logic        clk_vga,
     input  logic        rst,
@@ -99,6 +100,12 @@ module tb_pentium_full_wrap
     output logic        vga_vs,
     output logic        vga_de,
 
+    // Native PC speaker & 48 kHz resampled stereo audio output
+    output logic               pc_spkr_out,
+    output logic signed [15:0] audio_l,
+    output logic signed [15:0] audio_r,
+    output logic               aud_sample_tick,
+
     // External 128 MB GPIO SDRAM
     output logic        sdram_cke,
     output logic [12:0] sdram_a,
@@ -146,12 +153,11 @@ module tb_pentium_full_wrap
     blk_hps_o_t [1:0] fdd_blk_o;
     blk_hps_i_t [3:0] ide_blk_i;
     blk_hps_o_t [3:0] ide_blk_o;
-    rom_ioctl_t       rom_ioctl;
-    aud_ioctl_rom_t   ioctl_rom;
-    aud_pcm_t         soc_pcm_unused;
-    logic             pc_spkr_unused;
-    logic signed [15:0] aux_l_unused, aux_r_unused;
-    logic             uart_rts_unused, uart_dtr_unused, midi_txd_unused;
+    rom_ioctl_t         rom_ioctl;
+    aud_ioctl_rom_t     ioctl_rom;
+    aud_pcm_t           soc_pcm;
+    logic signed [15:0] aux_pcm_l, aux_pcm_r;
+    logic               uart_rts_unused, uart_dtr_unused, midi_txd_unused;
 
     assign ddr3_valid    = soc_ddr3_req.valid;
     assign ddr3_we       = soc_ddr3_req.we;
@@ -274,10 +280,10 @@ module tb_pentium_full_wrap
         .vga_hs        (vga_hs),
         .vga_vs        (vga_vs),
         .vga_de        (vga_de),
-        .pcm_out       (soc_pcm_unused),
-        .pc_spkr_out   (pc_spkr_unused),
-        .aux_pcm_l     (aux_l_unused),
-        .aux_pcm_r     (aux_r_unused),
+        .pcm_out       (soc_pcm),
+        .pc_spkr_out   (pc_spkr_out),
+        .aux_pcm_l     (aux_pcm_l),
+        .aux_pcm_r     (aux_pcm_r),
         .sdram_cke     (sdram_cke),
         .sdram_a       (sdram_a),
         .sdram_ba      (sdram_ba),
@@ -293,6 +299,23 @@ module tb_pentium_full_wrap
         .acpi_soft_off (acpi_soft_off),
         .port80_post   (port80_post)
     );
+
+    audio_out_resampler u_audio_out_resampler (
+        .clk_aud     (clk_aud),
+        .clk_cpu     (clk_cpu),
+        .clk_audio   (clk_audio),
+        .rst         (rst | pc_rst),
+        .soc_pcm     (soc_pcm),
+        .pc_spkr_out (pc_spkr_out),
+        .aux_pcm_l   ((aud_mode >= 2'd2) ? 16'sd0 : aux_pcm_l),
+        .aux_pcm_r   ((aud_mode >= 2'd2) ? 16'sd0 : aux_pcm_r),
+        .audio_l     (audio_l),
+        .audio_r     (audio_r)
+    );
+
+    assign aud_sample_tick = u_audio_out_resampler.interp_busy_q &&
+                             u_audio_out_resampler.interp_ch_q &&
+                             (u_audio_out_resampler.interp_bit_q == 3'd7);
 
     assign dbg_eip      = u_soc.dbg_eip;
     assign dbg_cs       = u_soc.u_p55c_core.seg_q[1].sel;

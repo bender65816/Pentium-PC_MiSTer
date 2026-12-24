@@ -69,7 +69,7 @@ struct ChipsetEnv {
     int dirty_wb_countdown = 0;
 
     ChipsetEnv() {
-        dut.clk_cpu = 0; dut.pci_ce = 0; dut.rst = 0;
+        dut.clk_cpu = 0; dut.pci_ce = 0; dut.rst = 0; dut.por_rst = 0; dut.fdd0_present = 1;
         dut.cfg_id_440fx = 0; dut.cfg_ram_sz = 0;
         dut.hps_rtc[0] = 0; dut.hps_rtc[1] = 0; dut.hps_rtc[2] = 0;
         dut.bio_download = 0; dut.bio_index = 0; dut.bio_wr = 0; dut.bio_addr = 0; dut.bio_dout = 0;
@@ -395,16 +395,19 @@ struct ChipsetEnv {
         dut.ide_sd_buff_addr_2 = a2; dut.ide_sd_buff_dout_2 = d2; dut.ide_sd_buff_wr_2 = w2;
     }
 
-    void reset(uint8_t ram_sz = 3, uint8_t id_440fx = 0, uint64_t rtc_lo = 0) {
+    void reset(uint8_t ram_sz = 3, uint8_t id_440fx = 0, uint64_t rtc_lo = 0, bool is_por = true, bool fdd0 = true) {
         dut.rst          = 1;
+        dut.por_rst      = is_por ? 1 : 0;
+        dut.fdd0_present = fdd0 ? 1 : 0;
         dut.cfg_ram_sz   = ram_sz;
         dut.cfg_id_440fx = id_440fx;
         dut.hps_rtc[0]   = static_cast<uint32_t>(rtc_lo & 0xFFFFFFFFULL);
         dut.hps_rtc[1]   = static_cast<uint32_t>((rtc_lo >> 32) & 0xFFFFFFFFULL);
         dut.hps_rtc[2]   = 0;
         for (int i = 0; i < 8; i++) tick();
-        dut.rst = 0;
-        // Let 1024-cycle PCI cfg & 384-cycle CMOS/SPD hardware sweeps finish
+        dut.rst     = 0;
+        dut.por_rst = 0;
+        // Let 1024-cycle PCI cfg & 768-cycle CMOS/SPD hardware sweeps finish
         for (int i = 0; i < 1050; i++) tick();
     }
 
@@ -642,15 +645,15 @@ int main(int argc, char** argv) {
     env.check(bidx == 4 && b4[2] == 0x909090F000E05BEAULL, "T1: 4-beat burst4 fetch from BIOS M10K cache");
 
     // =========================================================================
-    // TEST 2: PCI Type-1 Config scan (00:00.0, 00:07.0..3, external 00:09.0)
+    // TEST 2: PCI Type-1 Config scan (00:00.0, 00:01.0..3, external 00:09.0)
     // =========================================================================
     std::printf("[T2] PCI Type-1 Config scan & external pci_m2t forwarding\n");
     env.check(env.pci_cfg_rd32(0, 0, 0, 0x00) == 0x71008086u, "T2: 430TX 00:00.0 VID:DID = 8086:7100");
-    env.check(env.pci_cfg_rd32(0, 7, 0, 0x00) == 0x71108086u, "T2: PIIX4 Fn0 00:07.0 VID:DID = 8086:7110");
-    env.check(env.pci_cfg_rd8(0, 7, 0, 0x0E)  == 0x80u,       "T2: PIIX4 Fn0 multi-function header = 0x80");
-    env.check(env.pci_cfg_rd32(0, 7, 1, 0x00) == 0x71118086u, "T2: PIIX4 Fn1 IDE VID:DID = 8086:7111");
-    env.check(env.pci_cfg_rd32(0, 7, 2, 0x00) == 0x71128086u, "T2: PIIX4 Fn2 USB VID:DID = 8086:7112");
-    env.check(env.pci_cfg_rd32(0, 7, 3, 0x00) == 0x71138086u, "T2: PIIX4 Fn3 PM  VID:DID = 8086:7113");
+    env.check(env.pci_cfg_rd32(0, 1, 0, 0x00) == 0x71108086u, "T2: PIIX4 Fn0 00:01.0 VID:DID = 8086:7110");
+    env.check(env.pci_cfg_rd8(0, 1, 0, 0x0E)  == 0x80u,       "T2: PIIX4 Fn0 multi-function header = 0x80");
+    env.check(env.pci_cfg_rd32(0, 1, 1, 0x00) == 0x71118086u, "T2: PIIX4 Fn1 IDE VID:DID = 8086:7111");
+    env.check(env.pci_cfg_rd32(0, 1, 2, 0x00) == 0x71128086u, "T2: PIIX4 Fn2 USB VID:DID = 8086:7112");
+    env.check(env.pci_cfg_rd32(0, 1, 3, 0x00) == 0x71138086u, "T2: PIIX4 Fn3 PM  VID:DID = 8086:7113");
     env.check(env.pci_cfg_rd32(0, 9, 0, 0x00) == 0x0519102Bu, "T2: External pci_m2t 00:09.0 Matrox 102B:0519");
     env.check(env.pci_cfg_rd32(0, 15, 0, 0x00) == 0xFFFFFFFFu,"T2: Unclaimed PCI slot master-abort = 0xFFFFFFFF");
 
@@ -664,10 +667,10 @@ int main(int argc, char** argv) {
     env.check(env.mem_read32(0xE0000000u) == 0xDEADBEEFu, "T2: External PCI MMIO write/read forwarding");
 
     // Test Fn2 UHCI BAR4 sizing & empty 2-port I/O stub
-    env.pci_cfg_wr32(0, 7, 2, 0x20, 0xFFFFFFFFu);
-    env.check(env.pci_cfg_rd32(0, 7, 2, 0x20) == 0xFFFFFFE1u, "T2: PIIX4 Fn2 UHCI BAR4 32-byte I/O size probe");
-    env.pci_cfg_wr32(0, 7, 2, 0x20, 0x0000D001u);
-    env.pci_cfg_wr8(0, 7, 2, 0x04, 0x01u); // IOSE
+    env.pci_cfg_wr32(0, 1, 2, 0x20, 0xFFFFFFFFu);
+    env.check(env.pci_cfg_rd32(0, 1, 2, 0x20) == 0xFFFFFFE1u, "T2: PIIX4 Fn2 UHCI BAR4 32-byte I/O size probe");
+    env.pci_cfg_wr32(0, 1, 2, 0x20, 0x0000D001u);
+    env.pci_cfg_wr8(0, 1, 2, 0x04, 0x01u); // IOSE
     env.check(env.io_inw(0xD010) == 0x0080u && env.io_inw(0xD012) == 0x0080u, "T2: UHCI PORTSC1/2 empty = 0x0080");
 
     // =========================================================================
@@ -714,7 +717,7 @@ int main(int argc, char** argv) {
     env.check(shadow_rd2 == shadow_rd, "T4: PAM0 WE=0 protects shadowed DRAM from overwrite");
 
     // Verify XBCS[6]=1 enables 0xE0000..0xEFFFF BIOS Flash when PAM5 RE=0
-    env.pci_cfg_wr8(0, 7, 0, 0x4E, 0x43u); // EBIOS=1
+    env.pci_cfg_wr8(0, 1, 0, 0x4E, 0x43u); // EBIOS=1
     env.check(env.mem_read32(0x000E0000u) == 0xEF01ABCDu, "T4: XBCS[6]=1 routes 0x000E_0000 to BIOS Flash");
 
     // =========================================================================
@@ -752,9 +755,9 @@ int main(int argc, char** argv) {
     env.check(env.mem_read32(0x01FE0000u, false, false) == 0xFFFFFFFFu, "T5: TSEG floats 0xFFFFFFFF outside SMM");
 
     // Configure PIIX4 Fn3 PMBA=0x4000, PMIOSE=1, DEVACTB.APMC_EN=1, GLBCTL.SMI_EN=1
-    env.pci_cfg_wr32(0, 7, 3, 0x40, 0x00004001u); // PMBA = 0x4000
-    env.pci_cfg_wr8(0, 7, 3, 0x80, 0x01u);        // PMIOSE = 1
-    env.pci_cfg_wr32(0, 7, 3, 0x58, 1u << 25);    // DEVACTB.APMC_EN = 1
+    env.pci_cfg_wr32(0, 1, 3, 0x40, 0x00004001u); // PMBA = 0x4000
+    env.pci_cfg_wr8(0, 1, 3, 0x80, 0x01u);        // PMIOSE = 1
+    env.pci_cfg_wr32(0, 1, 3, 0x58, 1u << 25);    // DEVACTB.APMC_EN = 1
     env.io_outl(0x4028, 0x00000001u);             // GLBCTL.SMI_EN = 1
 
     env.check(env.dut.sb_smi_n == 1, "T5: smi_n idle high before APMC write");
@@ -773,7 +776,7 @@ int main(int argc, char** argv) {
     // TEST 6: JEDEC 29EE020 Flash Software ID (0x5555/0x2AAA) & ESCD Page-Program
     // =========================================================================
     std::printf("[T6] JEDEC 29EE020 Flash ID & ESCD page-program\n");
-    env.pci_cfg_wr8(0, 7, 0, 0x4E, 0x47u); // XBCS: BIOSWE=1, EBIOS=1
+    env.pci_cfg_wr8(0, 1, 0, 0x4E, 0x47u); // XBCS: BIOSWE=1, EBIOS=1
     // Enter Software Product ID: 5555<-AA, 2AAA<-55, 5555<-90
     env.mem_write8(0xFFFF5555u, 0xAAu);
     env.mem_write8(0xFFFF2AAAu, 0x55u);
@@ -841,7 +844,7 @@ int main(int argc, char** argv) {
     env.io_outb(0x0061, 0x00);
 
     // ELCR2 level-triggered PIRQ sharing: route PIRQA# -> IRQ11, set ELCR2 bit 3 (IRQ11) = 1
-    env.pci_cfg_wr8(0, 7, 0, 0x60, 11u);  // PIRQA# -> IRQ11 (enabled, bit 7=0)
+    env.pci_cfg_wr8(0, 1, 0, 0x60, 11u);  // PIRQA# -> IRQ11 (enabled, bit 7=0)
     env.io_outb(0x04D1, 1u << 3);         // ELCR2 IRQ11 = level-triggered
     env.dut.pirq_n = 0xEu;                // Assert PIRQA# low
     for (int i = 0; i < 5; i++) env.tick();
@@ -930,8 +933,12 @@ int main(int argc, char** argv) {
     uint16_t cmos_sum = 0;
     for (uint8_t a = 0x10; a <= 0x2D; a++) cmos_sum += cmos_rd(a);
     uint16_t stored_sum = (uint16_t(cmos_rd(0x2E)) << 8) | cmos_rd(0x2F);
-    env.check(cmos_rd(0x17) == 0x00u && cmos_rd(0x18) == 0x7Cu && cmos_sum == stored_sum,
-              "T9: Cold-reset CMOS 0x10..0x39 populated with exact 0x2E/0x2F checksum");
+    uint16_t hi_sum = 0;
+    for (uint8_t a = 0x48; a <= 0x79; a++) hi_sum += cmos_rd(a);
+    uint16_t stored_hi = (uint16_t(cmos_rd(0x7A)) << 8) | cmos_rd(0x7B);
+    env.check(cmos_rd(0x10) == 0x40u && cmos_rd(0x17) == 0x00u && cmos_rd(0x18) == 0x7Cu &&
+              cmos_sum == stored_sum && hi_sum == stored_hi && stored_hi == 0x03E8u,
+              "T9: Cold-reset CMOS 0x10..0x7B populated with exact 0x2E/0x2F & 0x7A/0x7B checksums");
     // Upper 128B CMOS bank via 0x72/0x73
     env.io_outb(0x0072, 0x15u); env.io_outb(0x0073, 0x9Au);
     env.io_outb(0x0072, 0x15u);
@@ -949,8 +956,8 @@ int main(int argc, char** argv) {
               "T10: ACPI 24-bit 3.579545 MHz PMTMR increments at exact NCO rate");
 
     // Enable SMBus at 0x5000
-    env.pci_cfg_wr32(0, 7, 3, 0x90, 0x00005001u); // SMBBA = 0x5000
-    env.pci_cfg_wr8(0, 7, 3, 0xD2, 0x01u);        // SMB_HST_EN = 1
+    env.pci_cfg_wr32(0, 1, 3, 0x90, 0x00005001u); // SMBBA = 0x5000
+    env.pci_cfg_wr8(0, 1, 3, 0xD2, 0x01u);        // SMB_HST_EN = 1
     auto smb_read_byte = [&](uint8_t slave7, uint8_t cmd, uint8_t* out_sts = nullptr) -> uint8_t {
         env.io_outb(0x5000, 0x1Eu); // Clear status W1C
         env.io_outb(0x5004, uint8_t((slave7 << 1) | 1u));
@@ -991,10 +998,10 @@ int main(int argc, char** argv) {
     env.tick();
 
     // Configure PIIX4 Fn1 BAR4 = 0xF000, Command = IOSE | BME (0x05)
-    env.pci_cfg_wr32(0, 7, 1, 0x20, 0xFFFFFFFFu);
-    env.check(env.pci_cfg_rd32(0, 7, 1, 0x20) == 0xFFFFFFF1u, "T11: PIIX4 Fn1 BAR4 16-byte I/O size probe");
-    env.pci_cfg_wr32(0, 7, 1, 0x20, 0x0000F001u);
-    env.pci_cfg_wr8(0, 7, 1, 0x04, 0x05u); // IOSE + BME
+    env.pci_cfg_wr32(0, 1, 1, 0x20, 0xFFFFFFFFu);
+    env.check(env.pci_cfg_rd32(0, 1, 1, 0x20) == 0xFFFFFFF1u, "T11: PIIX4 Fn1 BAR4 16-byte I/O size probe");
+    env.pci_cfg_wr32(0, 1, 1, 0x20, 0x0000F001u);
+    env.pci_cfg_wr8(0, 1, 1, 0x04, 0x05u); // IOSE + BME
 
     // 11a: ATA-4 IDENTIFY DEVICE (0xEC) via 32-bit PIO
     env.io_outb(0x01F6, 0xE0u); // Master, LBA
@@ -1204,6 +1211,34 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4; ++i) env.tick();
     env.check(env.io_inb(0x01F6) == 0xA0u && env.io_inb(0x01F7) == 0x50u && env.io_inb(0x01F1) == 0x01u,
               "T13c: ATA-4 SRST from Slave selection restores Device 0 selection (0xA0) and Status 0x50");
+
+    // =========================================================================
+    // TEST 14: 0xCF9 RCPU self-clear & warm-reset CMOS NVRAM persistence + strap sync
+    // =========================================================================
+    std::printf("[T14] Port 0xCF9 RCPU self-clear & warm-reset CMOS NVRAM persistence\n");
+    env.io_outb(0x0CF9, 0x06u); // SYS_RST=1, RCPU=1
+    bool saw_cpurst = (env.dut.sb_cpurst != 0);
+    for (int i = 0; i < 20; ++i) {
+        if (env.dut.sb_cpurst) saw_cpurst = true;
+        env.tick();
+    }
+    env.check(saw_cpurst && env.dut.sb_cpurst == 0 && (env.io_inb(0x0CF9) & 0x04u) == 0,
+              "T14a: Port 0xCF9 RCPU pulses sideband.cpurst and self-clears bit 2");
+
+    env.io_outb(0x0070, 0x1Fu); env.io_outb(0x0071, 0xA7u);
+    env.io_outb(0x0072, 0x15u); env.io_outb(0x0073, 0x9Au);
+    // Warm reset (por_rst=0) with fdd0_present=0 and ram_sz=4 (16 MB):
+    // must preserve user CMOS bytes while syncing 0x10/0x14/0x17..0x18/0x2E..0x2F!
+    env.reset(/*ram_sz=4 (16MB)*/ 4, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ false, /*fdd0=*/ false);
+    uint16_t warm_sum = 0;
+    for (uint8_t a = 0x10; a <= 0x2D; a++) warm_sum += cmos_rd(a);
+    uint16_t warm_stored = (uint16_t(cmos_rd(0x2E)) << 8) | cmos_rd(0x2F);
+    env.io_outb(0x0072, 0x15u);
+    uint8_t warm_hi15 = env.io_inb(0x0073);
+    env.check(cmos_rd(0x1Fu) == 0xA7u && warm_hi15 == 0x9Au &&
+              cmos_rd(0x10) == 0x00u && cmos_rd(0x14) == 0x0Cu &&
+              cmos_rd(0x18) == 0x3Cu && warm_sum == warm_stored,
+              "T14b: Warm reset preserves user CMOS NVRAM while syncing fdd0_present/cfg_ram_sz & 0x2E/0x2F");
 
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
                 env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);

@@ -143,9 +143,19 @@ module pentium_pc_top
 
     isa_req_t      isa_req;
     isa_rsp_t      isa_rsp_sio, isa_rsp_vga, isa_rsp_aud, isa_rsp_merged;
-    logic          awe_mfben;
+    logic          awe_mfben, mpu_io_en;
+    logic [10:0]   mpu_io_base;
+    logic          fdd0_present_q;
     logic          bios_wait, vbe_wait, aud_wait;
     logic          kbc_a20_gate, kbc_a20_we, kbc_rc_pulse;
+
+    always_ff @(posedge clk_cpu) begin
+        if (por_rst) begin
+            fdd0_present_q <= 1'b0;
+        end else if (fdd_blk_i[0].img_mounted) begin
+            fdd0_present_q <= (fdd_blk_i[0].img_size != 64'd0);
+        end
+    end
 
     // Hold CPU/L2 in reset while HPS downloads BIOS/VBE/Wave ROMs, while keeping
     // DDR3/SDRAM download targets active even when Main_MiSTer asserts status[0]=1.
@@ -329,6 +339,7 @@ module pentium_pc_top
         .pci_ce        (pci_ce),
         .rst           (dev_rst_chip_q),
         .por_rst       (por_rst),
+        .fdd0_present  (fdd0_present_q),
         .cfg_cpu_freq  (cfg_cpu_freq_q),
         .cfg_id_440fx  (cfg_id_440fx_q),
         .cfg_ram_sz    (cfg_ram_sz_q),
@@ -370,6 +381,8 @@ module pentium_pc_top
         .fdd_blk_i     (fdd_blk_i),
         .fdd_blk_o     (fdd_blk_o),
         .awe_mfben     (awe_mfben),
+        .mpu_io_en     (mpu_io_en),
+        .mpu_io_base   (mpu_io_base),
         .ps2_key       (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),
@@ -434,6 +447,8 @@ module pentium_pc_top
         .ioctl_rom   (ioctl_rom),
         .ioctl_wait  (aud_wait),
         .awe_mfben   (awe_mfben),
+        .mpu_io_en   (mpu_io_en),
+        .mpu_io_base (mpu_io_base),
         .pcm_out     (pcm_out),
         .sdram_cke   (sdram_cke),
         .sdram_a     (sdram_a),

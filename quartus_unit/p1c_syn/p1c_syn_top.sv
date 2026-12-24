@@ -66,6 +66,7 @@ module p1c_syn_top
         .pci_ce        (1'b1),
         .rst           (rst),
         .por_rst       (rst),
+        .fdd0_present  (in_sr_q[0]),
         .cfg_cpu_freq  (cfg_cpu_freq),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),

@@ -9,6 +9,8 @@
 module piix4_rtc_spd (
     input  logic        clk_cpu,
     input  logic        rst,
+    input  logic        por_rst,
+    input  logic        fdd0_present,
     input  logic [2:0]  cfg_ram_sz,   // 0=256MB, 1=128MB, 2=64MB, 3=32MB, 4=16MB
     input  logic [64:0] hps_rtc,
     input  logic        pit_tick,     // 1.193182 MHz tick for 1 Hz / periodic IRQ
@@ -45,8 +47,15 @@ module piix4_rtc_spd (
         mem_rdata_q <= mem_512[mem_addr];
     end
 
-    // Cold-reset hardware sweep populates CMOS 0x10..0x39 (+ checksum 0x2E/2F) & SPD 0..127 (+ csum 63)
+    // Reset hardware sweep populates CMOS defaults on cold POR, preserves CMOS NVRAM
+    // across warm/soft resets while syncing cfg_ram_sz / fdd0_present straps + 0x2E/2F,
+    // and refreshes JEDEC SPD ROM [256..383] (+ csum 63).
+    logic        por_swept_q;
+    logic [2:0]  swept_ram_sz_q;
+    logic        swept_fdd0_q;
     logic        sweep_act_q;
+    logic        sweep_cold_q;
+    logic        sweep_wr_ph_q;
     logic [8:0]  sweep_idx_q;
     logic [15:0] cmos_sum_q;
     logic [7:0]  spd_sum_q;
@@ -71,9 +80,24 @@ module piix4_rtc_spd (
 
     initial begin
         for (int i = 0; i < 512; i = i + 1) def_rom[i] = 8'h00;
-        def_rom[9'h010] = 8'h44; def_rom[9'h012] = 8'hF0; def_rom[9'h014] = 8'h0D;
-        def_rom[9'h015] = 8'h80; def_rom[9'h016] = 8'h02; def_rom[9'h019] = 8'h2F;
+        // Checksum-valid Award 4.51PG <TX97-X> & SeaBIOS CMOS Setup Defaults:
+        // Boot Sequence=A,C (0x3C[3:0]=0), Quick POST=Enabled, L1/L2 Cache=Enabled,
+        // Halt On=No Errors, PnP OS=No, IDE Pri/Sec=Auto, CMOS[0x7A:0x7B]=0x03E8.
+        def_rom[9'h00D] = 8'h80;
+        def_rom[9'h010] = 8'h00; def_rom[9'h011] = 8'hC1; def_rom[9'h012] = 8'hF0;
+        def_rom[9'h013] = 8'h02; def_rom[9'h014] = 8'h0C; def_rom[9'h015] = 8'h80;
+        def_rom[9'h016] = 8'h02; def_rom[9'h019] = 8'h2F; def_rom[9'h01A] = 8'h2F;
         def_rom[9'h032] = 8'h19; def_rom[9'h033] = 8'h80; def_rom[9'h039] = 8'h55;
+        def_rom[9'h03B] = 8'h03; def_rom[9'h03C] = 8'h90; def_rom[9'h03D] = 8'h9B;
+        def_rom[9'h03E] = 8'h81; def_rom[9'h03F] = 8'h18;
+        def_rom[9'h040] = 8'h88; def_rom[9'h041] = 8'h03; def_rom[9'h042] = 8'h0D;
+        def_rom[9'h043] = 8'h10; def_rom[9'h048] = 8'h40; def_rom[9'h049] = 8'h02;
+        def_rom[9'h04A] = 8'h28; def_rom[9'h04B] = 8'h01; def_rom[9'h04C] = 8'h20;
+        def_rom[9'h04D] = 8'h02; def_rom[9'h050] = 8'h90; def_rom[9'h054] = 8'hFB;
+        def_rom[9'h055] = 8'h07; def_rom[9'h056] = 8'h18; def_rom[9'h05A] = 8'h20;
+        def_rom[9'h063] = 8'h34; def_rom[9'h067] = 8'h2F; def_rom[9'h070] = 8'h2F;
+        def_rom[9'h079] = 8'hFF; def_rom[9'h07A] = 8'h03; def_rom[9'h07B] = 8'hE8;
+        // JEDEC SDRAM SPD ROM [256..383]
         def_rom[9'h100] = 8'h80; def_rom[9'h101] = 8'h08; def_rom[9'h102] = 8'h04;
         def_rom[9'h106] = 8'h40; def_rom[9'h108] = 8'h01; def_rom[9'h109] = 8'hA0;
         def_rom[9'h10A] = 8'h60; def_rom[9'h10C] = 8'h80; def_rom[9'h10D] = 8'h08;
@@ -83,25 +107,57 @@ module piix4_rtc_spd (
     end
 
     always_ff @(posedge clk_cpu) begin
-        def_rom_q <= def_rom[rst ? 9'd0 : (sweep_idx_q + 9'd1)];
+        def_rom_q <= def_rom[sweep_idx_q];
     end
 
-    logic [7:0] sweep_val;
+    logic [7:0] cold_val;
+    logic       sweep_do_wr;
+    logic [7:0] sweep_wdata;
     always_comb begin
         case (sweep_idx_q)
-            9'h017, 9'h030: sweep_val = ext_mem_kb[7:0];
-            9'h018, 9'h031: sweep_val = ext_mem_kb[15:8];
-            9'h02E:         sweep_val = cmos_sum_q[15:8];
-            9'h02F:         sweep_val = cmos_sum_q[7:0];
-            9'h034:         sweep_val = ext_mem2_64k[7:0];
-            9'h035:         sweep_val = ext_mem2_64k[15:8];
-            9'h103, 9'h183: sweep_val = spd_rows;
-            9'h104, 9'h184: sweep_val = spd_cols;
-            9'h105, 9'h185: sweep_val = spd_banks;
-            9'h11F, 9'h19F: sweep_val = spd_dens;
-            9'h13F, 9'h1BF: sweep_val = spd_sum_q;
-            default:        sweep_val = def_rom_q;
+            9'h010:         cold_val = fdd0_present ? 8'h40 : 8'h00;
+            9'h014:         cold_val = fdd0_present ? 8'h0D : 8'h0C;
+            9'h017, 9'h030: cold_val = ext_mem_kb[7:0];
+            9'h018, 9'h031: cold_val = ext_mem_kb[15:8];
+            9'h02E:         cold_val = cmos_sum_q[15:8];
+            9'h02F:         cold_val = cmos_sum_q[7:0];
+            9'h034:         cold_val = ext_mem2_64k[7:0];
+            9'h035:         cold_val = ext_mem2_64k[15:8];
+            9'h103, 9'h183: cold_val = spd_rows;
+            9'h104, 9'h184: cold_val = spd_cols;
+            9'h105, 9'h185: cold_val = spd_banks;
+            9'h11F, 9'h19F: cold_val = spd_dens;
+            9'h13F, 9'h1BF: cold_val = spd_sum_q;
+            default:        cold_val = def_rom_q;
         endcase
+
+        if (sweep_cold_q || sweep_idx_q[8]) begin
+            sweep_do_wr = 1'b1;
+            sweep_wdata = cold_val;
+        end else begin
+            automatic logic strap_ram_chg = (cfg_ram_sz != swept_ram_sz_q);
+            automatic logic strap_fdd_chg = (fdd0_present != swept_fdd0_q);
+            if (strap_fdd_chg && (sweep_idx_q == 9'h010)) begin
+                sweep_do_wr = 1'b1;
+                sweep_wdata = {fdd0_present ? 4'h4 : 4'h0, mem_rdata_q[3:0]};
+            end else if (strap_fdd_chg && (sweep_idx_q == 9'h014)) begin
+                sweep_do_wr = 1'b1;
+                sweep_wdata = {mem_rdata_q[7:1], fdd0_present};
+            end else if (strap_ram_chg &&
+                         ((sweep_idx_q == 9'h017) || (sweep_idx_q == 9'h018) ||
+                          (sweep_idx_q == 9'h030) || (sweep_idx_q == 9'h031) ||
+                          (sweep_idx_q == 9'h034) || (sweep_idx_q == 9'h035))) begin
+                sweep_do_wr = 1'b1;
+                sweep_wdata = cold_val;
+            end else if ((strap_ram_chg || strap_fdd_chg) &&
+                         ((sweep_idx_q == 9'h02E) || (sweep_idx_q == 9'h02F))) begin
+                sweep_do_wr = 1'b1;
+                sweep_wdata = cold_val;
+            end else begin
+                sweep_do_wr = 1'b0;
+                sweep_wdata = mem_rdata_q;
+            end
+        end
     end
 
     // MC146818A RTC timekeeping registers (binary internally)
@@ -185,8 +241,8 @@ module piix4_rtc_spd (
 
         if (sweep_act_q) begin
             mem_addr  = sweep_idx_q;
-            mem_we    = 1'b1;
-            mem_wdata = sweep_val;
+            mem_we    = sweep_wr_ph_q && sweep_do_wr;
+            mem_wdata = sweep_wdata;
             io_ready  = 1'b0;
         end else if (io_valid && io_claim && is_data_port && !is_rtc_ff_reg) begin
             mem_addr  = {1'b0, cur_cmos_idx};
@@ -222,6 +278,11 @@ module piix4_rtc_spd (
 
     logic       is_data_port_q, is_rtc_ff_reg_q;
     logic [7:0] rtc_ff_rdata_comb, rtc_ff_rdata_q;
+    logic       rtc_uip;
+
+    // MC146818A Update-In-Progress (UIP): asserts ~2.228 ms (244 us + 1984 us = 2658 pit_ticks)
+    // prior to the 1-Hz rollover when the 32.768 kHz divider is active (DV=010) and SET=0.
+    assign rtc_uip = !reg_stb_q[7] && (reg_sta_q[6:4] == 3'b010) && (sec_div_q >= 21'd1190523);
 
     always_comb begin
         rtc_ff_rdata_comb = 8'h00;
@@ -229,7 +290,7 @@ module piix4_rtc_spd (
             rtc_ff_rdata_comb = reg_stb_q[2] ? bin_in_mux : bin2bcd_out;
         end else begin
             case (cur_cmos_idx)
-                8'h0A: rtc_ff_rdata_comb = {1'b0, reg_sta_q[6:0]};
+                8'h0A: rtc_ff_rdata_comb = {rtc_uip, reg_sta_q[6:0]};
                 8'h0B: rtc_ff_rdata_comb = reg_stb_q;
                 8'h0C: rtc_ff_rdata_comb = {rtc_irq, flg_pf_q, flg_af_q, flg_uf_q, 4'h0};
                 8'h0D: rtc_ff_rdata_comb = 8'h80;
@@ -289,8 +350,15 @@ module piix4_rtc_spd (
     end
 
     always_ff @(posedge clk_cpu) begin
+        if (por_rst) begin
+            por_swept_q    <= 1'b0;
+            swept_ram_sz_q <= 3'd0;
+            swept_fdd0_q   <= 1'b0;
+        end
         if (rst) begin
             sweep_act_q     <= 1'b1;
+            sweep_cold_q    <= por_rst || !por_swept_q;
+            sweep_wr_ph_q   <= 1'b0;
             sweep_idx_q     <= 9'd0;
             cmos_sum_q      <= 16'd0;
             spd_sum_q       <= 8'd0;
@@ -330,16 +398,24 @@ module piix4_rtc_spd (
             spd_rd_d1_q     <= 1'b0;
         end else begin
             if (sweep_act_q) begin
-                if (!sweep_idx_q[8] && (sweep_idx_q[7:0] >= 8'h10) && (sweep_idx_q[7:0] <= 8'h2D)) begin
-                    cmos_sum_q <= cmos_sum_q + {8'd0, sweep_val};
-                end
-                if (sweep_idx_q[8] && (sweep_idx_q[6:0] <= 7'd62)) begin
-                    spd_sum_q <= spd_sum_q + sweep_val;
-                end
-                if (sweep_idx_q == 9'd383) begin
-                    sweep_act_q <= 1'b0;
+                if (!sweep_wr_ph_q) begin
+                    sweep_wr_ph_q <= 1'b1;
                 end else begin
-                    sweep_idx_q <= sweep_idx_q + 9'd1;
+                    if (!sweep_idx_q[8] && (sweep_idx_q[7:0] >= 8'h10) && (sweep_idx_q[7:0] <= 8'h2D)) begin
+                        cmos_sum_q <= cmos_sum_q + {8'd0, sweep_wdata};
+                    end
+                    if (sweep_idx_q[8] && (sweep_idx_q[6:0] <= 7'd62)) begin
+                        spd_sum_q <= spd_sum_q + sweep_wdata;
+                    end
+                    if (sweep_idx_q == 9'd383) begin
+                        sweep_act_q    <= 1'b0;
+                        por_swept_q    <= 1'b1;
+                        swept_ram_sz_q <= cfg_ram_sz;
+                        swept_fdd0_q   <= fdd0_present;
+                    end else begin
+                        sweep_idx_q   <= sweep_idx_q + 9'd1;
+                        sweep_wr_ph_q <= 1'b0;
+                    end
                 end
             end
 

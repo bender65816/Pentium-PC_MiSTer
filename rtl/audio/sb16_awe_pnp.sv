@@ -25,6 +25,7 @@ module sb16_awe_pnp (
     // Active resource assignments (reset to classic non-PnP defaults)
     output logic        ldn0_active,
     output logic [15:0] sb_base,
+    output logic [15:0] mpu_base,
     output logic [15:0] opl_base,
     output logic [3:0]  pnp_irq,
     output logic        pnp_irq_ovr,
@@ -50,7 +51,7 @@ module sb16_awe_pnp (
 
     // Resource Data (0x04) starts at byte 9, immediately past the 9-byte Serial Identifier
     localparam logic [6:0] RES_START_IDX = 7'd9;
-    localparam logic [6:0] RES_END_IDX   = 7'd104;
+    localparam logic [6:0] RES_END_IDX   = 7'd118;
 
     typedef enum logic [1:0] {
         PNP_WAIT_KEY  = 2'd0,
@@ -98,27 +99,32 @@ module sb16_awe_pnp (
         res_rom_mem[33] = 8'h47; res_rom_mem[34] = 8'h01; res_rom_mem[35] = 8'h20;
         res_rom_mem[36] = 8'h02; res_rom_mem[37] = 8'h80; res_rom_mem[38] = 8'h02;
         res_rom_mem[39] = 8'h20; res_rom_mem[40] = 8'h10; res_rom_mem[41] = 8'h47;
-        res_rom_mem[42] = 8'h01; res_rom_mem[43] = 8'h00; res_rom_mem[44] = 8'h03;
-        res_rom_mem[45] = 8'h30; res_rom_mem[46] = 8'h03; res_rom_mem[47] = 8'h30;
+        res_rom_mem[42] = 8'h01; res_rom_mem[43] = 8'h30; res_rom_mem[44] = 8'h03;
+        res_rom_mem[45] = 8'h30; res_rom_mem[46] = 8'h03; res_rom_mem[47] = 8'h10;
         res_rom_mem[48] = 8'h02; res_rom_mem[49] = 8'h47; res_rom_mem[50] = 8'h01;
         res_rom_mem[51] = 8'h88; res_rom_mem[52] = 8'h03; res_rom_mem[53] = 8'h88;
         res_rom_mem[54] = 8'h03; res_rom_mem[55] = 8'h01; res_rom_mem[56] = 8'h04;
-        res_rom_mem[57] = 8'h22; res_rom_mem[58] = 8'hA0; res_rom_mem[59] = 8'h06;
-        res_rom_mem[60] = 8'h2A; res_rom_mem[61] = 8'h0B; res_rom_mem[62] = 8'h00;
-        res_rom_mem[63] = 8'h2A; res_rom_mem[64] = 8'hE0; res_rom_mem[65] = 8'h02;
-        res_rom_mem[66] = 8'h15; res_rom_mem[67] = 8'h0E; res_rom_mem[68] = 8'h8C;
-        res_rom_mem[69] = 8'h70; res_rom_mem[70] = 8'h01; res_rom_mem[71] = 8'h00;
-        res_rom_mem[72] = 8'h15; res_rom_mem[73] = 8'h0E; res_rom_mem[74] = 8'h8C;
-        res_rom_mem[75] = 8'h00; res_rom_mem[76] = 8'h21; res_rom_mem[77] = 8'h00;
-        res_rom_mem[78] = 8'h47; res_rom_mem[79] = 8'h01; res_rom_mem[80] = 8'h20;
-        res_rom_mem[81] = 8'h06; res_rom_mem[82] = 8'h80; res_rom_mem[83] = 8'h06;
-        res_rom_mem[84] = 8'h20; res_rom_mem[85] = 8'h04; res_rom_mem[86] = 8'h47;
-        res_rom_mem[87] = 8'h01; res_rom_mem[88] = 8'h20; res_rom_mem[89] = 8'h0A;
-        res_rom_mem[90] = 8'h80; res_rom_mem[91] = 8'h0A; res_rom_mem[92] = 8'h20;
-        res_rom_mem[93] = 8'h04; res_rom_mem[94] = 8'h47; res_rom_mem[95] = 8'h01;
-        res_rom_mem[96] = 8'h20; res_rom_mem[97] = 8'h0E; res_rom_mem[98] = 8'h80;
-        res_rom_mem[99] = 8'h0E; res_rom_mem[100]= 8'h20; res_rom_mem[101]= 8'h04;
-        res_rom_mem[102]= 8'h79; res_rom_mem[103]= 8'h32;
+        res_rom_mem[57] = 8'h31; res_rom_mem[58] = 8'h00; res_rom_mem[59] = 8'h22;
+        res_rom_mem[60] = 8'h20; res_rom_mem[61] = 8'h00; res_rom_mem[62] = 8'h2A;
+        res_rom_mem[63] = 8'h02; res_rom_mem[64] = 8'h00; res_rom_mem[65] = 8'h2A;
+        res_rom_mem[66] = 8'h20; res_rom_mem[67] = 8'h02; res_rom_mem[68] = 8'h31;
+        res_rom_mem[69] = 8'h01; res_rom_mem[70] = 8'h22; res_rom_mem[71] = 8'hA0;
+        res_rom_mem[72] = 8'h06; res_rom_mem[73] = 8'h2A; res_rom_mem[74] = 8'h0A;
+        res_rom_mem[75] = 8'h00; res_rom_mem[76] = 8'h2A; res_rom_mem[77] = 8'hE0;
+        res_rom_mem[78] = 8'h02; res_rom_mem[79] = 8'h38; res_rom_mem[80] = 8'h15;
+        res_rom_mem[81] = 8'h0E; res_rom_mem[82] = 8'h8C; res_rom_mem[83] = 8'h70;
+        res_rom_mem[84] = 8'h01; res_rom_mem[85] = 8'h00; res_rom_mem[86] = 8'h15;
+        res_rom_mem[87] = 8'h0E; res_rom_mem[88] = 8'h8C; res_rom_mem[89] = 8'h00;
+        res_rom_mem[90] = 8'h21; res_rom_mem[91] = 8'h00; res_rom_mem[92] = 8'h47;
+        res_rom_mem[93] = 8'h01; res_rom_mem[94] = 8'h20; res_rom_mem[95] = 8'h06;
+        res_rom_mem[96] = 8'h80; res_rom_mem[97] = 8'h06; res_rom_mem[98] = 8'h20;
+        res_rom_mem[99] = 8'h04; res_rom_mem[100]= 8'h47; res_rom_mem[101]= 8'h01;
+        res_rom_mem[102]= 8'h20; res_rom_mem[103]= 8'h0A; res_rom_mem[104]= 8'h80;
+        res_rom_mem[105]= 8'h0A; res_rom_mem[106]= 8'h20; res_rom_mem[107]= 8'h04;
+        res_rom_mem[108]= 8'h47; res_rom_mem[109]= 8'h01; res_rom_mem[110]= 8'h20;
+        res_rom_mem[111]= 8'h0E; res_rom_mem[112]= 8'h80; res_rom_mem[113]= 8'h0E;
+        res_rom_mem[114]= 8'h20; res_rom_mem[115]= 8'h04; res_rom_mem[116]= 8'h79;
+        res_rom_mem[117]= 8'hCE;
     end
 
     logic is_pnp_addr_wr, is_pnp_data_wr, is_pnp_rd, pnp_drive_rd;
@@ -183,9 +189,10 @@ module sb16_awe_pnp (
             res_idx_next = RES_START_IDX;
         end else if (pci_ce) begin
             if (!is_pnp_addr_wr && is_pnp_data_wr && (state_q != PNP_WAIT_KEY)) begin
-                if ((pnp_addr_q == 8'h03) &&
-                    (((wdata == 8'h00) && (csn_q == 8'h00)) || ((wdata != 8'h00) && (wdata == csn_q)))) begin
+                if ((pnp_addr_q == 8'h03) && (wdata == 8'h00) && (csn_q == 8'h00)) begin
                     res_idx_next = RES_START_IDX;
+                end else if ((pnp_addr_q == 8'h03) && (wdata != 8'h00) && (wdata == csn_q)) begin
+                    res_idx_next = 7'd0;
                 end else if ((pnp_addr_q == 8'h06) && (state_q == PNP_ISOLATION)) begin
                     res_idx_next = RES_START_IDX;
                 end
@@ -253,7 +260,7 @@ module sb16_awe_pnp (
                             res_idx_q  <= RES_START_IDX;
                         end else if ((wdata != 8'h00) && (wdata == csn_q)) begin
                             state_q    <= PNP_CONFIG;
-                            res_idx_q  <= RES_START_IDX;
+                            res_idx_q  <= 7'd0;
                         end else begin
                             state_q    <= PNP_SLEEP;
                         end
@@ -353,6 +360,7 @@ module sb16_awe_pnp (
     assign ldn0_active   = en_awe && ldn0_act_q;
     assign ldn2_active   = en_awe && ldn2_act_q;
     assign sb_base       = sb_base_q;
+    assign mpu_base      = mpu_base_q;
     assign opl_base      = opl_base_q;
     assign pnp_irq       = irq_q;
     assign pnp_irq_ovr   = irq_ovr_q;

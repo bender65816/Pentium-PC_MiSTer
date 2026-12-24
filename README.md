@@ -28,19 +28,20 @@ For detailed internal bus contracts, clock domain rules, and pipeline microarchi
 
 Both release bitstreams are compiled from **100% identical RTL** in Quartus Prime `17.0.2 Build 602` (the GUS build only enables the `PENTIUM_SOUND_GUS=1` macro) and close **172 / 172** TimeQuest checks (`>= 0.000 ns`, `TNS = 0.000`) across all four PVT corners (`Slow 1100mV 100C`, `Slow 1100mV -40C`, `Fast 1100mV 100C`, `Fast 1100mV -40C`) at `80.0 MHz` `clk_cpu`, `108.0 MHz` `clk_vga`, `45.1584 MHz` `clk_aud`, `90.3168 MHz` `clk_sdram`, and `148.54 MHz` `clk_hdmi`.
 
-| Metric | `PentiumPC.rbf` (AWE32, Seed 615) | `PentiumPC_GUS.rbf` (GUS, Seed 233) | Cyclone V Limit |
+| Metric | `PentiumPC.rbf` (AWE32, Seed 145) | `PentiumPC_GUS.rbf` (GUS, Seed 13) | Cyclone V Limit |
 |---|---:|---:|---:|
-| **ALMs** | `41,241` (`98%`) | `40,794` (`97%`) | `41,910` |
-| **Registers** | `38,842` | `37,535` | — |
-| **M10K RAM Blocks** | `534` (`97%`) | `530` (`96%`) | `553` |
+| **ALMs** | `41,269` (`98%`) | `40,808` (`97%`) | `41,910` |
+| **Registers** | `38,940` | `37,472` | — |
+| **M10K RAM Blocks** | `534` (`97%`, `0` drops) | `530` (`96%`, `0` drops) | `553` |
 | **Block Memory Bits** | `3,861,615` (`68%`) | `3,827,786` (`68%`) | `5,662,720` |
 | **DSP Blocks** | `36` (`32%`) | `35` (`31%`) | `112` |
 | **PLLs** | `5` (`83%`) | `5` (`83%`) | `6` |
 | **4-Corner STA Checks Passed** | `172 / 172` (`TNS = 0.000`) | `172 / 172` (`TNS = 0.000`) | `172` |
-| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.046 ns`** *(Slow 100C; `+0.272 ns` Slow -40C)* | **`+0.218 ns`** *(Slow 100C; `+0.261 ns` Slow -40C)* | `>= 0.000 ns` |
-| **Worst Setup WNS (All Clocks)** | **`+0.046 ns`** *(Slow 100C, `clk_cpu`; `clk_hdmi +0.146 ns`)* | **`+0.218 ns`** *(Slow 100C, `clk_cpu`; `clk_hdmi +0.488 ns`)* | `>= 0.000 ns` |
-| **Worst Hold WNS (All Clocks)** | **`+0.114 ns`** *(Fast -40C, `clk_vga`; `clk_cpu +0.118 ns`)* | **`+0.114 ns`** *(Fast -40C, `clk_cpu`)* | `>= 0.000 ns` |
-| **Worst Recovery / Removal / MPW** | `+4.229` / `+0.339` / `+0.461 ns` | `+3.207` / `+0.374` / `+0.461 ns` | `>= 0.000 ns` |
+| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.036 ns`** *(Slow 100C; `+0.041 ns` Slow -40C)* | **`+0.206 ns`** *(Slow 100C; `+0.475 ns` Slow -40C)* | `>= 0.000 ns` |
+| **`pll_hdmi` Setup WNS** | **`+0.477 ns`** *(Slow 100C; `+0.341 ns` Slow -40C)* | **`+0.256 ns`** *(Slow 100C; `+0.102 ns` Slow -40C)* | `>= 0.000 ns` |
+| **Worst Setup WNS (All Clocks)** | **`+0.036 ns`** *(Slow 100C, `clk_cpu`)* | **`+0.102 ns`** *(Slow -40C, `pll_hdmi`)* | `>= 0.000 ns` |
+| **Worst Hold WNS (All Clocks)** | **`+0.116 ns`** *(Fast -40C, `clk_aud`/`clk_vga`; `clk_cpu +0.118 ns`)* | **`+0.114 ns`** *(Fast -40C, `clk_cpu`)* | `>= 0.000 ns` |
+| **Worst Recovery / Removal / MPW** | `+4.341` / `+0.403` / `+0.461 ns` | `+4.037` / `+0.473` / `+0.461 ns` | `>= 0.000 ns` |
 
 ---
 
@@ -50,7 +51,7 @@ Place the firmware ROM images in `/media/fat/games/Pentium-PC/` on your MiSTer S
 
 | File | Size | `ioctl_index` | Purpose |
 |---|---:|---:|---|
-| `/media/fat/games/Pentium-PC/boot0.rom` | `256 KB` | `0x00` | System BIOS (open-source SeaBIOS `rel-1.16.3` or compatible 256 KB Socket 7 BIOS) |
+| `/media/fat/games/Pentium-PC/boot0.rom` | `256 KB` | `0x00` | System BIOS (open-source SeaBIOS `rel-1.16.3` or retail 256 KB Socket 7 Intel 430TX Award Modular BIOS v4.51PG) |
 | `/media/fat/games/Pentium-PC/boot1.rom` | `64 KB` | `0x40` | PCI VGA / VESA VBE 2.0 Option ROM (`102B:0519`) |
 | `/media/fat/games/Pentium-PC/boot2.rom` | `1 MB` | `0x80` | *(Optional, AWE32 variant)* Creative `EMU8000` 1 MB General MIDI Wave ROM |
 
@@ -68,7 +69,7 @@ I include [`fw/build_seabios.sh`](fw/build_seabios.sh) to fetch and build open-s
 #   fw/roms/boot1.rom (64 KB VBE 2.0 Option ROM for 102B:0519)
 ```
 
-The build script applies two targeted patches to SeaBIOS: an `ata_try_dma()` guard so `INT 13h` disk requests originating from Virtual-8086 mode (`CR0.PE = 1`) fall back cleanly to ATA PIO instead of handing paged V86 linear addresses to `PIIX4` Bus-Master DMA (real-mode DOS boots and native 32-bit OS drivers continue using full `SFF-8038i` Bus-Master DMA), and an authentic `100 ms` `~1 kHz` PIT Channel 2 Mode 3 POST beep on boot.
+The build script applies a small patch to SeaBIOS's `ata_try_dma()` so that `INT 13h` disk requests originating from Virtual-8086 mode (`CR0.PE = 1`) fall back cleanly to ATA PIO instead of handing paged V86 linear addresses to `PIIX4` Bus-Master DMA. Real-mode DOS boots and native 32-bit OS drivers continue using full `SFF-8038i` Bus-Master DMA.
 
 ---
 
@@ -97,7 +98,8 @@ The build script applies two targeted patches to SeaBIOS: an `ata_try_dma()` gua
 
 ### What Is Hardware-Accurate
 - **Full `P55C` Architectural Fidelity**: True 80-bit IEEE-754 x87 arithmetic (preserving 64-bit `FILD`/`FISTP` integer copies and `CW.PC` rounding), 57 MMX instructions aliased onto the x87 physical register file, full protected-mode segmentation/paging (`4 KB` and `4 MB` PSE pages), `VME`/`PVI`, `SMM` save/restore, and coherent `256 KB` L2 DMA snooping.
-- **Native PCI & ISA Hardware Programming Models**: Standard Intel `430TX`/`PIIX4` PCI Type-1 config space, `PIRQ[A:D]#` routing, `SFF-8038i` PRDT Bus-Master IDE, Matrox `MGA-2064W` + `TVP3026` register/scanout/blitter architecture, `CTL0044` ISA PnP v1.0a resource enumeration, `EMU8000` 4-point Remez FIR pitch interpolation + resonant LPF + 24-bit FX engine, and `ICS GF1` exact `617.4 kHz` voice clock scaling.
+- **Native PCI & ISA Hardware Programming Models**: Standard Intel `430TX`/`PIIX4` PCI Type-1 config space (`PIIX4` at `00:01.0..3`), `PIRQ[A:D]#` routing, `SFF-8038i` PRDT Bus-Master IDE, Matrox `MGA-2064W` + `TVP3026` register/scanout/blitter architecture, `CTL0044` ISA PnP v1.0a resource enumeration, `EMU8000` 4-point Remez FIR pitch interpolation + resonant LPF + 24-bit FX engine, and `ICS GF1` exact `617.4 kHz` voice clock scaling.
+- **Retail Socket 7 BIOS Compatibility (`boot0.rom`)**: Boots unmodified retail Intel 430TX Award Modular BIOS v4.51PG out of the box alongside open-source SeaBIOS, backed by `MC146818A` RTC `UIP` timing, pre-seeded checksum-valid CMOS defaults with warm-reset NVRAM persistence, `PIIX4` at `00:01.0..3`, ISA PnP v1.0a `CTL0044` auto-configuration, and `82077AA` single-`SIS` reset polling.
 - **Verbatim `Template_MiSTer` Framework**: The `sys/` directory is kept unmodified from `Template_MiSTer`, and HPS DDR3 allocations strictly avoid the `ascal` HDMI framebuffer window (`0x2000_0000..0x207F_FFFF`).
 
 ### Candid Cyclone V Engineering Tradeoffs & Gaps
@@ -106,7 +108,7 @@ The build script applies two targeted patches to SeaBIOS: an `ata_try_dma()` gua
 3. **SeaBIOS Virtual-8086 `INT 13h` PIO Fallback**: Unmodified SeaBIOS attempts `SFF-8038i` Bus-Master DMA even when `INT 13h` is invoked from Virtual-8086 mode (such as during Windows 95 real-mode/V86 disk accesses), where `ES:BX` is a paged linear address rather than a physical PRDT address. I patch SeaBIOS in [`fw/build_seabios.sh`](fw/build_seabios.sh) to fall back to PIO whenever `CR0.PE = 1`.
 4. **Overclocked Turbo Presets (`90 MHz` / `100 MHz`)**: TimeQuest 4-corner signoff is at `80.0 MHz`. The `90 MHz` and `100 MHz` OSD presets rely on positive silicon margin on individual DE10-Nano boards; drop back to `80 MHz` or `75 MHz` if you see instability.
 5. **Peripheral Stubs & Scope Limits**:
-   - `PIIX4` Fn 2 UHCI USB (`00:07.2`) and `LM78` hardware monitor (`0x295/0x296`) are register-level stubs for clean OS Plug-and-Play enumeration; there is no live USB host controller or analog sensor block.
+   - `PIIX4` Fn 2 UHCI USB (`00:01.2`) and `LM78` hardware monitor (`0x295/0x296`) are register-level stubs for clean OS Plug-and-Play enumeration; there is no live USB host controller or analog sensor block.
    - Matrox `MGA-2064W` `STORM` implements hardware 2D acceleration and untextured 3D Gouraud/Z-buffer rendering matching original Millennium silicon (hardware texture mapping was not part of the MGA-2064W).
    - `RTL8029AS` live network bridging depends on matching HPS mailbox support (`0x1FF0_0000`, `"PPCETH01"`) in `Main_MiSTer`; without an HPS bridge daemon, the NIC still enumerates and passes local loopback/register diagnostics cleanly.
 

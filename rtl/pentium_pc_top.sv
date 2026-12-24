@@ -19,6 +19,7 @@ module pentium_pc_top
     input  logic             por_rst,
     input  logic [1:0]       cfg_cpu_freq,
     input  logic             cfg_pci_div3,
+    input  logic             cfg_vga_a0000_wc,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,
     input  aud_mode_e        aud_mode,
@@ -92,18 +93,20 @@ module pentium_pc_top
     // Register quasi-static HPS OSD/serial configuration inputs into clk_cpu domain
     logic [1:0]  cfg_cpu_freq_q;
     logic        cfg_pci_div3_q;
+    logic        cfg_vga_a0000_wc_q;
     logic        cfg_id_440fx_q;
     logic [2:0]  cfg_ram_sz_q;
     aud_mode_e   aud_mode_q;
     logic [31:0] uart_speed_q;
 
     always_ff @(posedge clk_cpu) begin
-        cfg_cpu_freq_q <= cfg_cpu_freq;
-        cfg_pci_div3_q <= cfg_pci_div3;
-        cfg_id_440fx_q <= cfg_id_440fx;
-        cfg_ram_sz_q   <= cfg_ram_sz;
-        aud_mode_q     <= aud_mode;
-        uart_speed_q   <= uart_speed;
+        cfg_cpu_freq_q     <= cfg_cpu_freq;
+        cfg_pci_div3_q     <= cfg_pci_div3;
+        cfg_vga_a0000_wc_q <= cfg_vga_a0000_wc;
+        cfg_id_440fx_q     <= cfg_id_440fx;
+        cfg_ram_sz_q       <= cfg_ram_sz;
+        aud_mode_q         <= aud_mode;
+        uart_speed_q       <= uart_speed;
     end
 
     logic [1:0] pci_div_q;
@@ -407,11 +410,12 @@ module pentium_pc_top
     );
 
     mga2064w_top u_matrox (
-        .clk_cpu       (clk_cpu),
-        .pci_ce        (pci_ce),
-        .clk_vga       (clk_vga),
-        .rst           (sub_rst_other_q),
-        .vbe_ioctl     (rom_ioctl),
+        .clk_cpu          (clk_cpu),
+        .pci_ce           (pci_ce),
+        .clk_vga          (clk_vga),
+        .rst              (sub_rst_other_q),
+        .cfg_vga_a0000_wc (cfg_vga_a0000_wc_q),
+        .vbe_ioctl        (rom_ioctl),
         .vbe_wait      (vbe_wait),
         .pci_m2t       (pci_m2t),
         .pci_t2m       (pci_t2m_mga),

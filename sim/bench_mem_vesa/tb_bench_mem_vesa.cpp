@@ -56,6 +56,9 @@ struct __attribute__((packed)) BenchTelem {
     uint64_t cyc_ram_l1_mov32;
     uint64_t cyc_ram_l1_movq;
     uint64_t cyc_ram_l2_movsd;
+    uint64_t cyc_a0000_off_mov32;
+    uint64_t cyc_a0000_wc_mov32;
+    uint64_t cyc_a0000_wc_movq;
 };
 
 struct CalibratedDdr3 {
@@ -312,14 +315,17 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
     ddr.rd_cmds = 0; ddr.rd_beats = 0;
 
     dut->pc_rst = 0;
+    dut->cfg_vga_a0000_wc = 0;
 
-    const uint64_t MAX_CYC = 2000000ULL;
+    const uint64_t MAX_CYC = 2500000ULL;
     uint64_t start_cyc = cyc;
     uint8_t last_post = 0xFF;
     while ((cyc - start_cyc) < MAX_CYC) {
         step_cycle(false);
         if (dut->port80_post != last_post) {
             last_post = dut->port80_post;
+            if (last_post == 0x20u) dut->cfg_vga_a0000_wc = 0;
+            if (last_post == 0x21u) dut->cfg_vga_a0000_wc = 1;
         }
         if (dut->port80_post == 0xFEu && dut->dbg_halted) break;
     }
@@ -344,6 +350,10 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
         if (ddr.wram_peek32(0x4000u + i * 4u) != 0xCAFEBABEu) wram_errs++;
         uint32_t exp_movq = (i & 1u) ? 0x01234567u : 0x89ABCDEFu;
         if (ddr.wram_peek32(0x6000u + i * 4u) != exp_movq) wram_errs++;
+        if (ddr.wram_peek32(0xA000u + i * 4u) != 0x13572468u) wram_errs++;
+        if (ddr.wram_peek32(0xC000u + i * 4u) != 0x55AA33CCu) wram_errs++;
+        uint32_t exp_vga_movq = (i & 1u) ? 0xA1B2C3D4u : 0xE5F60718u;
+        if (ddr.wram_peek32(0xE000u + i * 4u) != exp_vga_movq) wram_errs++;
     }
 
     std::printf("\n==============================================================================\n");
@@ -373,6 +383,19 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
                 t.lfb_bytes, (unsigned long long)t.cyc_lfb_movq,
                 double(t.cyc_lfb_movq) / double(t.lfb_bytes / 8u),
                 mbs_80mhz(t.lfb_bytes, t.cyc_lfb_movq));
+    std::printf("------------------------------------------------------------------------------\n");
+    std::printf("  Mode-13h A0000 MOV32 (WC=Off): %7llu cyc (%5.2f cyc/dword) -> %7.2f MB/s @ 80 MHz\n",
+                (unsigned long long)t.cyc_a0000_off_mov32,
+                double(t.cyc_a0000_off_mov32) / double(t.lfb_bytes / 4u),
+                mbs_80mhz(t.lfb_bytes, t.cyc_a0000_off_mov32));
+    std::printf("  Mode-13h A0000 MOV32 (WC=On) : %7llu cyc (%5.2f cyc/dword) -> %7.2f MB/s @ 80 MHz\n",
+                (unsigned long long)t.cyc_a0000_wc_mov32,
+                double(t.cyc_a0000_wc_mov32) / double(t.lfb_bytes / 4u),
+                mbs_80mhz(t.lfb_bytes, t.cyc_a0000_wc_mov32));
+    std::printf("  Mode-13h A0000 MOVQ  (WC=On) : %7llu cyc (%5.2f cyc/qword) -> %7.2f MB/s @ 80 MHz\n",
+                (unsigned long long)t.cyc_a0000_wc_movq,
+                double(t.cyc_a0000_wc_movq) / double(t.lfb_bytes / 8u),
+                mbs_80mhz(t.lfb_bytes, t.cyc_a0000_wc_movq));
     std::printf("------------------------------------------------------------------------------\n");
     std::printf("  VGA 0x3DA Status Poll     : %7llu cyc / %u polls = %5.2f cyc/poll\n",
                 (unsigned long long)t.cyc_poll_3da, t.poll_3da_iters,

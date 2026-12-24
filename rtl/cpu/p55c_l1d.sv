@@ -393,7 +393,7 @@ module p55c_l1d
                 d_addr = cur_pa_q[11:3];
             end
             D_L1I_RD_TAG: begin
-                t_addr = cur_pa_q[11:5];
+                t_addr = l1i_req_paddr[11:5];
             end
             D_L1I_TAG: begin
                 t_addr = cur_pa_q[11:5];
@@ -575,13 +575,19 @@ module p55c_l1d
         m1_rdata = m1_merged_data;
     end
 
-    wire [63:0] ptw_wdata_c = cur_pa_q[2] ? {cur_wdata_q, 32'd0} : {32'd0, cur_wdata_q};
+    wire [63:0] ptw_wdata_c   = cur_pa_q[2] ? {cur_wdata_q, 32'd0} : {32'd0, cur_wdata_q};
+    wire [63:0] sb_uc_wdata_c = (ALIGN_IO_BUS && sb_head_e.is_io)
+                                ? ({32'd0, sb_head_e.data[31:0]} << {sb_head_e.paddr[2:0], 3'b000})
+                                : sb_head_e.data;
+    wire [7:0]  sb_uc_be_c    = (ALIGN_IO_BUS && sb_head_e.is_io)
+                                ? (sb_head_e.be << sb_head_e.paddr[2:0])
+                                : sb_head_e.be;
 
     always_comb begin
         host_req          = host_req_idle();
         host_req.smiact_n = smiact_n;
         host_req.wdata    = host_bwr_act_q ? lfb_rdata_q :
-                            ((st_q == D_PTW_ISS) ? ptw_wdata_c : sb_head_e.data);
+                            ((st_q == D_PTW_ISS) ? ptw_wdata_c : sb_uc_wdata_c);
 
         ptw_rsp_ready  = 1'b0;
         ptw_rsp_rvalid = 1'b0;
@@ -643,7 +649,7 @@ module p55c_l1d
                 host_req.burst4   = 1'b0;
                 host_req.smiact_n = sb_head_e.smiact_n;
                 host_req.addr     = sb_head_e.is_io ? sb_head_e.paddr : {sb_head_e.paddr[31:3], 3'b000};
-                host_req.be       = sb_head_e.be;
+                host_req.be       = sb_uc_be_c;
             end
 
             D_PTW_HIT: begin
@@ -737,12 +743,8 @@ module p55c_l1d
 
         new_e.valid    = 1'b1;
         new_e.paddr    = wb_st_paddr;
-        new_e.data     = (ALIGN_IO_BUS && wb_st_is_io)
-                         ? ({32'd0, wb_st_wdata[31:0]} << {wb_st_paddr[2:0], 3'b000})
-                         : wb_st_wdata;
-        new_e.be       = (ALIGN_IO_BUS && wb_st_is_io)
-                         ? (wb_st_be << wb_st_paddr[2:0])
-                         : wb_st_be;
+        new_e.data     = wb_st_wdata;
+        new_e.be       = wb_st_be;
         new_e.uncached = wb_st_uncached;
         new_e.is_io    = wb_st_is_io;
         new_e.lock     = wb_st_lock;
@@ -751,7 +753,7 @@ module p55c_l1d
         for (int i = 0; i < 2; i = i + 1) begin
             if (do_push && (eff_cnt == i[1:0])) begin
                 sb_next_e[i]        = new_e;
-                sb_next_be[i]       = wb_st_is_io ? 8'h00 : wb_st_be;
+                sb_next_be[i]       = (wb_st_is_io || (wb_st_paddr[31:17] == 15'h0005)) ? 8'h00 : wb_st_be;
                 sb_idx_eq_next_c[i] = cmp_nw;
             end else if (sb_pop) begin
                 if (i == 0) begin
@@ -859,6 +861,13 @@ module p55c_l1d
                 D_IDLE: begin
                     beat_q      <= 2'd0;
                     uc_rdy_q    <= 1'b0;
+                    cur_pa_q    <= (ptw_req_valid && sb_empty) ? ptw_req_paddr : m1_paddr;
+                    cur_we_q    <= ptw_req_we;
+                    cur_wdata_q <= ptw_req_wdata;
+                    cur_meta_q  <= meta_q;
+                    uc_is_io_q  <= m1_io_q;
+                    uc_be_q     <= (ALIGN_IO_BUS && m1_io_q) ? (m1_be << m1_paddr[2:0]) : m1_be;
+                    uc_lock_q   <= m1_lock_q;
                     evict_tag_q <= sel_tag20(pick_victim(meta_q[3:0], meta_q[10:8]), t0_q, t1_q, t2_q, t3_q);
                     if (snoop_req.valid && !snp_done_q) begin
                         snp_addr_q <= snoop_req.addr;
@@ -878,23 +887,16 @@ module p55c_l1d
                             st_q <= D_SPEC_ISS;
                         end
                     end else if (ptw_req_valid && sb_empty) begin
-                        cur_pa_q    <= ptw_req_paddr;
-                        cur_we_q    <= ptw_req_we;
-                        cur_wdata_q <= ptw_req_wdata;
-                        st_q        <= D_PTW_RD_TAG;
+                        st_q <= D_PTW_RD_TAG;
                     end else if (m1_val_q && m1_recheck_q) begin
                         st_q <= D_IDLE;
                     end else if (!sb_empty && (sb_full || m1_hold || l1i_req_valid || !(m1_val_q && m1_tlb_ok && m1_hit))) begin
                         automatic logic sb0_bypass_tag = sb_head_e.is_io ||
+                            (sb_head_e.paddr[31:17] == 15'h0005) ||
                             ((sb_head_e.paddr[31:28] != 4'h0) && (sb_head_e.paddr[31:17] != 15'h7F6D) && (sb_head_e.paddr[31:16] != 16'hFFFF));
                         st_q <= sb0_bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
-                    end else if (m1_val_q && m1_tlb_ok && !m1_hit && !m1_flush) begin
+                    end else if (!m1_hold && m1_val_q && m1_tlb_ok && !m1_hit && !m1_flush) begin
                         fill_aborted_q <= 1'b0;
-                        cur_pa_q       <= m1_paddr;
-                        cur_meta_q <= meta_q;
-                        uc_is_io_q <= m1_io_q;
-                        uc_be_q    <= (ALIGN_IO_BUS && m1_io_q) ? (m1_be << m1_paddr[2:0]) : m1_be;
-                        uc_lock_q  <= m1_lock_q;
                         if (m1_io_q || m1_lock_q || m1_pcd || cache_disable ||
                             (m1_paddr[31:17] == 15'h0005)) begin
                             st_q <= D_UC_RD_ISS;
@@ -908,8 +910,7 @@ module p55c_l1d
                             else                          st_q <= D_FILL_ISS;
                         end
                     end else if (l1i_req_valid) begin
-                        cur_pa_q <= l1i_req_paddr;
-                        st_q     <= D_L1I_RD_TAG;
+                        st_q <= D_L1I_RD_TAG;
                     end
                 end
 
@@ -1041,6 +1042,7 @@ module p55c_l1d
                     sb1_cache_ok   = !sb_q[1].is_io && !sb_q[1].uncached && !sb_q[1].lock &&
                                      !cache_disable && (sb_q[1].paddr[31:17] != 15'h0005);
                     sb1_bypass_tag = sb_q[1].is_io ||
+                                     (sb_q[1].paddr[31:17] == 15'h0005) ||
                                      ((sb_q[1].paddr[31:28] != 4'h0) && (sb_q[1].paddr[31:17] != 15'h7F6D) && (sb_q[1].paddr[31:16] != 16'hFFFF));
                     if (e.is_io || e.uncached || e.lock || cache_disable ||
                         (e.paddr[31:17] == 15'h0005)) begin
@@ -1062,6 +1064,7 @@ module p55c_l1d
                         automatic logic can_chain = (sb_cnt_q == 2'd2) && !(snoop_req.valid && !snp_done_q) &&
                                                     !spec_req_valid && !ptw_req_valid && !a1_rd_valid && !m1_val_q && !l1i_req_valid;
                         automatic logic sb1_bypass_tag = sb_q[1].is_io ||
+                                                    (sb_q[1].paddr[31:17] == 15'h0005) ||
                                                     ((sb_q[1].paddr[31:28] != 4'h0) && (sb_q[1].paddr[31:17] != 15'h7F6D) && (sb_q[1].paddr[31:16] != 16'hFFFF));
                         if (can_chain) st_q <= sb1_bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
                         else           st_q <= D_IDLE;
@@ -1109,7 +1112,8 @@ module p55c_l1d
                 end
 
                 D_L1I_RD_TAG: begin
-                    tb_cmp_tag_q <= cur_pa_q[31:12];
+                    cur_pa_q     <= l1i_req_paddr;
+                    tb_cmp_tag_q <= l1i_req_paddr[31:12];
                     st_q         <= D_L1I_TAG;
                 end
 

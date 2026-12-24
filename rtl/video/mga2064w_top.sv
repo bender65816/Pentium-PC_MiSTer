@@ -13,6 +13,7 @@ module mga2064w_top
     input  logic       pci_ce,
     input  logic       clk_vga,
     input  logic       rst,
+    input  logic       cfg_vga_a0000_wc, // OSD O[15]: Mode-13h Chain-4 / flat A0000 WC enable
     input  rom_ioctl_t vbe_ioctl,      // boot1.rom (index 8'h40) 64 KB VBE ROM download
     output logic       vbe_wait,
     input  pci_m2t_t   pci_m2t,
@@ -89,6 +90,8 @@ module mga2064w_top
     logic [1:0]  vmem_win_mode;
     logic        vga_mgamode;
     logic        vga_io_color_sel;
+    logic        vga_a0000_flat_ok;
+    logic [6:0]  vga_a0000_bank;
 
     logic        vga_io_valid, vga_io_we, vga_io_ready;
     logic [6:0]  vga_io_port;
@@ -371,8 +374,11 @@ module mga2064w_top
     logic [7:0]  wc_be_q;
     logic [6:0]  wc_idle_q;
 
-    wire         lfb_wr_req     = sel_bar1 && pci_m2t.we;
-    wire [19:0]  lfb_in_qw      = pci_m2t.addr[22:3];
+    wire         vga_wc_en      = cfg_vga_a0000_wc && vga_a0000_flat_ok;
+    wire         sel_vga_wc     = sel_vga_pci && pci_m2t.we && !pci_m2t.addr[16] && vga_wc_en;
+    wire         lfb_wr_req     = (sel_bar1 && pci_m2t.we) || sel_vga_wc;
+    wire [19:0]  lfb_in_qw      = sel_vga_wc ? {vga_a0000_bank, pci_m2t.addr[15:3]}
+                                             : pci_m2t.addr[22:3];
     wire [7:0]   lfb_in_be8     = pci_m2t.addr[2] ? {pci_m2t.be, 4'h0} : {4'h0, pci_m2t.be};
     wire [63:0]  lfb_in_data64  = {pci_m2t.wdata, pci_m2t.wdata};
     wire [1:0]   next_wr_slot   = wr_slot_q + 2'd1;
@@ -386,7 +392,8 @@ module mga2064w_top
     wire         lfb_wr_fire    = pci_ce && lfb_wr_req && lfb_wr_rdy;
     wire         other_mga_req  = vbe_pend_q || isa_io_hit || isa_mem_hit ||
                                   (pci_m2t.valid && (pci_cfg_hit || rom_hit || bar0_hit ||
-                                                     vga_pci_hit || pci_io_vga_hit || (bar1_hit && !pci_m2t.we)));
+                                                     (vga_pci_hit && !(pci_m2t.we && !pci_m2t.addr[16] && vga_wc_en)) ||
+                                                     pci_io_vga_hit || (bar1_hit && !pci_m2t.we)));
     wire         lfb_flush_trig = other_mga_req || (wc_idle_q == 7'd127);
     wire         do_push_wc     = wc_v_q && wc_can_push &&
                                   ((lfb_wr_fire && (lfb_in_be8 != 8'h00) && !lfb_same_qw) ||
@@ -708,7 +715,7 @@ module mga2064w_top
     assign idump_rd_valid     = !lfb_wc_busy && mgab1_valid && !mgab1_we && mgab1_is_dmawin;
 
     logic pci_vmem_hit;
-    assign pci_vmem_hit = sel_rom || (sel_bar1 && !pci_m2t.we) || sel_vga_pci;
+    assign pci_vmem_hit = sel_rom || (sel_bar1 && !pci_m2t.we) || (sel_vga_pci && !sel_vga_wc);
 
     always_comb begin
         vmem_valid  = !lfb_wc_busy && (vbe_pend_q || pci_vmem_hit || isa_mem_hit);
@@ -834,10 +841,12 @@ module mga2064w_top
         .vmem_be          (vmem_be),
         .vmem_rdata       (vmem_rdata),
         .vmem_ready       (vmem_ready),
-        .vmem_ram_en      (vmem_ram_en),
-        .vmem_win_mode    (vmem_win_mode),
-        .vga_mgamode      (vga_mgamode),
-        .vga_io_color_sel (vga_io_color_sel),
+        .vmem_ram_en       (vmem_ram_en),
+        .vmem_win_mode     (vmem_win_mode),
+        .vga_mgamode       (vga_mgamode),
+        .vga_io_color_sel  (vga_io_color_sel),
+        .vga_a0000_flat_ok (vga_a0000_flat_ok),
+        .vga_a0000_bank    (vga_a0000_bank),
         .vga_ddr_req      (vga_ddr_req),
         .vga_ddr_rsp      (vga_ddr_rsp),
         .scan_cfg         (scan_cfg),

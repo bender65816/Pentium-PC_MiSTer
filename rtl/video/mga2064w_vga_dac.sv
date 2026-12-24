@@ -49,6 +49,8 @@ module mga2064w_vga_dac
     output logic [1:0]  vmem_win_mode,
     output logic        vga_mgamode,
     output logic        vga_io_color_sel,
+    output logic        vga_a0000_flat_ok,
+    output logic [6:0]  vga_a0000_bank,
 
     output ddr3_req_t   vga_ddr_req,
     input  ddr3_rsp_t   vga_ddr_rsp,
@@ -1059,10 +1061,15 @@ module mga2064w_vga_dac
     // -------------------------------------------------------------------------
     // Export decoded scanout configuration
     // -------------------------------------------------------------------------
-    assign vmem_ram_en      = misc_q[1];
-    assign vmem_win_mode    = gr06_q[3:2];
-    assign vga_mgamode      = crtcext3_q[3];
-    assign vga_io_color_sel = misc_q[0];
+    assign vmem_ram_en       = misc_q[1];
+    assign vmem_win_mode     = gr06_q[3:2];
+    assign vga_mgamode       = crtcext3_q[3];
+    assign vga_io_color_sel  = misc_q[0];
+    assign vga_a0000_flat_ok = misc_q[1] && (crtcext3_q[3] ||
+                               (sr04_q[1] && gr06_q[0] && (gr06_q[3:2] == 2'b01) &&
+                                (sr02_q == 4'hF) && (gr05_q[1:0] == 2'd0) &&
+                                (gr03_q == 5'd0) && (gr01_q == 4'h0) && (gr08_q == 8'hFF)));
+    assign vga_a0000_bank    = crtcext3_q[3] ? crtcext4_q : 7'd0;
 
     always_comb begin
         logic [8:0]  htot_c, hdisp_c, hss_c, hse_c;

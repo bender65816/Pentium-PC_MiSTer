@@ -43,11 +43,12 @@ module p1e_syn_top
     assign {vbe_ioctl, pci_m2t, isa_req, ddr3_scan_rsp, ddr3_draw_rsp} = in_sr_q;
 
     mga2064w_top u_dut (
-        .clk_cpu       (clk_cpu),
-        .pci_ce        (1'b1),
-        .clk_vga       (clk_vga),
-        .rst           (rst),
-        .vbe_ioctl     (vbe_ioctl),
+        .clk_cpu          (clk_cpu),
+        .pci_ce           (1'b1),
+        .clk_vga          (clk_vga),
+        .rst              (rst),
+        .cfg_vga_a0000_wc (1'b0),
+        .vbe_ioctl        (vbe_ioctl),
         .vbe_wait      (vbe_wait),
         .pci_m2t       (pci_m2t),
         .pci_t2m       (pci_t2m),

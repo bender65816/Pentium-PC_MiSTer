@@ -47,20 +47,23 @@ struct __attribute__((packed)) BenchTelem {
     uint64_t cyc_ram_l1_mov32;
     uint64_t cyc_ram_l1_movq;
     uint64_t cyc_ram_l2_movsd;
+    uint64_t cyc_a0000_off_mov32;
+    uint64_t cyc_a0000_wc_mov32;
+    uint64_t cyc_a0000_wc_movq;
 };
 
 static inline void outb(uint16_t port, uint8_t v) {
-    __asm__ volatile ("outb %0, %1" :: "a"(v), "Nd"(port));
+    __asm__ volatile ("outb %0, %1" :: "a"(v), "Nd"(port) : "memory");
 }
 
 static inline uint8_t inb(uint16_t port) {
     uint8_t v;
-    __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
+    __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port) : "memory");
     return v;
 }
 
 static inline void outl(uint16_t port, uint32_t v) {
-    __asm__ volatile ("outl %0, %1" :: "a"(v), "Nd"(port));
+    __asm__ volatile ("outl %0, %1" :: "a"(v), "Nd"(port) : "memory");
 }
 
 static inline uint64_t rdtsc64(void) {
@@ -265,16 +268,16 @@ void bench_main(void) {
         // Immediate read-after-write without explicit fence!
         uint32_t v0 = lfb32[0];
         uint32_t v1 = lfb32[1];
-        if (v0 != 0xBEEFEE44u) errs++;
-        if (v1 != 0x99667788u) errs++;
+        if (v0 != 0xBEEFEE44u) errs |= 1u;
+        if (v1 != 0x99667788u) errs |= 2u;
         for (uint32_t y = 1; y < 16; ++y) {
-            if (lfb32[y * 160u + 0u] != (0x11223344u + y)) errs++;
-            if (lfb32[y * 160u + 1u] != (0x55667788u + y)) errs++;
+            if (lfb32[y * 160u + 0u] != (0x11223344u + y)) errs |= 4u;
+            if (lfb32[y * 160u + 1u] != (0x55667788u + y)) errs |= 8u;
         }
         // Also touch BAR0 HSTREG STATUS (0x1E14) right after an LFB write
         lfb32[3] = 0xDEAD1234u;
         (void)*(volatile uint32_t *)(BAR0_BASE + 0x1E14u);
-        if (lfb32[3] != 0xDEAD1234u) errs++;
+        if (lfb32[3] != 0xDEAD1234u) errs |= 16u;
         t->raw_err_cnt = errs;
     }
 
@@ -488,6 +491,103 @@ void bench_main(void) {
             uint64_t t1 = rdtsc64();
             t->cyc_ram_l2_movsd = t1 - t0;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Legacy VGA 0xA0000 Mode-13h (320x200x8 Chain-4) — OSD O[15] Off vs On
+    // -------------------------------------------------------------------------
+    {
+        // Program standard IBM VGA Mode 13h registers (CRTCEXT3=0x00, SR02=0x0F,
+        // SR04=0x08 Chain-4, GR01=0x00, GR03=0x00, GR05=0x40, GR06=0x05, GR08=0xFF)
+        outb(0x3DE, 0x03); outb(0x3DF, 0x00);
+        outb(0x3C4, 0x02); outb(0x3C5, 0x0F);
+        outb(0x3C4, 0x04); outb(0x3C5, 0x08);
+        outb(0x3CE, 0x01); outb(0x3CF, 0x00);
+        outb(0x3CE, 0x03); outb(0x3CF, 0x00);
+        outb(0x3CE, 0x05); outb(0x3CF, 0x40);
+        outb(0x3CE, 0x06); outb(0x3CF, 0x05);
+        outb(0x3CE, 0x08); outb(0x3CF, 0xFF);
+
+        // 11a: POST 0x20 -> harness holds cfg_vga_a0000_wc = 0 (OSD Off, stock non-WC)
+        outb(0x80, 0x20);
+        {
+            uint32_t dst = 0x000AA000u;
+            uint32_t iters = LFB_BYTES / 64u;
+            uint32_t pat = 0x13572468u;
+            uint64_t t0 = rdtsc64();
+            __asm__ volatile (
+                "1:\n\t"
+                "movl %2,  0(%0); movl %2,  4(%0); movl %2,  8(%0); movl %2, 12(%0)\n\t"
+                "movl %2, 16(%0); movl %2, 20(%0); movl %2, 24(%0); movl %2, 28(%0)\n\t"
+                "movl %2, 32(%0); movl %2, 36(%0); movl %2, 40(%0); movl %2, 44(%0)\n\t"
+                "movl %2, 48(%0); movl %2, 52(%0); movl %2, 56(%0); movl %2, 60(%0)\n\t"
+                "addl $64, %0; decl %1; jnz 1b\n\t"
+                : "+r"(dst), "+r"(iters) : "r"(pat) : "cc", "memory"
+            );
+            (void)*(volatile uint32_t *)0x000AA000u;
+            uint64_t t1 = rdtsc64();
+            t->cyc_a0000_off_mov32 = t1 - t0;
+        }
+
+        // 11b: POST 0x21 -> harness asserts cfg_vga_a0000_wc = 1 (OSD On, Mode-13h WC!)
+        outb(0x80, 0x21);
+        (void)inb(0x3DA); // Allow 2-cycle OSD synchronizer FF in pentium_pc_top to settle
+        {
+            uint32_t dst = 0x000AC000u;
+            uint32_t iters = LFB_BYTES / 64u;
+            uint32_t pat = 0x55AA33CCu;
+            uint64_t t0 = rdtsc64();
+            __asm__ volatile (
+                "1:\n\t"
+                "movl %2,  0(%0); movl %2,  4(%0); movl %2,  8(%0); movl %2, 12(%0)\n\t"
+                "movl %2, 16(%0); movl %2, 20(%0); movl %2, 24(%0); movl %2, 28(%0)\n\t"
+                "movl %2, 32(%0); movl %2, 36(%0); movl %2, 40(%0); movl %2, 44(%0)\n\t"
+                "movl %2, 48(%0); movl %2, 52(%0); movl %2, 56(%0); movl %2, 60(%0)\n\t"
+                "addl $64, %0; decl %1; jnz 1b\n\t"
+                : "+r"(dst), "+r"(iters) : "r"(pat) : "cc", "memory"
+            );
+            (void)*(volatile uint32_t *)0x000AC000u;
+            uint64_t t1 = rdtsc64();
+            t->cyc_a0000_wc_mov32 = t1 - t0;
+        }
+        {
+            static const uint64_t vga_mpat = 0xA1B2C3D4E5F60718ULL;
+            uint32_t dst = 0x000AE000u;
+            uint32_t iters = LFB_BYTES / 64u;
+            uint64_t t0 = rdtsc64();
+            __asm__ volatile (
+                "movq (%2), %%mm0\n\t"
+                "1:\n\t"
+                "movq %%mm0,  0(%0); movq %%mm0,  8(%0); movq %%mm0, 16(%0); movq %%mm0, 24(%0)\n\t"
+                "movq %%mm0, 32(%0); movq %%mm0, 40(%0); movq %%mm0, 48(%0); movq %%mm0, 56(%0)\n\t"
+                "addl $64, %0; decl %1; jnz 1b\n\t"
+                "emms\n\t"
+                : "+r"(dst), "+r"(iters) : "r"(&vga_mpat) : "cc", "memory"
+            );
+            (void)*(volatile uint32_t *)0x000AE000u;
+            uint64_t t1 = rdtsc64();
+            t->cyc_a0000_wc_movq = t1 - t0;
+        }
+
+        // 11c: Immediate RAW + MapMask auto-flush safety check at 0xA9000
+        {
+            volatile uint8_t  *v8  = (volatile uint8_t  *)0x000A9000u;
+            volatile uint16_t *v16 = (volatile uint16_t *)0x000A9000u;
+            volatile uint32_t *v32 = (volatile uint32_t *)0x000A9000u;
+            v32[0] = 0x11223344u;
+            v8[1]  = 0x77u;
+            v16[1] = 0xCCDDu;
+            if (v32[0] != 0xCCDD7744u) t->raw_err_cnt |= 32u;
+            // Change SR02 MapMask to 0x03 (disables WC automatically after flushing pending WC!)
+            v32[1] = 0x88776655u;
+            outb(0x3C4, 0x02); outb(0x3C5, 0x03);
+            v32[1] = 0xEEEEEEEEu; // Only lower 2 bytes [1:0] should overwrite!
+            if (v32[1] != 0x8877EEEEu) t->raw_err_cnt |= 64u;
+            outb(0x3C4, 0x02); outb(0x3C5, 0x0F);
+        }
+
+        // Restore MGA native mode
+        outb(0x3DE, 0x03); outb(0x3DF, 0x80);
     }
 
     t->magic  = 0xBEEF2064u;

@@ -40,6 +40,7 @@ module p55c_core
     logic [31:0] arch_eip_q;
     logic [31:0] dbg_eip_q;
     logic [31:0] eflags_q;
+    (* dont_merge, maxfan = 8 *) logic eflags_if_fast_q;
     seg_desc_t   seg_q [0:7];      // ES, CS, SS, DS, FS, GS, LDTR, TR
     logic [7:0]  seg_flat_q;       // Cached 4 GB flat-segment flags (base==0 && limit==4G-1 && usable)
     logic [1:0]  cpl_q;
@@ -918,6 +919,8 @@ module p55c_core
         logic        mem_is_lin;
         logic        mem_is_phys;
         logic [3:0]  mem_bytes;
+        logic        agi_rdy;
+        logic [31:0] agi_val;
         logic [31:0] esp_after_op;
         logic        esp_upd;
         logic        fault_valid;
@@ -952,6 +955,8 @@ module p55c_core
         logic        mem_is_wr;
         logic        mem_is_io;
         logic [3:0]  mem_bytes;
+        logic        agi_rdy;
+        logic [31:0] agi_val;
         logic [31:0] esp_after_op;
         logic        esp_upd;
         logic        fault_valid;
@@ -973,6 +978,7 @@ module p55c_core
         logic        alu_is_inc_dec;
         logic        alu_is_neg;
         logic        alu_is_logic;
+        logic        alu_is_shift;
         logic [1:0]  alu_logic_sel;
         logic        is_multi_op;
         logic        is_md_uop;
@@ -1014,6 +1020,9 @@ module p55c_core
         logic        mem_is_io;
         logic [3:0]  mem_bytes;
         logic [31:0] mem_rdata;
+        logic        agi_rdy;
+        logic        agi_from_mem;
+        logic [31:0] agi_val;
         logic [31:0] esp_after_op;
         logic        esp_upd;
         logic        fault_valid;
@@ -1239,7 +1248,7 @@ module p55c_core
     logic [31:0] fstr_nsi_c, fstr_ndi_c, fstr_ncx_c;
     logic        fstr_rem_nz_c, fstr_do_yield_c, fstr_is_end_c;
     wire         fstr_irq_now_c = (smi_pend_q && !in_smm_q) || (nmi_pend_q && !nmi_masked_q && !in_smm_q) ||
-                                  (intr_in_q && eflags_q[FL_IF] && !int_shadow_q);
+                                  (intr_in_q && eflags_if_fast_q && !int_shadow_q);
 
     always_comb begin
         logic [31:0] step_b, nsi_raw, ndi_raw;
@@ -2037,18 +2046,84 @@ module p55c_core
     end
 
     // =========================================================================
-    // Stage A1: AGI Check, 3-Input AGU & Linear Address Generation -> DTLB Launch
+    // Stage A1: Registered M1/M2/EX->A1 AGI Bypass, 3-Input AGU & DTLB Launch
     // =========================================================================
+    wire        ex_agi_rdy_c = m2_ex_q.agi_rdy;
+    wire [31:0] ex_agi_val_c = m2_ex_q.agi_from_mem ? m2_ex_q.mem_rdata : m2_ex_q.agi_val;
+
+    logic        a1_base_pipe_hit_c, a1_base_haz_c;
+    logic [31:0] a1_base_pipe_val_c;
+    logic        a1_idx_pipe_hit_c,  a1_idx_haz_c;
+    logic [31:0] a1_idx_pipe_val_c;
+
     always_comb begin
-        logic m1_w, m2_w, ex_w;
-        m1_w = a1_m1_q.valid && !a1_m1_q.fault_valid && (a1_m1_q.dst_id < 5'd16);
-        m2_w = m1_m2_q.valid && !m1_m2_q.fault_valid && (m1_m2_q.dst_id < 5'd16);
-        ex_w = m2_ex_q.valid && !m2_ex_q.fault_valid && (m2_ex_q.dst_id < 5'd16);
-        a1_ld_hazard = d2_a1_q.valid && (
-            (m1_w && ((d2_a1_q.agu_base_id == a1_m1_q.dst_id) || (d2_a1_q.agu_idx_id == a1_m1_q.dst_id))) ||
-            (m2_w && ((d2_a1_q.agu_base_id == m1_m2_q.dst_id) || (d2_a1_q.agu_idx_id == m1_m2_q.dst_id))) ||
-            (ex_w && ((d2_a1_q.agu_base_id == m2_ex_q.dst_id) || (d2_a1_q.agu_idx_id == m2_ex_q.dst_id)))
-        );
+        logic        need_b, m1_b_dst, m1_b_esp, m1_b_str, m1_b_m, m1_b_rdy;
+        logic        m2_b_dst, m2_b_esp, m2_b_str, m2_b_m, m2_b_rdy;
+        logic        ex_b_dst, ex_b_esp, ex_b_str, ex_b_m, ex_b_rdy;
+        logic        need_i, m1_i_dst, m1_i_esp, m1_i_str, m1_i_m, m1_i_rdy;
+        logic        m2_i_dst, m2_i_esp, m2_i_str, m2_i_m, m2_i_rdy;
+        logic        ex_i_dst, ex_i_esp, ex_i_str, ex_i_m, ex_i_rdy;
+        logic [4:0]  bid, iid;
+
+        bid      = d2_a1_q.agu_base_id;
+        need_b   = (bid < 5'd16);
+        m1_b_dst = a1_m1_q.valid && !a1_m1_q.fault_valid && (a1_m1_q.dst_id == bid);
+        m1_b_esp = a1_m1_q.valid && !a1_m1_q.fault_valid && d2_a1_q.base_is_esp && a1_m1_q.esp_upd && !m1_b_dst;
+        m1_b_str = a1_m1_q.valid && !a1_m1_q.fault_valid && a1_m1_q.meta.fstr_step &&
+                   (bid == R_ESI || bid == R_EDI || bid == R_ECX);
+        m1_b_m   = need_b && (m1_b_dst || m1_b_esp || m1_b_str);
+        m1_b_rdy = (m1_b_dst && a1_m1_q.agi_rdy) || m1_b_esp;
+
+        m2_b_dst = m1_m2_q.valid && !m1_m2_q.fault_valid && (m1_m2_q.dst_id == bid);
+        m2_b_esp = m1_m2_q.valid && !m1_m2_q.fault_valid && d2_a1_q.base_is_esp && m1_m2_q.esp_upd && !m2_b_dst;
+        m2_b_str = m1_m2_q.valid && !m1_m2_q.fault_valid && m1_m2_q.meta.fstr_step &&
+                   (bid == R_ESI || bid == R_EDI || bid == R_ECX);
+        m2_b_m   = need_b && (m2_b_dst || m2_b_esp || m2_b_str);
+        m2_b_rdy = (m2_b_dst && m1_m2_q.agi_rdy) || m2_b_esp;
+
+        ex_b_dst = m2_ex_q.valid && !m2_ex_q.fault_valid && (m2_ex_q.dst_id == bid);
+        ex_b_esp = m2_ex_q.valid && !m2_ex_q.fault_valid && d2_a1_q.base_is_esp && m2_ex_q.esp_upd && !ex_b_dst;
+        ex_b_str = m2_ex_q.valid && !m2_ex_q.fault_valid && m2_ex_q.meta.fstr_step &&
+                   (bid == R_ESI || bid == R_EDI || bid == R_ECX);
+        ex_b_m   = need_b && (ex_b_dst || ex_b_esp || ex_b_str);
+        ex_b_rdy = (ex_b_dst && ex_agi_rdy_c) || ex_b_esp;
+
+        a1_base_pipe_hit_c = m1_b_m || m2_b_m || ex_b_m;
+        a1_base_haz_c      = m1_b_m ? !m1_b_rdy : m2_b_m ? !m2_b_rdy : ex_b_m ? !ex_b_rdy : 1'b0;
+        a1_base_pipe_val_c = m1_b_m ? (m1_b_esp ? a1_m1_q.esp_after_op : a1_m1_q.agi_val) :
+                             m2_b_m ? (m2_b_esp ? m1_m2_q.esp_after_op : m1_m2_q.agi_val) :
+                                      (ex_b_esp ? m2_ex_q.esp_after_op : ex_agi_val_c);
+
+        iid      = d2_a1_q.agu_idx_id;
+        need_i   = (iid < 5'd16);
+        m1_i_dst = a1_m1_q.valid && !a1_m1_q.fault_valid && (a1_m1_q.dst_id == iid);
+        m1_i_esp = a1_m1_q.valid && !a1_m1_q.fault_valid && (iid == R_ESP) && a1_m1_q.esp_upd && !m1_i_dst;
+        m1_i_str = a1_m1_q.valid && !a1_m1_q.fault_valid && a1_m1_q.meta.fstr_step &&
+                   (iid == R_ESI || iid == R_EDI || iid == R_ECX);
+        m1_i_m   = need_i && (m1_i_dst || m1_i_esp || m1_i_str);
+        m1_i_rdy = (m1_i_dst && a1_m1_q.agi_rdy) || m1_i_esp;
+
+        m2_i_dst = m1_m2_q.valid && !m1_m2_q.fault_valid && (m1_m2_q.dst_id == iid);
+        m2_i_esp = m1_m2_q.valid && !m1_m2_q.fault_valid && (iid == R_ESP) && m1_m2_q.esp_upd && !m2_i_dst;
+        m2_i_str = m1_m2_q.valid && !m1_m2_q.fault_valid && m1_m2_q.meta.fstr_step &&
+                   (iid == R_ESI || iid == R_EDI || iid == R_ECX);
+        m2_i_m   = need_i && (m2_i_dst || m2_i_esp || m2_i_str);
+        m2_i_rdy = (m2_i_dst && m1_m2_q.agi_rdy) || m2_i_esp;
+
+        ex_i_dst = m2_ex_q.valid && !m2_ex_q.fault_valid && (m2_ex_q.dst_id == iid);
+        ex_i_esp = m2_ex_q.valid && !m2_ex_q.fault_valid && (iid == R_ESP) && m2_ex_q.esp_upd && !ex_i_dst;
+        ex_i_str = m2_ex_q.valid && !m2_ex_q.fault_valid && m2_ex_q.meta.fstr_step &&
+                   (iid == R_ESI || iid == R_EDI || iid == R_ECX);
+        ex_i_m   = need_i && (ex_i_dst || ex_i_esp || ex_i_str);
+        ex_i_rdy = (ex_i_dst && ex_agi_rdy_c) || ex_i_esp;
+
+        a1_idx_pipe_hit_c = m1_i_m || m2_i_m || ex_i_m;
+        a1_idx_haz_c      = m1_i_m ? !m1_i_rdy : m2_i_m ? !m2_i_rdy : ex_i_m ? !ex_i_rdy : 1'b0;
+        a1_idx_pipe_val_c = m1_i_m ? (m1_i_esp ? a1_m1_q.esp_after_op : a1_m1_q.agi_val) :
+                            m2_i_m ? (m2_i_esp ? m1_m2_q.esp_after_op : m1_m2_q.agi_val) :
+                                     (ex_i_esp ? m2_ex_q.esp_after_op : ex_agi_val_c);
+
+        a1_ld_hazard = d2_a1_q.valid && (a1_base_haz_c || a1_idx_haz_c);
     end
 
     a1_m1_t      a1_out_c;
@@ -2057,17 +2132,14 @@ module p55c_core
     (* keep = 1 *) logic [2:0] a1_idx_disp_lo3;
 
     always_comb begin
-        logic [31:0] base_pre_wb, base_v, idx_sh, ea_raw, pop_inc, ea_c, lin32_fast, lin_c, esp_next_c;
+        logic [31:0] base_pre_wb, base_v, idx_raw_byp, idx_sh, ea_raw, pop_inc, ea_c, lin32_fast, lin_c, esp_next_c;
         logic [2:0]  lin_lo3_fast;
-        logic        wb_base_hit, pipe_esp_ov, carry16, esp_do_c, seg_ar_err, is_ss_err_c;
+        logic        wb_base_hit, wb_idx_hit, carry16, esp_do_c, seg_ar_err, is_ss_err_c;
         logic        is_seg_c, is_lin_c, is_phys_c, is_io_c, is_rd_c, is_wr_c;
         logic [3:0]  mbytes_c;
-        logic        flat_ok, m1_esp_w, m2_esp_w, ex_esp_w;
+        logic        flat_ok, a1_agi_lea_c, a1_agi_imm_c, a1_agi_zero_c;
 
         pop_inc  = 32'd0;
-        m1_esp_w = a1_m1_q.esp_upd;
-        m2_esp_w = m1_m2_q.esp_upd;
-        ex_esp_w = m2_ex_q.esp_upd;
         mbytes_c = d2_a1_q.mem_bytes;
 
         is_seg_c  = (d2_a1_q.uop.mem_op == MEM_RD_SEG  || d2_a1_q.uop.mem_op == MEM_WR_SEG);
@@ -2080,17 +2152,15 @@ module p55c_core
                      d2_a1_q.uop.mem_op == MEM_WR_PHYS || (is_io_c && d2_a1_q.uop.aux_op[0]));
 
         base_pre_wb = a1_snarf_base_en_q ? a1_snarf_base_val_q : d2_a1_q.agu_base_val;
-        if (d2_a1_q.base_is_esp) begin
-            if (m1_esp_w)             base_pre_wb = a1_m1_q.esp_after_op;
-            else if (m2_esp_w)        base_pre_wb = m1_m2_q.esp_after_op;
-            else if (ex_esp_w)        base_pre_wb = m2_ex_q.esp_after_op;
-            else if (ex_wb_q.esp_we)  base_pre_wb = ex_wb_q.esp_val;
-        end
+        if (d2_a1_q.base_is_esp && ex_wb_q.esp_we) base_pre_wb = ex_wb_q.esp_val;
         wb_base_hit = ex_wb_q.dst_we && (ex_wb_q.dst_id == d2_a1_q.agu_base_id);
-        pipe_esp_ov = d2_a1_q.base_is_esp && (m1_esp_w || m2_esp_w || ex_esp_w);
-        base_v      = (wb_base_hit && !pipe_esp_ov) ? ex_wb_q.dst_val : base_pre_wb;
-        idx_sh      = (ex_wb_q.dst_we && (ex_wb_q.dst_id == d2_a1_q.agu_idx_id)) ?
-                      (ex_wb_q.dst_val << d2_a1_q.agu_scale) :
+        base_v      = a1_base_pipe_hit_c ? a1_base_pipe_val_c :
+                      (wb_base_hit       ? ex_wb_q.dst_val    : base_pre_wb);
+
+        wb_idx_hit  = ex_wb_q.dst_we && (ex_wb_q.dst_id == d2_a1_q.agu_idx_id);
+        idx_raw_byp = a1_idx_pipe_hit_c ? a1_idx_pipe_val_c : ex_wb_q.dst_val;
+        idx_sh      = (a1_idx_pipe_hit_c || wb_idx_hit) ?
+                      (idx_raw_byp << d2_a1_q.agu_scale) :
                       (a1_snarf_idx_en_q ? a1_snarf_idx_val_q : d2_a1_q.agu_idx_val);
 
         // Single 3-input 32-bit linear address adder + parallel 16-bit wraparound & 3-bit cross_8b branch.
@@ -2160,6 +2230,16 @@ module p55c_core
         a1_out_c.esp_after_op  = esp_next_c;
         a1_out_c.fault_valid   = d2_a1_q.fault_valid || seg_ar_err;
         a1_out_c.esp_upd       = a1_out_c.valid && !a1_out_c.fault_valid && esp_do_c;
+        a1_agi_lea_c           = (d2_a1_q.eff_alu == ALU_PASS_A) && (d2_a1_q.uop.src_a == R_EA);
+        a1_agi_imm_c           = (d2_a1_q.eff_alu == ALU_PASS_B) &&
+                                 (d2_a1_q.uop.src_b == R_INST_IMM || d2_a1_q.uop.src_b == R_UIMM);
+        a1_agi_zero_c          = ((d2_a1_q.eff_alu == ALU_PASS_B) && (d2_a1_q.uop.src_b == R_ZERO)) ||
+                                 ((d2_a1_q.eff_alu == ALU_XOR || d2_a1_q.eff_alu == ALU_SUB) &&
+                                  (d2_a1_q.src_a_id < 5'd16) && (d2_a1_q.src_a_id == d2_a1_q.src_b_id));
+        a1_out_c.agi_rdy       = a1_out_c.valid && !a1_out_c.fault_valid &&
+                                 (d2_a1_q.dst_id < 5'd16) && (d2_a1_q.eff_sz == OSZ_32) &&
+                                 (a1_agi_lea_c || a1_agi_imm_c || a1_agi_zero_c);
+        a1_out_c.agi_val       = a1_agi_lea_c ? ea_c : (a1_agi_imm_c ? d2_a1_q.lit_val : 32'd0);
         a1_out_c.fault_vec     = (!d2_a1_q.fault_valid && seg_ar_err) ? (is_ss_err_c ? EXC_SS : EXC_GP) : d2_a1_q.fault_vec;
         a1_out_c.fault_err     = (!d2_a1_q.fault_valid && seg_ar_err) ? 4'd0 : d2_a1_q.fault_err;
         a1_out_c.fault_has_err = (!d2_a1_q.fault_valid && seg_ar_err) ? 1'b1 : d2_a1_q.fault_has_err;
@@ -2168,6 +2248,7 @@ module p55c_core
     always_ff @(posedge clk_cpu) begin
         if (hard_rst || front_flush) begin
             a1_m1_q.valid       <= 1'b0;
+            a1_m1_q.agi_rdy     <= 1'b0;
             a1_m1_q.esp_upd     <= 1'b0;
             a1_m1_q.fault_valid <= 1'b0;
         end else if (!stall_from_m1) begin
@@ -2319,12 +2400,14 @@ module p55c_core
             m1_flt_done_q <= 1'b0;
             m1_ptw_err_q        <= 4'd0;
             m1_m2_q.valid       <= 1'b0;
+            m1_m2_q.agi_rdy     <= 1'b0;
             m1_m2_q.esp_upd     <= 1'b0;
             m1_m2_q.fault_valid <= 1'b0;
         end else begin
             if (!stall_from_m2) begin
                 if (m1_stall) begin
                     m1_m2_q.valid   <= 1'b0;
+                    m1_m2_q.agi_rdy <= 1'b0;
                     m1_m2_q.esp_upd <= 1'b0;
                     if (a1_m1_q.valid && (m1_pre_fault || m1_any_pf)) m1_flt_done_q <= 1'b1;
                 end else begin
@@ -2358,6 +2441,8 @@ module p55c_core
                     m1_m2_q.mem_is_wr     <= a1_m1_q.mem_is_wr;
                     m1_m2_q.mem_is_io     <= a1_m1_q.mem_is_io;
                     m1_m2_q.mem_bytes     <= a1_m1_q.mem_bytes;
+                    m1_m2_q.agi_rdy       <= !(m1_pre_fault || m1_any_pf) && a1_m1_q.agi_rdy;
+                    m1_m2_q.agi_val       <= a1_m1_q.agi_val;
                     m1_m2_q.esp_after_op  <= a1_m1_q.esp_after_op;
                     m1_m2_q.esp_upd       <= !(m1_pre_fault || m1_any_pf) && a1_m1_q.esp_upd;
                     m1_m2_q.fault_valid   <= m1_pre_fault || m1_any_pf;
@@ -2619,11 +2704,85 @@ module p55c_core
             ALU_NOP, ALU_PASS_A, ALU_PASS_B,
             ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR,
             ALU_CMP, ALU_TEST, ALU_INC, ALU_DEC, ALU_NEG, ALU_NOT,
+            ALU_SHL, ALU_SHR, ALU_SAR,
             ALU_BSWAP, ALU_MOVZX8, ALU_MOVZX16, ALU_MOVSX8, ALU_MOVSX16, ALU_SETCC,
             ALU_MUL_HI, ALU_EXC_RAISE: return 1'b1;
             default: return 1'b0;
         endcase
     endfunction
+
+    // Early M2 32-bit AGI pre-compute: registered into m2_ex_q.agi_val so EX->A1 AGU bypass is pure FF->AGU.
+    logic        m2_early_agi_rdy_c, m2_early_agi_mem_c;
+    logic [31:0] m2_early_agi_val_c;
+    always_comb begin
+        logic        ex_live, ex_spec_wr, raw_a_dst, raw_a_esp, raw_b_dst, raw_b_esp, a_ok, b_ok, ea_sub;
+        logic [31:0] a_early, b_early, ea_lhs, ea_rhs_raw, ea_sum;
+        logic [7:0]  b8;
+
+        m2_early_agi_rdy_c = 1'b0;
+        m2_early_agi_mem_c = 1'b0;
+        m2_early_agi_val_c = m1_m2_q.agi_val;
+
+        ex_live    = m2_ex_q.valid && !m2_ex_q.fault_valid;
+        ex_spec_wr = ex_live && (m2_ex_q.meta.fstr_step || m2_ex_q.eff_alu == ALU_CPUID ||
+                                 m2_ex_q.eff_alu == ALU_RDTSC || m2_ex_q.eff_alu == ALU_RDPMC ||
+                                 m2_ex_q.eff_alu == ALU_RDMSR);
+        raw_a_dst  = ex_live && (m2_src_a_sel_c == 2'd1) && (m1_m2_q.src_a_id == m2_ex_q.dst_id);
+        raw_a_esp  = ex_live && (m2_src_a_sel_c == 2'd1) && (m1_m2_q.src_a_id == R_ESP) && m2_ex_q.esp_upd && !raw_a_dst;
+        raw_b_dst  = ex_live && (m2_src_b_sel_c == 2'd1) && (m1_m2_q.src_b_id == m2_ex_q.dst_id);
+        raw_b_esp  = ex_live && (m2_src_b_sel_c == 2'd1) && (m1_m2_q.src_b_id == R_ESP) && m2_ex_q.esp_upd && !raw_b_dst;
+
+        a_ok    = !ex_spec_wr && (raw_a_dst ? ex_agi_rdy_c : 1'b1);
+        b_ok    = !ex_spec_wr && (raw_b_dst ? ex_agi_rdy_c : 1'b1);
+        a_early = raw_a_dst ? ex_agi_val_c : (raw_a_esp ? m2_ex_q.esp_after_op : m2_val_a_c);
+        b_early = raw_b_dst ? ex_agi_val_c : (raw_b_esp ? m2_ex_q.esp_after_op : m2_val_b_c);
+
+        ea_sub     = (m1_m2_q.eff_alu == ALU_SUB || m1_m2_q.eff_alu == ALU_DEC || m1_m2_q.eff_alu == ALU_NEG);
+        ea_lhs     = (m1_m2_q.eff_alu == ALU_NEG) ? 32'd0 : a_early;
+        ea_rhs_raw = (m1_m2_q.eff_alu == ALU_INC || m1_m2_q.eff_alu == ALU_DEC) ? 32'd1 :
+                     (m1_m2_q.eff_alu == ALU_NEG) ? a_early : b_early;
+        ea_sum     = ea_lhs + (ea_sub ? ~ea_rhs_raw : ea_rhs_raw) + {31'd0, ea_sub};
+        b8         = (m2_src_b_sel_c == 2'd1 && m1_m2_q.src_b_hi8) ? b_early[15:8] : b_early[7:0];
+
+        if (m1_m2_q.valid && !m1_m2_q.fault_valid) begin
+            if (m1_m2_q.agi_rdy) begin
+                m2_early_agi_rdy_c = 1'b1;
+                m2_early_agi_val_c = m1_m2_q.agi_val;
+            end else if ((m1_m2_q.dst_id < 5'd16) && (m1_m2_q.eff_sz == OSZ_32)) begin
+                if ((m2_src_b_sel_c == 2'd2) && (m2_src_a_sel_c != 2'd2) &&
+                    (m1_m2_q.eff_alu == ALU_PASS_B || m1_m2_q.eff_alu == ALU_MOVZX8 || m1_m2_q.eff_alu == ALU_MOVZX16)) begin
+                    m2_early_agi_rdy_c = 1'b1;
+                    m2_early_agi_mem_c = 1'b1;
+                end else if ((m2_src_a_sel_c != 2'd2) && (m2_src_a_sel_c != 2'd3) &&
+                             (m2_src_b_sel_c != 2'd2) && (m2_src_b_sel_c != 2'd3) &&
+                             !(m1_m2_q.eff_alu == ALU_PASS_B && m1_m2_q.uop.src_b >= R_SEG_SEL && m1_m2_q.uop.src_b <= R_SEG_AR)) begin
+                    case (m1_m2_q.eff_alu)
+                        ALU_NOP,
+                        ALU_PASS_A:   begin m2_early_agi_rdy_c = a_ok;         m2_early_agi_val_c = a_early; end
+                        ALU_PASS_B:   begin m2_early_agi_rdy_c = b_ok;         m2_early_agi_val_c = b_early; end
+                        ALU_ADD,
+                        ALU_SUB:      begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = ea_sum; end
+                        ALU_INC,
+                        ALU_DEC,
+                        ALU_NEG:      begin m2_early_agi_rdy_c = a_ok;         m2_early_agi_val_c = ea_sum; end
+                        ALU_AND:      begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = a_early & b_early; end
+                        ALU_OR:       begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = a_early | b_early; end
+                        ALU_XOR:      begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = a_early ^ b_early; end
+                        ALU_NOT:      begin m2_early_agi_rdy_c = a_ok;         m2_early_agi_val_c = ~a_early; end
+                        ALU_SHL:      begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = a_early << b_early[4:0]; end
+                        ALU_SHR:      begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = a_early >> b_early[4:0]; end
+                        ALU_SAR:      begin m2_early_agi_rdy_c = a_ok && b_ok; m2_early_agi_val_c = $signed(a_early) >>> b_early[4:0]; end
+                        ALU_BSWAP:    begin m2_early_agi_rdy_c = a_ok;         m2_early_agi_val_c = {a_early[7:0], a_early[15:8], a_early[23:16], a_early[31:24]}; end
+                        ALU_MOVZX8:   begin m2_early_agi_rdy_c = b_ok;         m2_early_agi_val_c = {24'd0, b8}; end
+                        ALU_MOVZX16:  begin m2_early_agi_rdy_c = b_ok;         m2_early_agi_val_c = {16'd0, b_early[15:0]}; end
+                        ALU_MOVSX8:   begin m2_early_agi_rdy_c = b_ok;         m2_early_agi_val_c = {{24{b8[7]}}, b8}; end
+                        ALU_MOVSX16:  begin m2_early_agi_rdy_c = b_ok;         m2_early_agi_val_c = {{16{b_early[15]}}, b_early[15:0]}; end
+                        default: ;
+                    endcase
+                end
+            end
+        end
+    end
 
     (* maxfan = 16 *) logic m2_ex_wb_a_match_q;
     (* maxfan = 16 *) logic m2_ex_wb_b_match_q;
@@ -2632,6 +2791,8 @@ module p55c_core
         if (hard_rst || front_flush) begin
             m2_st_q      <= M2_NORM;
             m2_ex_q.valid           <= 1'b0;
+            m2_ex_q.agi_rdy         <= 1'b0;
+            m2_ex_q.agi_from_mem    <= 1'b0;
             m2_ex_q.esp_upd         <= 1'b0;
             m2_ex_q.fault_valid     <= 1'b0;
             m2_ex_q.wb_a_id_match   <= 1'b0;
@@ -2655,6 +2816,8 @@ module p55c_core
                 m2_ex_b2_rd_q      <= (m2_st_q == M2_B2_RD);
                 if (m2_stall) begin
                     m2_ex_q.valid           <= 1'b0;
+                    m2_ex_q.agi_rdy         <= 1'b0;
+                    m2_ex_q.agi_from_mem    <= 1'b0;
                     m2_ex_q.esp_upd         <= 1'b0;
                     m2_ex_q.wb_a_id_match   <= 1'b0;
                     m2_ex_q.wb_b_id_match   <= 1'b0;
@@ -2680,6 +2843,8 @@ module p55c_core
                     m2_ex_q.alu_is_neg    <= (m1_m2_q.eff_alu == ALU_NEG);
                     m2_ex_q.alu_is_logic  <= (m1_m2_q.eff_alu == ALU_AND || m1_m2_q.eff_alu == ALU_TEST ||
                                               m1_m2_q.eff_alu == ALU_OR  || m1_m2_q.eff_alu == ALU_XOR);
+                    m2_ex_q.alu_is_shift  <= (m1_m2_q.eff_alu == ALU_SHL || m1_m2_q.eff_alu == ALU_SHR ||
+                                              m1_m2_q.eff_alu == ALU_SAR);
                     m2_ex_q.alu_logic_sel <= (m1_m2_q.eff_alu == ALU_OR)  ? 2'd1 :
                                              (m1_m2_q.eff_alu == ALU_XOR) ? 2'd2 : 2'd0;
                     m2_ex_q.is_multi_op   <= !is_fast_ex_op(m1_m2_q.eff_alu, m1_m2_q.uop.src_b);
@@ -2698,8 +2863,9 @@ module p55c_core
                                                 m1_m2_q.eff_alu == ALU_DESC_CHK ||
                                                 m1_m2_q.eff_alu == ALU_FLAG_OP) ? 2'd1 :
                                                (m1_m2_q.eff_alu == ALU_FPU_MMX) ? 2'd2 :
-                                               ((m1_m2_q.eff_alu >= ALU_ROL && m1_m2_q.eff_alu <= ALU_BSR) ||
-                                                (m1_m2_q.eff_alu >= ALU_DAA && m1_m2_q.eff_alu <= ALU_AAS)) ? 2'd3 : 2'd0;
+                                               ((m1_m2_q.eff_alu >= ALU_ROL  && m1_m2_q.eff_alu <= ALU_RCR) ||
+                                                (m1_m2_q.eff_alu >= ALU_SHLD && m1_m2_q.eff_alu <= ALU_BSR) ||
+                                                (m1_m2_q.eff_alu >= ALU_DAA  && m1_m2_q.eff_alu <= ALU_AAS)) ? 2'd3 : 2'd0;
                     m2_ex_q.wb_a_id_match   <= (m2_src_a_sel_c == 2'd1) && (m1_m2_q.src_a_id == m2_ex_q.dst_id);
                     m2_ex_q.wb_b_id_match   <= (m2_src_b_sel_c == 2'd1) && (m1_m2_q.src_b_id == m2_ex_q.dst_id);
                     m2_ex_wb_a_match_q      <= (m2_src_a_sel_c == 2'd1) && (m1_m2_q.src_a_id == m2_ex_q.dst_id);
@@ -2734,6 +2900,9 @@ module p55c_core
                     m2_ex_q.mem_is_wr     <= m1_m2_q.mem_is_wr;
                     m2_ex_q.mem_is_io     <= m1_m2_q.mem_is_io;
                     m2_ex_q.mem_bytes     <= m1_m2_q.mem_bytes;
+                    m2_ex_q.agi_rdy       <= m2_early_agi_rdy_c;
+                    m2_ex_q.agi_from_mem  <= m2_early_agi_mem_c;
+                    m2_ex_q.agi_val       <= m2_early_agi_val_c;
                     m2_ex_q.esp_after_op  <= m1_m2_q.esp_after_op;
                     m2_ex_q.esp_upd       <= !m1_m2_q.fault_valid && m1_m2_q.esp_upd;
                     m2_ex_q.fault_valid   <= m1_m2_q.fault_valid;
@@ -2851,6 +3020,7 @@ module p55c_core
         .is_inc_dec_i (m2_ex_q.alu_is_inc_dec),
         .is_neg_i     (m2_ex_q.alu_is_neg),
         .is_logic_i   (m2_ex_q.alu_is_logic),
+        .is_shift_i   (m2_ex_q.alu_is_shift),
         .logic_sel_i  (m2_ex_q.alu_logic_sel),
         .a            (alu_op_a),
         .b            (alu_op_b),
@@ -3134,7 +3304,7 @@ module p55c_core
         cond_cont   = 1'b0;
         nz          = 1'b0;
         rep_irq_now = (smi_pend_q && !in_smm_q) || (nmi_pend_q && !nmi_masked_q && !in_smm_q) ||
-                      (intr_in_q && eflags_q[FL_IF] && !int_shadow_q);
+                      (intr_in_q && eflags_if_fast_q && !int_shadow_q);
         pval        = 40'd0;
         mval        = 64'd0;
         sid         = 5'd0;
@@ -3951,9 +4121,12 @@ module p55c_core
     wire take_smi    = smi_pend_q && !in_smm_q && !ss_shadow_q;
     wire take_tf_db  = !take_smi && tf_trap_pend_q && !in_smm_q && !ss_shadow_q;
     wire take_nmi    = !take_smi && !take_tf_db && nmi_pend_q && !nmi_masked_q && !in_smm_q && !ss_shadow_q;
-    wire take_intr   = !take_smi && !take_tf_db && !take_nmi && intr_in_q && eflags_q[FL_IF] && !int_shadow_q;
+    wire take_intr   = !take_smi && !take_tf_db && !take_nmi && intr_in_q && eflags_if_fast_q && !int_shadow_q;
+    wire wb_any_async_c = init_pend_q ||
+                          (!in_smm_q && !ss_shadow_q && (smi_pend_q || tf_trap_pend_q || (nmi_pend_q && !nmi_masked_q))) ||
+                          (intr_in_q && eflags_if_fast_q && !int_shadow_q);
     wire wb_smc_trig = (smc_flush_q || (smc_hit_pulse && !in_exc_deliv_q)) && !wb_in_uops_q;
-    assign wb_async_pend = !urom_active_q && !fstr_active_q && (take_smi || take_tf_db || take_nmi || take_intr || init_pend_q);
+    assign wb_async_pend = !urom_active_q && !fstr_active_q && wb_any_async_c;
 
     wire wb_next_if     = ex_wb_if_we_q ? ex_wb_q.flags_val[FL_IF] : eflags_q[FL_IF];
     wire inst_start_tf  = wb_in_uops_q ? uops_start_tf_q : eflags_q[FL_TF];
@@ -4200,6 +4373,7 @@ module p55c_core
             arch_eip_q        <= 32'h0000_FFF0;
             dbg_eip_q         <= 32'hFFFF_FFF0;
             eflags_q          <= 32'h0000_0002;
+            eflags_if_fast_q  <= 1'b0;
             seg_q[SEG_ES]     <= make_real_seg(16'h0000, 32'h0000_0000, 32'h0000_FFFF, 8'h93, 1'b0);
             seg_q[SEG_CS]     <= make_real_seg(16'hF000, 32'hFFFF_0000, 32'h0000_FFFF, 8'h9B, 1'b0);
             seg_q[SEG_SS]     <= make_real_seg(16'h0000, 32'h0000_0000, 32'h0000_FFFF, 8'h93, 1'b0);
@@ -4390,7 +4564,10 @@ module p55c_core
                                     if (ex_wb_q.str_cx_we) gpr_q[1] <= ex_wb_q.esp_val;
                                 end
                                 if (ex_wb_q.rep_yield) rep_resume_q <= 1'b1;
-                                if (ex_wb_q.flags_we)  eflags_q <= ex_wb_q.flags_val;
+                                if (ex_wb_q.flags_we) begin
+                                    eflags_q         <= ex_wb_q.flags_val;
+                                    eflags_if_fast_q <= ex_wb_q.flags_val[FL_IF];
+                                end
                                 if (ex_wb_q.uzf_we)    uzf_q    <= ex_wb_q.uzf_val;
                                 if (ex_wb_q.t2_we)     tmp_q[2] <= ex_wb_q.aux_val;
                                 if (ex_wb_q.save_old_cs) old_cs_save_q <= seg_q[SEG_CS].sel;
@@ -4475,8 +4652,9 @@ module p55c_core
                                 if (ex_wb_q.smm_op_en) begin
                                     if (ex_wb_q.smm_op_sub == 3'd1) begin
                                         do_smm_seg_init = 1'b1;
-                                        cr0_q           <= cr0_q & ~(32'h8000_000D);
-                                        eflags_q        <= 32'h0000_0002;
+                                        cr0_q            <= cr0_q & ~(32'h8000_000D);
+                                        eflags_q         <= 32'h0000_0002;
+                                        eflags_if_fast_q <= 1'b0;
                                         dr7_q           <= 32'h0000_0400;
                                         cpl_q           <= 2'd0;
                                         dtlb_cpl_user_q <= 1'b0;
@@ -4523,6 +4701,7 @@ module p55c_core
                                 in_df_deliv_q     <= 1'b0;
                                 arch_eip_q        <= 32'h0000_FFF0;
                                 eflags_q          <= 32'h0000_0002;
+                                eflags_if_fast_q  <= 1'b0;
                                 cpl_q             <= 2'd0;
                                 dtlb_cpl_user_q   <= 1'b0;
                                 gdtr_base_q       <= 32'd0;

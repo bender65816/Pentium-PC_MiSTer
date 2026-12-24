@@ -152,14 +152,23 @@ module p55c_core
     logic [1:0]  btb_pred_btype;
     logic [4:0]  btb_pred_end_len;
     logic [3:0]  btb_pred_br_len;
+    logic [3:0]  btb_spec_ras_tos;
     logic        btb_upd_valid, btb_upd_valid_q;
+    logic        wb_ras_push, wb_ras_pop;
     logic [31:0] btb_upd_pc, btb_upd_target, btb_upd_ret_pc;
     logic [31:0] btb_upd_pc_q, btb_upd_target_q, btb_upd_ret_pc_q;
     logic [1:0]  btb_upd_btype, btb_upd_btype_q;
     logic        btb_upd_taken, btb_upd_mispred, btb_upd_taken_q, btb_upd_mispred_q;
     logic        btb_upd_cs_d_q;
     logic        btb_stale_flush, btb_stale_flush_q;
+    logic [7:0]  btb_stale_idx_q;
     logic        dma_btb_flush_q;
+    logic [7:0]  dma_btb_idx_q;
+    logic        f1_seq_fall_q;
+    logic [7:0]  f2_pkt_btb_idx_q, iq_pred_btb_idx_q;
+    logic [3:0]  f2_pkt_prev_ras_q, iq_prev_ras_q;
+    logic        f2b_spec_call_push, f2b_spec_ret_pop;
+    logic [31:0] f2b_spec_ret_pc;
     logic        dec_btb_recover;
     logic [31:0] dec_btb_redir_eip;
 
@@ -219,6 +228,10 @@ module p55c_core
     // =========================================================================
     // Instantiate BTB, TLB/PTW, L1I, L1D
     // =========================================================================
+    wire [31:0] wb_pre_pc_c     = seg_q[SEG_CS].base + ex_wb_q.inst_eip;
+    wire [31:0] wb_pre_ret_pc_c = seg_q[SEG_CS].base + ex_wb_q.next_eip;
+    wire [31:0] wb_stale_tail_c = wb_pre_ret_pc_c - 32'd1;
+
     always_ff @(posedge clk_cpu) begin
         if (hard_rst) begin
             btb_stale_flush_q <= 1'b0;
@@ -229,6 +242,8 @@ module p55c_core
             btb_upd_valid_q   <= btb_upd_valid;
             dma_btb_flush_q   <= snoop_req.valid && snoop_req.inv;
         end
+        btb_stale_idx_q   <= wb_stale_tail_c[11:4];
+        dma_btb_idx_q     <= {snoop_req.addr[11:5], 1'b0};
         btb_upd_pc_q      <= btb_upd_pc;
         btb_upd_cs_d_q    <= default_32;
         btb_upd_target_q  <= btb_upd_target;
@@ -239,25 +254,42 @@ module p55c_core
     end
 
     p55c_btb u_btb (
-        .clk_cpu      (clk_cpu),
-        .rst          (hard_rst),
-        .flush_all    (tlb_flush_all || invlpg_pulse || l1i_inv_all || smc_flush_q || btb_stale_flush_q || dec_btb_recover || dma_btb_flush_q),
-        .lookup_en    (btb_lookup_en),
-        .lookup_pc    (btb_lookup_pc),
-        .lookup_cs_d  (default_32_dec_q),
-        .pred_taken   (btb_pred_taken),
-        .pred_target  (btb_pred_target),
-        .pred_btype   (btb_pred_btype),
-        .pred_end_len (btb_pred_end_len),
-        .pred_br_len  (btb_pred_br_len),
-        .upd_valid    (btb_upd_valid_q),
-        .upd_pc      (btb_upd_pc_q),
-        .upd_cs_d    (btb_upd_cs_d_q),
-        .upd_target  (btb_upd_target_q),
-        .upd_ret_pc  (btb_upd_ret_pc_q),
-        .upd_btype   (btb_upd_btype_q),
-        .upd_taken   (btb_upd_taken_q),
-        .upd_mispred (btb_upd_mispred_q)
+        .clk_cpu          (clk_cpu),
+        .rst              (hard_rst),
+        .flush_all        (tlb_flush_all || invlpg_pulse || l1i_inv_all || smc_flush_q),
+        .inv_one_en       (dec_btb_recover || btb_stale_flush_q),
+        .inv_one_idx      (dec_btb_recover ? iq_pred_btb_idx_q : btb_stale_idx_q),
+        .inv_dma_en       (dma_btb_flush_q),
+        .inv_dma_base_idx (dma_btb_idx_q),
+        .lookup_en        (btb_lookup_en),
+        .lookup_pc        (btb_lookup_pc),
+        .lookup_cs_d      (default_32_dec_q),
+        .lookup_seq_fall  (f1_seq_fall_q),
+        .pred_taken       (btb_pred_taken),
+        .pred_target      (btb_pred_target),
+        .pred_btype       (btb_pred_btype),
+        .pred_end_len     (btb_pred_end_len),
+        .pred_br_len      (btb_pred_br_len),
+        .spec_call_push   (f2b_spec_call_push),
+        .spec_call_ret_pc (f2b_spec_ret_pc),
+        .spec_ret_pop     (f2b_spec_ret_pop),
+        .recover_ras_en   (dec_btb_recover),
+        .recover_ras_tos  (iq_prev_ras_q),
+        .spec_ras_tos     (btb_spec_ras_tos),
+        .wb_flush         (front_flush),
+        .wb_ras_push      (wb_ras_push),
+        .wb_ras_pop       (wb_ras_pop),
+        .wb_ras_ret_pc    (btb_upd_ret_pc),
+        .wb_pre_pc        (wb_pre_pc_c),
+        .wb_pre_ret_pc    (wb_pre_ret_pc_c),
+        .upd_valid        (btb_upd_valid_q),
+        .upd_pc           (btb_upd_pc_q),
+        .upd_cs_d         (btb_upd_cs_d_q),
+        .upd_target       (btb_upd_target_q),
+        .upd_ret_pc       (btb_upd_ret_pc_q),
+        .upd_btype        (btb_upd_btype_q),
+        .upd_taken        (btb_upd_taken_q),
+        .upd_mispred      (btb_upd_mispred_q)
     );
 
     p55c_tlb_ptw u_tlb_ptw (
@@ -402,9 +434,11 @@ module p55c_core
     logic [31:0]  f2b_paddr_q;
     logic         f2b_pcd_q;
     logic [31:0]  f2b_eip_q;
+    logic [31:0]  f2b_lin_q;
     logic [31:0]  f2b_fall_eip_q;
     logic [3:0]   f2b_off_q;
     logic         f2b_pred_ok_q;
+    logic [1:0]   f2b_btype_q;
     logic [4:0]   f2b_btb_end_len_q;
     logic [3:0]   f2b_btb_br_len_q;
     logic         f2b_rel_bor_q;
@@ -440,6 +474,10 @@ module p55c_core
     wire        f2a_btb_ok     = btb_pred_taken && (({1'b0, f2a_off_q} + btb_pred_end_len) <= 5'd16);
     wire        f2b_pred_ok_c  = f2b_pred_ok_q && !f2b_rel_bor_q && (f2b_rel_tgt_q <= seg_q[SEG_CS].limit);
     wire [4:0]  f2b_push_len_c = f2b_pred_ok_c ? f2b_btb_end_len_q : (5'd16 - {1'b0, f2b_off_q});
+    wire        f2b_hit_pred_c = f2b_val_q && l1i_f2_hit && f2b_pred_ok_c && !front_flush && !dec_btb_recover;
+    assign      f2b_spec_call_push = f2b_hit_pred_c && (f2b_btype_q == 2'd2);
+    assign      f2b_spec_ret_pop   = f2b_hit_pred_c && (f2b_btype_q == 2'd3);
+    assign      f2b_spec_ret_pc    = f2b_lin_q + {27'd0, f2b_btb_end_len_q};
 
     assign l1i_f1_vaddr  = f2a_lin_q;
     assign l1i_f1_valid  = f2a_val_q && f2_itlb_hit && !f2_itlb_perm_fault && !l1i_f1_busy;
@@ -449,6 +487,7 @@ module p55c_core
     always_ff @(posedge clk_cpu) begin
         if (hard_rst) begin
             f1_eip_q          <= 32'h0000_FFF0;
+            f1_seq_fall_q     <= 1'b0;
             f1_itlb_ptw_q     <= 1'b0;
             f1_itlb_ptw_req_q <= 1'b0;
             f2a_val_q         <= 1'b0;
@@ -459,9 +498,11 @@ module p55c_core
             f2b_paddr_q       <= 32'd0;
             f2b_pcd_q         <= 1'b0;
             f2b_eip_q         <= 32'd0;
+            f2b_lin_q         <= 32'd0;
             f2b_fall_eip_q    <= 32'd0;
             f2b_off_q         <= 4'd0;
             f2b_pred_ok_q     <= 1'b0;
+            f2b_btype_q       <= 2'd0;
             f2b_btb_end_len_q <= 5'd0;
             f2b_btb_br_len_q  <= 4'd0;
             f2b_rel_bor_q     <= 1'b0;
@@ -471,11 +512,16 @@ module p55c_core
             f2_pkt_len_q      <= 5'd0;
             f2_pkt_br_len_q   <= 4'd0;
             f2_pkt_pred_t_q   <= 1'b0;
+            f2_pkt_btb_idx_q  <= 8'd0;
+            f2_pkt_prev_ras_q <= 4'd0;
+            iq_pred_btb_idx_q <= 8'd0;
+            iq_prev_ras_q     <= 4'd0;
             f2_pkt_pf_q       <= 1'b0;
             f2_pkt_gp_q       <= 1'b0;
             f2_pkt_pf_err_q   <= 4'd0;
         end else if (front_flush) begin
             f1_eip_q          <= front_redir_eip;
+            f1_seq_fall_q     <= 1'b0;
             f1_itlb_ptw_q     <= 1'b0;
             f1_itlb_ptw_req_q <= 1'b0;
             f2a_val_q         <= 1'b0;
@@ -485,6 +531,7 @@ module p55c_core
             f2_pkt_gp_q       <= 1'b0;
         end else if (dec_btb_recover) begin
             f1_eip_q          <= dec_btb_redir_eip;
+            f1_seq_fall_q     <= 1'b0;
             f1_itlb_ptw_q     <= 1'b0;
             f1_itlb_ptw_req_q <= 1'b0;
             f2a_val_q         <= 1'b0;
@@ -497,6 +544,10 @@ module p55c_core
                 f2_pkt_val_q <= 1'b0;
                 f2_pkt_pf_q  <= 1'b0;
                 f2_pkt_gp_q  <= 1'b0;
+                if (f2_pkt_pred_t_q) begin
+                    iq_pred_btb_idx_q <= f2_pkt_btb_idx_q;
+                    iq_prev_ras_q     <= f2_pkt_prev_ras_q;
+                end
             end
 
             if (f2b_val_q) begin
@@ -510,10 +561,17 @@ module p55c_core
                     f2_pkt_eip_q      <= f2b_eip_q;
                     f2_pkt_pred_t_q   <= f2b_pred_ok_c;
                     f2_pkt_pred_tgt_q <= f2b_rel_tgt_q;
+                    f2_pkt_btb_idx_q  <= f2b_lin_q[11:4];
+                    f2_pkt_prev_ras_q <= btb_spec_ras_tos;
                     f2_pkt_pf_q       <= 1'b0;
                     f2_pkt_gp_q       <= 1'b0;
-                    if (f2b_pred_ok_c) f1_eip_q <= f2b_rel_tgt_q;
-                    else               f1_eip_q <= f2b_fall_eip_q;
+                    if (f2b_pred_ok_c) begin
+                        f1_eip_q      <= f2b_rel_tgt_q;
+                        f1_seq_fall_q <= 1'b0;
+                    end else begin
+                        f1_eip_q      <= f2b_fall_eip_q;
+                        f1_seq_fall_q <= 1'b1;
+                    end
                 end
             end else if (f2a_val_q) begin
                 if (!f2_itlb_hit) begin
@@ -536,9 +594,11 @@ module p55c_core
                     f2b_paddr_q    <= f2_itlb_paddr;
                     f2b_pcd_q      <= f2_itlb_pcd;
                     f2b_eip_q      <= f2a_eip_q;
+                    f2b_lin_q      <= f2a_lin_q;
                     f2b_fall_eip_q <= f2a_eip_q + {27'd0, 5'd16 - {1'b0, f2a_off_q}};
                     f2b_off_q         <= f2a_off_q;
                     f2b_pred_ok_q     <= f2a_btb_ok;
+                    f2b_btype_q       <= btb_pred_btype;
                     f2b_btb_end_len_q <= btb_pred_end_len;
                     f2b_btb_br_len_q  <= btb_pred_br_len;
                     f2b_rel_bor_q     <= f2a_rel_sub[32];
@@ -3834,13 +3894,19 @@ module p55c_core
                            (wb_st_q == WB_IO_DRAIN && sb_empty) ||
                            (wb_st_q == WB_SPEC_WAIT && spec_req_done));
 
-        btb_upd_valid   = !wb_smc_trig && ex_wb_q.valid && !ex_wb_q.fault_valid &&
-                          ex_wb_q.br_is_arch && !ex_wb_q.br_is_urom &&
-                          ((wb_st_q == WB_IDLE && !wb_stall) ||
-                           (wb_st_q == WB_ST_BEAT2 && !sb_full));
-        btb_upd_pc      = seg_q[SEG_CS].base + ex_wb_q.inst_eip;
+        begin
+            automatic logic wb_arch_br_done;
+            wb_arch_br_done = !wb_smc_trig && ex_wb_q.valid && !ex_wb_q.fault_valid &&
+                              ex_wb_q.br_is_arch &&
+                              ((wb_st_q == WB_IDLE && !wb_stall) ||
+                               (wb_st_q == WB_ST_BEAT2 && !sb_full));
+            wb_ras_push     = wb_arch_br_done && (ex_wb_q.br_btype == 2'd2) && ex_wb_q.br_taken;
+            wb_ras_pop      = wb_arch_br_done && (ex_wb_q.br_btype == 2'd3) && ex_wb_q.br_taken;
+            btb_upd_valid   = wb_arch_br_done && !ex_wb_q.br_is_urom;
+        end
+        btb_upd_pc      = wb_pre_pc_c;
         btb_upd_target  = seg_q[SEG_CS].base + ex_wb_q.br_target;
-        btb_upd_ret_pc  = seg_q[SEG_CS].base + ex_wb_q.next_eip;
+        btb_upd_ret_pc  = wb_pre_ret_pc_c;
         btb_upd_btype   = ex_wb_q.br_btype;
         btb_upd_taken   = ex_wb_q.br_taken;
         btb_upd_mispred = ex_wb_q.br_mispred;

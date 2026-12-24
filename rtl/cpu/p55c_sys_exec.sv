@@ -160,6 +160,12 @@ module p55c_sys_exec
     logic        s1_is_cs_q;
     logic [3:0]  s1_u_imm4_q;
     logic [3:0]  s1_aux_op_q;
+    logic        s1_op32_q;
+    logic        s1_op_lar_q;
+    logic        s1_op_lsl_q;
+    logic        s1_op_into_q;
+    logic        s1_op_intn_q;
+    logic [7:0]  s1_sw_vec_q;
     seg_desc_t   s1_cur_seg_q;
 
     assign s1_seg_dsc_o = s1_cur_seg_q;
@@ -195,6 +201,13 @@ module p55c_sys_exec
             s1_is_cs_q         <= (eff_seg == SEG_CS);
             s1_u_imm4_q        <= u_imm[3:0];
             s1_aux_op_q        <= aux_op;
+            s1_op32_q          <= dec_op32;
+            s1_op_lar_q        <= (dec_opcode == 8'h02);
+            s1_op_lsl_q        <= (dec_opcode == 8'h03);
+            s1_op_into_q       <= (dec_opcode == 8'hCE);
+            s1_op_intn_q       <= (dec_opcode == 8'hCD);
+            s1_sw_vec_q        <= (dec_opcode == 8'hCC) ? 8'd3 :
+                                  (dec_opcode == 8'hCE) ? 8'd4 : dec_imm8;
             s1_cur_seg_q       <= segs[seg_mux_idx];
         end
     end
@@ -301,7 +314,7 @@ module p55c_sys_exec
 
                     4'd9: begin // PUSHF
                         if (vm && iopl < 2'd3) begin
-                            if (vme && !dec_op32) begin
+                            if (vme && !s1_op32_q) begin
                                 res        = eflags & 32'h0000_FFFF;
                                 res[FL_IF] = eflags[FL_VIF];
                                 res[13:12] = 2'b11;
@@ -315,7 +328,7 @@ module p55c_sys_exec
 
                     4'd10: begin // POPF
                         if (vm && iopl < 2'd3) begin
-                            if (vme && !dec_op32) begin
+                            if (vme && !s1_op32_q) begin
                                 if (s1_op_a_q[FL_TF] || (eflags[FL_VIP] && s1_op_a_q[FL_IF])) begin
                                     fault_valid = 1'b1;
                                 end else begin
@@ -328,7 +341,7 @@ module p55c_sys_exec
                             end
                         end else begin
                             logic [31:0] mask;
-                            mask = dec_op32 ? 32'h0024_7FD5 : 32'h0000_7FD5;
+                            mask = s1_op32_q ? 32'h0024_7FD5 : 32'h0000_7FD5;
                             if (pe && cpl > 2'd0) mask[13:12] = 2'b00;
                             if (pe && cpl > iopl) mask[FL_IF] = 1'b0;
                             if (vm) begin
@@ -341,11 +354,11 @@ module p55c_sys_exec
                     end
 
                     4'd11: begin // IRET / RSM EFLAGS writer
-                        if (aux_op == 4'd14) begin
+                        if (s1_aux_op_q == 4'd14) begin
                             fl_new      = (s1_op_a_q & 32'h003F_7FD5) | 32'h0000_0002;
                             flags_wr_en = 1'b1;
                         end else if (vm && iopl < 2'd3) begin
-                            if (vme && !dec_op32) begin
+                            if (vme && !s1_op32_q) begin
                                 if (s1_op_a_q[FL_TF] || (eflags[FL_VIP] && s1_op_a_q[FL_IF])) begin
                                     fault_valid = 1'b1;
                                 end else begin
@@ -358,7 +371,7 @@ module p55c_sys_exec
                             end
                         end else begin
                             logic [31:0] mask;
-                            mask = dec_op32 ? 32'h003F_7FD5 : 32'h0000_7FD5;
+                            mask = s1_op32_q ? 32'h003F_7FD5 : 32'h0000_7FD5;
                             if (pe && cpl > 2'd0) begin
                                 mask[13:12]  = 2'b00;
                                 mask[FL_VM]  = 1'b0;
@@ -386,7 +399,7 @@ module p55c_sys_exec
                         flags_wr_en = 1'b1;
                     end
                     4'd15: begin
-                        if (vm && iopl < 2'd3 && !(vme && !dec_op32)) fault_valid = 1'b1;
+                        if (vm && iopl < 2'd3 && !(vme && !s1_op32_q)) fault_valid = 1'b1;
                     end
                     default: ;
                 endcase
@@ -792,14 +805,14 @@ module p55c_sys_exec
                         logic [19:0] lim20;
                         ok    = 1'b0;
                         lim20 = {d_hi[19:16], d_lo[15:0]};
-                        if (dec_opcode == 8'h02) begin
+                        if (s1_op_lar_q) begin
                             ok = (s_bit && dtype[3] && dtype[2]) || ((dpl >= cpl) && (dpl >= rpl));
                             if (!s_bit && (dtype == 4'd0 || dtype == 4'd6 || dtype == 4'd7 ||
                                            dtype == 4'd8 || dtype == 4'd10 || dtype == 4'd13 ||
                                            dtype == 4'd14 || dtype == 4'd15)) ok = 1'b0;
                             res = d_hi & 32'h00FF_FF00;
                             uzf = ok;
-                        end else if (dec_opcode == 8'h03) begin
+                        end else if (s1_op_lsl_q) begin
                             ok = (s_bit && dtype[3] && dtype[2]) || ((dpl >= cpl) && (dpl >= rpl));
                             if (!s_bit && !(dtype == 4'd1 || dtype == 4'd2 || dtype == 4'd3 ||
                                             dtype == 4'd9 || dtype == 4'd11)) ok = 1'b0;
@@ -843,21 +856,18 @@ module p55c_sys_exec
                     end
 
                     4'd5: begin // Software INT setup
-                        if (dec_opcode == 8'hCE && !eflags[FL_OF]) begin
+                        if (s1_op_into_q && !eflags[FL_OF]) begin
                             uzf = 1'b1;
                         end else begin
-                            logic [7:0] vec;
-                            vec             = (dec_opcode == 8'hCC) ? 8'd3 :
-                                              (dec_opcode == 8'hCE) ? 8'd4 : dec_imm8;
                             sw_int_setup_en = 1'b1;
-                            sw_int_vec      = vec;
-                            res             = {24'd0, vec};
+                            sw_int_vec      = s1_sw_vec_q;
+                            res             = {24'd0, s1_sw_vec_q};
                             uzf             = 1'b0;
                         end
                     end
 
                     4'd6: begin // V86 INT n / INT3 / INTO check
-                        if (vm && dec_opcode == 8'hCD) begin
+                        if (vm && s1_op_intn_q) begin
                             if (vme) begin
                                 if (s1_tr_vme_bad_q) begin
                                     fault_valid = 1'b1;
@@ -887,7 +897,7 @@ module p55c_sys_exec
                     end
 
                     4'd8: begin uzf = eflags[FL_NT]; res = segs[SEG_TR].base; end
-                    4'd9: begin uzf = (cpl == 2'd0) && dec_op32 && s1_op_a_q[FL_VM]; end
+                    4'd9: begin uzf = (cpl == 2'd0) && s1_op32_q && s1_op_a_q[FL_VM]; end
                     4'd10: begin res = (s1_op_b_q[1:0] == 2'd2) ? (s1_op_a_q & ~(32'd1 << FL_NT)) : s1_op_a_q; end
                     4'd11: begin
                         fl_new = (s1_op_a_q & 32'h003F_7FD5) | 32'h0000_0002;

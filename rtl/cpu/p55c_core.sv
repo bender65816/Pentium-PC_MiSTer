@@ -1116,7 +1116,7 @@ module p55c_core
             ALU_SEG_LD, ALU_DESC_CHK, ALU_SYS_WR, ALU_FLAG_OP,
             ALU_CACHE_OP, ALU_SMM_OP, ALU_EXC_RAISE,
             ALU_STR_STEP, ALU_CPUID, ALU_RDTSC, ALU_RDPMC, ALU_RDMSR, ALU_WRMSR,
-            ALU_MUL_U, ALU_MUL_S, ALU_DIV_U, ALU_DIV_S, ALU_AAM, ALU_AAD, ALU_CX8_CHK: return 1'b1;
+            ALU_DIV_U, ALU_DIV_S, ALU_AAM, ALU_AAD, ALU_CX8_CHK: return 1'b1;
             default: return 1'b0;
         endcase
     endfunction
@@ -2878,19 +2878,23 @@ module p55c_core
     assign md_is_signed = (m2_ex_q.eff_alu == ALU_MUL_S || m2_ex_q.eff_alu == ALU_DIV_S);
     op_sz_e      md_sz;
     assign md_sz        = (m2_ex_q.eff_alu == ALU_AAM || m2_ex_q.eff_alu == ALU_AAD) ? OSZ_8 : m2_ex_q.eff_sz;
-    wire [31:0] md_lo_in = (m2_ex_q.eff_alu == ALU_AAM) ? {24'd0, ex_s1_am_q[7:0]} :
-                           (m2_ex_q.eff_alu == ALU_AAD) ? {24'd0, ex_s1_am_q[15:8]} :
-                           md_is_div ? gpr_q[0] : ex_s1_am_q;
-    wire [31:0] md_hi_in = (m2_ex_q.eff_alu == ALU_AAM) ? 32'd0 : gpr_q[2];
+    wire [31:0] md_mul_a_s1 = (m2_ex_q.eff_alu == ALU_AAD) ? {24'd0, ex_op_a[15:8]} : ex_op_a;
+    wire [31:0] md_lo_in    = (m2_ex_q.eff_alu == ALU_AAM) ? {24'd0, ex_s1_am_q[7:0]} :
+                              (m2_ex_q.eff_alu == ALU_AAD) ? {24'd0, ex_s1_am_q[15:8]} :
+                              md_is_div ? gpr_q[0] : ex_s1_am_q;
+    wire [31:0] md_hi_in    = (m2_ex_q.eff_alu == ALU_AAM) ? 32'd0 : gpr_q[2];
 
     p55c_muldiv u_muldiv (
         .clk_cpu   (clk_cpu),
         .rst       (hard_rst),
         .flush     (pipe_flush_wb),
+        .s1_latch  (ex_s1_latch),
         .start     (md_start),
         .is_div    (md_is_div),
         .is_signed (md_is_signed),
         .sz        (md_sz),
+        .mul_a_s1  (md_mul_a_s1),
+        .mul_b_s1  (ex_op_b),
         .op_lo     (md_lo_in),
         .op_hi     (md_hi_in),
         .op_b      (ex_s1_bm_q),

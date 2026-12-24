@@ -1587,7 +1587,7 @@ module p55c_decode
         fast_uop_c.u_target  = 11'd0;
         fast_uop_c.u_imm     = use_urom_c ? 11'd0 : {6'd0, u_pay[4:0]};
 
-        // Fast-path 1-uop UROM_FPU_OP (x87/MMX/FWAIT) directly on dec_fast_uop (0 uROM bubbles).
+        // Fast-path 1-uop UROM_FPU_OP (x87/MMX/FWAIT) & UROM_IMUL23 (0F AF, 69, 6B) on dec_fast_uop.
         if (use_urom_c && (u_pay == UROM_FPU_OP)) begin
             use_urom_c          = 1'b0;
             urom_ent_c          = UROM_NOP;
@@ -1599,6 +1599,18 @@ module p55c_decode
             fast_uop_c.agu_mode = AGU_INST_EA;
             fast_uop_c.aux_op   = 4'd0;
             fast_uop_c.u_imm    = 11'd0;
+        end else if (use_urom_c && (u_pay == UROM_IMUL23)) begin
+            use_urom_c           = 1'b0;
+            urom_ent_c           = UROM_NOP;
+            fast_uop_c.alu_op    = ALU_MUL_S;
+            fast_uop_c.dst       = R_INST_REG;
+            fast_uop_c.src_a     = is_0f ? R_INST_REG : R_INST_IMM;
+            fast_uop_c.src_b     = is_mem ? R_MEM : R_INST_RM;
+            fast_uop_c.mem_op    = is_mem ? MEM_RD_SEG : MEM_NONE;
+            fast_uop_c.flag_mode = 2'd1;
+            fast_uop_c.agu_mode  = AGU_INST_EA;
+            fast_uop_c.aux_op    = 4'd0;
+            fast_uop_c.u_imm     = 11'd0;
         end
 
         opsz_c    = (!is_0f && (op == 8'hDF) && !is_mem && (modrm_b == 8'hE0)) ? OSZ_16 : op_sz_e'(rom_w_c[18:17]);

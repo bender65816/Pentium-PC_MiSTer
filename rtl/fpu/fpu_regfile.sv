@@ -63,7 +63,7 @@ module fpu_regfile
 
     logic        wr_pend_q, wr_pend_tag_we_q, wr_tag_s2_we_q;
     logic [2:0]  wr_pend_addr_q, wr_tag_s2_addr_q;
-    logic [79:0] wr_pend_data_q;
+    (* altera_attribute = "-name ALLOW_SYNCH_CTRL_USAGE OFF" *) logic [79:0] wr_pend_data_q;
     logic [1:0]  pend_tag_s2_q;
 
     logic [1:0]  phys_tag_q   [0:7];

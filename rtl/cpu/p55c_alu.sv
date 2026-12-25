@@ -171,7 +171,7 @@ module p55c_alu
         endcase
         shl33 = sh_cnt_i[0] ? {shl_s2[31:0], 1'b0} : shl_s2;
 
-        shr_s0 = {am, 1'b0};
+        shr_s0 = {a, 1'b0};
         case (sh_cnt_i[4:3])
             2'd0:    shr_s1 = shr_s0;
             2'd1:    shr_s1 = {8'd0,  shr_s0[32:8]};
@@ -194,11 +194,22 @@ module p55c_alu
         end
     end
 
-    wire [31:0] r_shr_sar       = shr_z33[32:1] | (sh_sfill ? sar_fill_mask : 32'd0);
+    // Fuse 1-bit shift + SAR fill + wmask into 1 LUT per direction, then fold is_shift_i /
+    // is_shl_i directly into the final fast_res LUT (-2 LUT levels on mem_rdata -> dst_val).
+    logic [31:0] shl_m_c, shr_m_c;
+    always_comb begin
+        for (int i = 0; i < 32; i = i + 1) begin
+            logic shl_bit, shr_bit;
+            shl_bit    = sh_cnt_i[0] ? ((i == 0) ? 1'b0 : shl_s2[i-1]) : shl_s2[i];
+            shr_bit    = sh_cnt_i[0] ? shr_s2[i+2] : shr_s2[i+1];
+            shl_m_c[i] = wmask[i] & shl_bit;
+            shr_m_c[i] = wmask[i] & ((sh_sfill && sar_fill_mask[i]) | shr_bit);
+        end
+    end
     wire        shr_cf_c        = shr_z33[0] ||
                                   (sh_sfill && (((sz == OSZ_8)  && (sh_cnt_i > 5'd8)) ||
                                                 ((sz == OSZ_16) && (sh_cnt_i > 5'd16))));
-    wire [31:0] r_shift         = (is_shl_i ? shl33[31:0] : r_shr_sar) & wmask;
+    wire [31:0] r_shift         = is_shl_i ? shl_m_c : shr_m_c;
     (* keep = 1 *) wire add_zf_lo8  = (sum33[7:0]   == 8'd0);
     (* keep = 1 *) wire add_zf_mid8 = (sum33[15:8]  == 8'd0);
     (* keep = 1 *) wire add_zf_h0   = (sum33[20:16] == 5'd0);
@@ -349,9 +360,9 @@ module p55c_alu
         fl[FL_SF]  = sf;
         fl[FL_OF]  = of;
 
-        // When sh_cnt_i == 0, r_shift == am already; factoring is_shift_i out of case(op)
-        // removes the 5-bit sh_cnt_i != 0 comparator and 1-2 mux levels from fast_res.
-        fast_res   = is_shift_i ? r_shift : r;
+        // When sh_cnt_i == 0, shl_m_c == shr_m_c == am already; 5-input final LUT fuses
+        // {is_shift_i, is_shl_i, shl_m_c, shr_m_c, r} in 1 LUT after barrel stage 2.
+        fast_res   = is_shift_i ? (is_shl_i ? shl_m_c : shr_m_c) : r;
         fast_flags = fl;
         fast_uzf   = zf_r;
     end

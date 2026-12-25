@@ -3872,8 +3872,10 @@ module p55c_core
         ex_flt_other_c = flt_v;
         flt_v = ex_flt_other_c || (ex_s1_done_q && m2_ex_q.valid && m2_ex_q.is_sys_exec_op && sys_fault_val);
 
-        ex_out_c.dst_we = m2_ex_q.valid && dst_do && !flt_v;
-        ex_out_c.esp_we = m2_ex_q.valid && m2_ex_q.esp_upd && !ex_flt_other_c;
+        // WB strictly guards GPR/ESP commits with !ex_wb_q.fault_valid and flushes younger stages
+        // on fault, so dst_we/esp_we never need to serialize after the EX fault OR-tree (flt_v).
+        ex_out_c.dst_we = m2_ex_q.valid && dst_do;
+        ex_out_c.esp_we = m2_ex_q.valid && m2_ex_q.esp_upd;
         ex_out_c.mem_wr = m2_ex_q.valid && raw_mem_wr && !ex_flt_other_c;
         ex_out_c.dst_id = m2_ex_q.dst_id;
         // Pre-merge all non-alu_fast_res sources in parallel so alu_fast_res enters ex_wb_q.dst_val

@@ -7,8 +7,9 @@
 // and 4x 16x16 DSPs with internal input/output pipeline registers.
 // Reference: Intel Architecture MMX Technology Programmer's Manual (243007).
 
-module mmx_alu
-(
+module mmx_alu #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
 
@@ -235,35 +236,86 @@ module mmx_alu
         end
     end
 
-    // 1-LUT/bit iterative lane-masked MMX shifter
+    // Lane-masked MMX shifter (1-bit/cyc default; 8/2/1 under DOS_ULTIMATE)
     logic [63:0] sh_acc_q, sh_next;
-    logic [5:0]  sh_cnt_q;
-    logic        sh_busy_q, sh_done_q;
+    logic [5:0]  sh_cnt_q, sh_dec;
+    logic        sh_busy_q, sh_ovf_q;
+    (* maxfan = 16 *) logic sh_done_q;
 
-    always_comb begin
-        for (int i = 0; i < 64; i = i + 1) begin
-            logic l_in, r_in;
-            if (i == 0)
-                l_in = 1'b0;
-            else if ((i == 16 || i == 48) && (sh_sz_q == 2'd0))
-                l_in = 1'b0;
-            else if ((i == 32) && (sh_sz_q != 2'd2))
-                l_in = 1'b0;
-            else
-                l_in = sh_acc_q[i - 1];
+    generate
+        if (!DOS_ULTIMATE) begin : gen_sh_std
+            assign sh_dec = 6'd1;
+            always_comb begin
+                for (int i = 0; i < 64; i = i + 1) begin
+                    logic l_in, r_in;
+                    if (i == 0)
+                        l_in = 1'b0;
+                    else if ((i == 16 || i == 48) && (sh_sz_q == 2'd0))
+                        l_in = 1'b0;
+                    else if ((i == 32) && (sh_sz_q != 2'd2))
+                        l_in = 1'b0;
+                    else
+                        l_in = sh_acc_q[i - 1];
 
-            if (i == 63)
-                r_in = sh_arith_q & sh_acc_q[63];
-            else if ((i == 15 || i == 47) && (sh_sz_q == 2'd0))
-                r_in = sh_arith_q & sh_acc_q[i];
-            else if ((i == 31) && (sh_sz_q != 2'd2))
-                r_in = sh_arith_q & sh_acc_q[31];
-            else
-                r_in = sh_acc_q[i + 1];
+                    if (i == 63)
+                        r_in = sh_arith_q & sh_acc_q[63];
+                    else if ((i == 15 || i == 47) && (sh_sz_q == 2'd0))
+                        r_in = sh_arith_q & sh_acc_q[i];
+                    else if ((i == 31) && (sh_sz_q != 2'd2))
+                        r_in = sh_arith_q & sh_acc_q[31];
+                    else
+                        r_in = sh_acc_q[i + 1];
 
-            sh_next[i] = sh_left_q ? l_in : r_in;
+                    sh_next[i] = sh_left_q ? l_in : r_in;
+                end
+            end
+        end else begin : gen_sh_ult
+            always_comb begin
+                logic [63:0] sh1, sh2, sh8;
+                logic        sgn_en, sh_step8, sh_step2;
+                logic [3:0]  sf;
+
+                sgn_en   = sh_arith_q & (~sh_left_q);
+                sf[0]    = sgn_en & ((sh_sz_q == 2'd0) ? sh_acc_q[15] : sh_acc_q[31]);
+                sf[1]    = sgn_en & sh_acc_q[31];
+                sf[2]    = sgn_en & ((sh_sz_q == 2'd0) ? sh_acc_q[47] : sh_acc_q[63]);
+                sf[3]    = sgn_en & sh_acc_q[63];
+
+                sh_step8 = (sh_cnt_q >= 6'd8);
+                sh_step2 = !sh_step8 && (sh_cnt_q >= 6'd2);
+                sh_dec   = sh_step8 ? 6'd8 : (sh_step2 ? 6'd2 : 6'd1);
+
+                sh1 = sh_left_q ? {sh_acc_q[62:48], (sh_sz_q == 2'd0) ? 1'b0 : sh_acc_q[47],
+                                   sh_acc_q[46:32], (sh_sz_q != 2'd2) ? 1'b0 : sh_acc_q[31],
+                                   sh_acc_q[30:16], (sh_sz_q == 2'd0) ? 1'b0 : sh_acc_q[15],
+                                   sh_acc_q[14:0],  1'b0}
+                                : {sf[3], sh_acc_q[63:49],
+                                   (sh_sz_q == 2'd0) ? sf[2] : sh_acc_q[48], sh_acc_q[47:33],
+                                   (sh_sz_q != 2'd2) ? sf[1] : sh_acc_q[32], sh_acc_q[31:17],
+                                   (sh_sz_q == 2'd0) ? sf[0] : sh_acc_q[16], sh_acc_q[15:1]};
+
+                sh2 = sh_left_q ? {sh_acc_q[61:48], (sh_sz_q == 2'd0) ? 2'd0 : sh_acc_q[47:46],
+                                   sh_acc_q[45:32], (sh_sz_q != 2'd2) ? 2'd0 : sh_acc_q[31:30],
+                                   sh_acc_q[29:16], (sh_sz_q == 2'd0) ? 2'd0 : sh_acc_q[15:14],
+                                   sh_acc_q[13:0],  2'd0}
+                                : {{2{sf[3]}}, sh_acc_q[63:50],
+                                   (sh_sz_q == 2'd0) ? {2{sf[2]}} : sh_acc_q[49:48], sh_acc_q[47:34],
+                                   (sh_sz_q != 2'd2) ? {2{sf[1]}} : sh_acc_q[33:32], sh_acc_q[31:18],
+                                   (sh_sz_q == 2'd0) ? {2{sf[0]}} : sh_acc_q[17:16], sh_acc_q[15:2]};
+
+                sh8 = sh_left_q ? {sh_acc_q[55:48], (sh_sz_q == 2'd0) ? 8'd0 : sh_acc_q[47:40],
+                                   sh_acc_q[39:32], (sh_sz_q != 2'd2) ? 8'd0 : sh_acc_q[31:24],
+                                   sh_acc_q[23:16], (sh_sz_q == 2'd0) ? 8'd0 : sh_acc_q[15:8],
+                                   sh_acc_q[7:0],   8'd0}
+                                : {{8{sf[3]}}, sh_acc_q[63:56],
+                                   (sh_sz_q == 2'd0) ? {8{sf[2]}} : sh_acc_q[55:48], sh_acc_q[47:40],
+                                   (sh_sz_q != 2'd2) ? {8{sf[1]}} : sh_acc_q[39:32], sh_acc_q[31:24],
+                                   (sh_sz_q == 2'd0) ? {8{sf[0]}} : sh_acc_q[23:16], sh_acc_q[15:8]};
+
+                sh_next = sh_step8 ? sh8 : (sh_step2 ? sh2 : sh1);
+            end
         end
-    end
+    endgenerate
 
     // 1-LUT/bit 4-bit truth-table logical/move + pack/unpack + 3:1 combinational mux
     logic [63:0] logmov_res, pack_res, unpck_res, shuf_res, comb_res, mul_res;
@@ -311,7 +363,13 @@ module mmx_alu
     logic signed [31:0] prod0_q, prod1_q, prod2_q, prod3_q;
     logic [63:0]        comb_res_q;
     logic [1:0]         mul_op_q;
-    logic               mul_s1_q, mul_done_q, comb_done_q;
+    logic               mul_s1_q, comb_done_q;
+    (* maxfan = 16 *) logic mul_done_q;
+
+    wire [63:0] sh_ovf_fill_c = (!sh_arith_q || sh_left_q) ? 64'd0 :
+                                (sh_sz_q == 2'd0)
+                                    ? {{16{sh_acc_q[63]}}, {16{sh_acc_q[47]}}, {16{sh_acc_q[31]}}, {16{sh_acc_q[15]}}}
+                                    : {{32{sh_acc_q[63]}}, {32{sh_acc_q[31]}}};
 
     always_ff @(posedge clk_cpu) begin
         if (req_valid) comb_res_q <= comb_res;
@@ -344,11 +402,13 @@ module mmx_alu
             else
                 fill64 = {{32{dst_val[63]}}, {32{dst_val[31]}}};
 
-            sh_acc_q <= sh_ovf ? fill64 : dst_val;
+            sh_acc_q <= DOS_ULTIMATE ? dst_val : (sh_ovf ? fill64 : dst_val);
             sh_cnt_q <= sh_lo8[5:0];
+        end else if (DOS_ULTIMATE && sh_ovf_q) begin
+            sh_acc_q <= sh_ovf_fill_c;
         end else if (sh_busy_q) begin
             sh_acc_q <= sh_next;
-            sh_cnt_q <= sh_cnt_q - 6'd1;
+            sh_cnt_q <= sh_cnt_q - sh_dec;
         end
     end
 
@@ -359,12 +419,14 @@ module mmx_alu
             comb_done_q <= 1'b0;
             mul_op_q    <= 2'd0;
             sh_busy_q   <= 1'b0;
+            sh_ovf_q    <= 1'b0;
             sh_done_q   <= 1'b0;
         end else begin
             mul_s1_q    <= req_valid && is_mul_op_q;
             mul_done_q  <= mul_s1_q;
             comb_done_q <= req_valid && !is_mul_op_q && !is_sh_op_q;
             sh_done_q   <= 1'b0;
+            sh_ovf_q    <= 1'b0;
 
             if (req_valid && is_mul_op_q) begin
                 mul_op_q <= ex_mul_op_q;
@@ -377,13 +439,18 @@ module mmx_alu
                 sh_hi_nz = (~sh_imm_q) & (|src_val[63:8]);
                 sh_ovf   = sh_hi_nz || ((sh_sz_q == 2'd0) ? (|sh_lo8[7:4]) :
                                         (sh_sz_q == 2'd1) ? (|sh_lo8[7:5]) : (|sh_lo8[7:6]));
-                if (sh_ovf || (sh_lo8[5:0] == 6'd0)) begin
+                if (DOS_ULTIMATE && sh_ovf) begin
+                    sh_busy_q <= 1'b0;
+                    sh_ovf_q  <= 1'b1;
+                end else if (sh_ovf || (sh_lo8[5:0] == 6'd0)) begin
                     sh_busy_q <= 1'b0;
                     sh_done_q <= 1'b1;
                 end else begin
                     sh_busy_q <= 1'b1;
                 end
-            end else if (sh_busy_q && (sh_cnt_q == 6'd1)) begin
+            end else if (DOS_ULTIMATE && sh_ovf_q) begin
+                sh_done_q <= 1'b1;
+            end else if (sh_busy_q && (sh_cnt_q == sh_dec)) begin
                 sh_busy_q <= 1'b0;
                 sh_done_q <= 1'b1;
             end

@@ -30,8 +30,10 @@ RTL_SRCS := \
 	$(ROOT)/rtl/cache/l2_cache.sv \
 	tb_p55c_int.sv
 
+VFLAGS_EXTRA ?=
 VFLAGS := --cc --exe --build -j 0 -O3 -Wall \
 	-Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+	$(VFLAGS_EXTRA) \
 	--top-module tb_p55c_int
 
 .PHONY: all test rom clean

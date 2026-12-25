@@ -9,7 +9,9 @@
 
 module p55c_fpu_mmx
     import p55c_fpu_mmx_pkg::*, fpu_00_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic     clk_cpu,
     input  logic     rst,
     input  fpu_cmd_t cmd,
@@ -53,14 +55,21 @@ module p55c_fpu_mmx
     wire         fsw_es   = |(fsw_exc_q[5:0] & ~fcw_q[5:0]);
     wire  [15:0] fsw_arch = {fsw_es, fsw_cc_q[3], top_q, fsw_cc_q[2:0], fsw_es, fsw_exc_q};
 
-    fpu_regfile u_regfile (
-        .clk_cpu      (clk_cpu),
-        .rst          (rst),
-        .fninit_we    (rf_fninit),
-        .rd_a_phys    (rf_rd_a_phys),
-        .rd_b_phys    (rf_rd_b_phys),
-        .rd_a_data    (rf_rd_a_data),
-        .rd_b_data    (rf_rd_b_data),
+    fp_class_e    rf_rd_a_cls;
+    logic         rf_rd_a_ge_16447;
+
+    fpu_regfile #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_regfile (
+        .clk_cpu       (clk_cpu),
+        .rst           (rst),
+        .fninit_we     (rf_fninit),
+        .rd_a_phys     (rf_rd_a_phys),
+        .rd_b_phys     (rf_rd_b_phys),
+        .rd_a_data     (rf_rd_a_data),
+        .rd_b_data     (rf_rd_b_data),
+        .rd_a_cls      (rf_rd_a_cls),
+        .rd_a_ge_16447 (rf_rd_a_ge_16447),
         .rd_a_empty    (rf_rd_a_empty),
         .rd_b_empty    (rf_rd_b_empty),
         .st_empty      (st_empty),
@@ -124,7 +133,8 @@ module p55c_fpu_mmx
     } nret_e;
 
     nret_e              nret_q;
-    logic signed [17:0] norm_e_q;
+    (* maxfan = 16 *) logic signed [17:0] norm_e_q;
+    (* maxfan = 16 *) logic norm_tplo_le1_q, norm_tplo_gt16_q;
     logic [5:0]         norm_cnt_q;
 
     typedef enum logic [5:0] {
@@ -149,8 +159,9 @@ module p55c_fpu_mmx
     } x87_src_e;
 
     // Registered M_DEC command & pre-decoded regfile addresses (0 decode LUTs before MLAB read)
-    logic               m_is_mmx_q, m_has_mem_q;
-    logic [1:0]         m_st_cwsw_q;
+    (* maxfan = 20 *) logic m_is_mmx_q;
+    logic               m_has_mem_q, m_mem_conv_q, m_mem_fp_q, m_dec_ffree_q, m_dec_emms_q, m_mmx_is_6e_q;
+    logic [1:0]         m_st_cwsw_q, m_mem_int_sz_q;
     logic [2:0]         m_esc_op_q, m_rd_a_phys_q, m_rd_b_phys_q, m_rd_b_arch_q, m_rd_b_st_q, div_active_phys_q;
     logic [7:0]         m_modrm_q, m_mmx_op_q, m_imm8_q;
     fpu_mem_sz_e        m_mem_sz_q;
@@ -159,20 +170,26 @@ module p55c_fpu_mmx
     logic [15:0]        pend_fcs_q, pend_fds_q;
     logic [10:0]        pend_fop_q;
 
-    x87_op_e            m_xop_q;
+    (* maxfan = 20 *) x87_op_e m_xop_q;
+    (* maxfan = 16 *) logic m_is_rev_q, m_is_fscale_q, m_is_fst_q, m_is_fmul_q;
     x87_src_e           m_src_q;
     logic [3:0]         m_trans_op_q;
     logic [2:0]         m_dst_phys_q, m_st0_phys_q, m_sti_phys_q, m_const_q;
     logic [1:0]         m_pop_cnt_q, m_fmt_q, m_fsc_spec_q;
     logic               m_st0_empty_q, m_is_push_q, m_is_mem_q, m_pop_on_done_q;
     logic               m_de_q, m_mem_de_q;
-    logic               m_stk_fault_q, m_stk_ovf_q, m_stk_a_emp_q, m_stk_b_emp_q;
-    logic               m_fsc_ie_q, m_fsc_sgn_q;
+    (* maxfan = 20 *) logic m_stk_fault_q;
+    logic               m_stk_ovf_q, m_stk_a_emp_q, m_stk_b_emp_q;
+    logic               m_fsc_ie_q, m_fsc_sgn_q, m_fld_snan_q;
     logic [79:0]        m_op_a_q, m_op_b_q;
-    logic signed [17:0] m_ea_q;
-    logic               m_rint_sgn_q, m_rint_ovf_q;
-    fp_class_e          cls_a_q, cls_b_q;
-    logic               mag_b_gt_a_q, mag_a_eq_b_q, a_is_one_mag_q;
+    logic signed [17:0] m_ea_q, m_fsc_exp_q;
+    logic               m_rint_sgn_q, m_rint_ovf_q, m_rint_big_q, fast_div_rd_q;
+    (* maxfan = 20 *) fp_class_e cls_a_q;
+    fp_class_e          cls_b_q;
+    logic               mag_b_gt_a_q, mag_a_eq_b_q, a_is_one_mag_q, a_ge_16447_q;
+    logic [63:0]        tplo_tail_q;
+    logic signed [17:0] tplo_e_q;
+    logic               tplo_z_q;
 
     // MMX ALU driven purely from registered m_*_q
     logic        mmx_req, mmx_dec_latch, mmx_dec_emms;
@@ -182,7 +199,9 @@ module p55c_fpu_mmx
 
     assign mmx_dec_latch = (mst_q == M_DEC) && m_is_mmx_q && !mmx_dec_emms;
 
-    mmx_alu u_mmx (
+    mmx_alu #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_mmx (
         .clk_cpu     (clk_cpu),
         .rst         (rst),
         .dec_latch   (mmx_dec_latch),
@@ -210,7 +229,9 @@ module p55c_fpu_mmx
     logic         add_out_valid;
     fp_preround_t add_out_pre;
 
-    fpu_addsub u_addsub (
+    fpu_addsub #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_addsub (
         .clk_cpu   (clk_cpu),
         .rst       (rst),
         .flush     (cmd.flush),
@@ -229,7 +250,9 @@ module p55c_fpu_mmx
     logic [63:0]  mul_norm_sig;
     logic         mul_norm_g, mul_norm_r, mul_norm_s, mul_norm_exp_inc;
 
-    fpu_mul64 u_mul64 (
+    fpu_mul64 #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_mul64 (
         .clk_cpu      (clk_cpu),
         .rst          (rst),
         .flush        (cmd.flush),
@@ -255,11 +278,14 @@ module p55c_fpu_mmx
     logic [2:0]   div_res_dst_phys;
     logic         div_res_do_pop, div_res_is_int;
 
-    fpu_divsqrt u_divsqrt (
+    fpu_divsqrt #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_divsqrt (
         .clk_cpu         (clk_cpu),
         .rst             (rst),
         .flush           (cmd.flush),
         .req_valid       (div_req_mux),
+        .req_defer_ops   (DOS_ULTIMATE && (mst_q == M_IDLE)),
         .req_is_sqrt     (div_is_sqrt_mux),
         .op_a            (div_a_mux),
         .op_b            (div_b_mux),
@@ -280,7 +306,8 @@ module p55c_fpu_mmx
     );
 
     logic         rnd_req_valid;
-    fp_preround_t rnd_in;
+    fp_preround_t rnd_in, mul_out_pre, exec_pre;
+    (* maxfan = 16 *) logic [1:0] rnd_src_sel;
     logic [1:0]   rnd_pc, rnd_rc, rnd_fmt;
     logic         rnd_om_mask, rnd_um_mask;
     logic         rnd_out_valid;
@@ -290,12 +317,23 @@ module p55c_fpu_mmx
     fp_exc_t      rnd_exc;
     logic         rnd_c1, rnd_rint_ovf;
 
-    fpu_round u_round (
+    logic signed [17:0] exec_sh_exp_c;
+
+    fpu_round #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_round (
         .clk_cpu      (clk_cpu),
         .rst          (rst),
         .flush        (cmd.flush),
         .req_valid    (rnd_req_valid),
         .in           (rnd_in),
+        .in_src_sel   (rnd_src_sel),
+        .in_exp_add       (add_out_pre.exp),
+        .in_exp_mul       (mul_out_pre.exp),
+        .in_exp_div       (div_res_pre.exp),
+        .in_exp_exec      (DOS_ULTIMATE ? exec_sh_exp_c : exec_pre.exp),
+        .in_exp_exec_alt  (m_ea_q),
+        .in_exec_use_alt  ((mst_q != M_FSCALE_GO) && m_de_q && m_is_fst_q),
         .pc           (rnd_pc),
         .rc           (rnd_rc),
         .fmt_mode     (rnd_fmt),
@@ -358,7 +396,9 @@ module p55c_fpu_mmx
             nan_ab_val = {m_op_a_q[79:63], 1'b1, m_op_a_q[61:0]};
     end
 
-    fpu_trans u_trans (
+    fpu_trans #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_trans (
         .clk_cpu         (clk_cpu),
         .rst             (rst),
         .flush           (cmd.flush),
@@ -542,14 +582,174 @@ module p55c_fpu_mmx
         x87_dec_rom[1016]=22'h1F8200; x87_dec_rom[1017]=22'h000000; x87_dec_rom[1018]=22'h208100; x87_dec_rom[1019]=22'h208500; x87_dec_rom[1020]=22'h25E250; x87_dec_rom[1021]=22'h1FC200; x87_dec_rom[1022]=22'h25E558; x87_dec_rom[1023]=22'h20C500;
     end
 
-    always_ff @(posedge clk_cpu) begin
-        if (mst_q == M_IDLE)
-            x87_dec_rom_q <= x87_dec_rom[x87_dec_addr_c];
-    end
+    function automatic logic [21:0] x87_decode_fn(input logic [9:0] a);
+        if (a[9]) begin
+            case ({a[8:6], a[2:0]})
+                6'h00: return 22'h022100;
+                6'h01: return 22'h052100;
+                6'h02: return 22'h082100;
+                6'h03: return 22'h082500;
+                6'h04: return 22'h032100;
+                6'h05: return 22'h042100;
+                6'h06: return 22'h062100;
+                6'h07: return 22'h072100;
+                6'h08: return 22'h0E2200;
+                6'h0A: return 22'h0F2100;
+                6'h0B: return 22'h0F2500;
+                6'h0C: return 22'h1C0000;
+                6'h0D: return 22'h150000;
+                6'h0E: return 22'h1B0000;
+                6'h0F: return 22'h160000;
+                6'h10: return 22'h02A100;
+                6'h11: return 22'h05A100;
+                6'h12: return 22'h08A100;
+                6'h13: return 22'h08A500;
+                6'h14: return 22'h03A100;
+                6'h15: return 22'h04A100;
+                6'h16: return 22'h06A100;
+                6'h17: return 22'h07A100;
+                6'h18: return 22'h1FA200;
+                6'h1A: return 22'h20A100;
+                6'h1B: return 22'h20A500;
+                6'h1D: return 22'h0E6200;
+                6'h1F: return 22'h0F6500;
+                6'h20: return 22'h024100;
+                6'h21: return 22'h054100;
+                6'h22: return 22'h084100;
+                6'h23: return 22'h084500;
+                6'h24: return 22'h034100;
+                6'h25: return 22'h044100;
+                6'h26: return 22'h064100;
+                6'h27: return 22'h074100;
+                6'h28: return 22'h0E4200;
+                6'h2A: return 22'h0F4100;
+                6'h2B: return 22'h0F4500;
+                6'h2C: return 22'h1E0000;
+                6'h2E: return 22'h1D0000;
+                6'h2F: return 22'h170000;
+                6'h30: return 22'h028100;
+                6'h31: return 22'h058100;
+                6'h32: return 22'h088100;
+                6'h33: return 22'h088500;
+                6'h34: return 22'h038100;
+                6'h35: return 22'h048100;
+                6'h36: return 22'h068100;
+                6'h37: return 22'h078100;
+                6'h38: return 22'h1F8200;
+                6'h3A: return 22'h208100;
+                6'h3B: return 22'h208500;
+                6'h3C: return 22'h25E250;
+                6'h3D: return 22'h1FC200;
+                6'h3E: return 22'h25E558;
+                6'h3F: return 22'h20C500;
+                default: return 22'h000000;
+            endcase
+        end else begin
+            casez (a[8:0])
+                9'b000_000_???: return 22'h020180;
+                9'b000_001_???: return 22'h050180;
+                9'b000_010_???: return 22'h080180;
+                9'b000_011_???: return 22'h080580;
+                9'b000_100_???: return 22'h030180;
+                9'b000_101_???: return 22'h040180;
+                9'b000_110_???: return 22'h060180;
+                9'b000_111_???: return 22'h070180;
+                9'b001_000_???: return 22'h0E0280;
+                9'b001_001_???: return 22'h100180;
+                9'b001_010_000: return 22'h010000;
+                9'b001_011_???: return 22'h0F1500;
+                9'b001_100_000: return 22'h0C0100;
+                9'b001_100_001: return 22'h0D0100;
+                9'b001_100_100: return 22'h0A0100;
+                9'b001_100_101: return 22'h0B0000;
+                9'b001_101_000: return 22'h140200;
+                9'b001_101_001: return 22'h140201;
+                9'b001_101_010: return 22'h140202;
+                9'b001_101_011: return 22'h140203;
+                9'b001_101_100: return 22'h140204;
+                9'b001_101_101: return 22'h140205;
+                9'b001_101_110: return 22'h140206;
+                9'b001_110_000: return 22'h250128;
+                9'b001_110_001: return 22'h2515B0;
+                9'b001_110_010: return 22'h250318;
+                9'b001_110_011: return 22'h2515A0;
+                9'b001_110_100: return 22'h240300;
+                9'b001_110_101: return 22'h2501C8;
+                9'b001_110_110: return 22'h120000;
+                9'b001_110_111: return 22'h130000;
+                9'b001_111_000: return 22'h2501C0;
+                9'b001_111_001: return 22'h2515B8;
+                9'b001_111_010: return 22'h210100;
+                9'b001_111_011: return 22'h250310;
+                9'b001_111_100: return 22'h220100;
+                9'b001_111_101: return 22'h230180;
+                9'b001_111_110: return 22'h250100;
+                9'b001_111_111: return 22'h250108;
+                9'b010_101_001: return 22'h090980;
+                9'b011_100_000: return 22'h010000;
+                9'b011_100_001: return 22'h010000;
+                9'b011_100_010: return 22'h190000;
+                9'b011_100_011: return 22'h1A0000;
+                9'b011_100_100: return 22'h010000;
+                9'b100_000_???: return 22'h021180;
+                9'b100_001_???: return 22'h051180;
+                9'b100_010_???: return 22'h080180;
+                9'b100_011_???: return 22'h080580;
+                9'b100_100_???: return 22'h031180;
+                9'b100_101_???: return 22'h041180;
+                9'b100_110_???: return 22'h061180;
+                9'b100_111_???: return 22'h071180;
+                9'b101_000_???: return 22'h110000;
+                9'b101_001_???: return 22'h100180;
+                9'b101_010_???: return 22'h0F1100;
+                9'b101_011_???: return 22'h0F1500;
+                9'b101_100_???: return 22'h090180;
+                9'b101_101_???: return 22'h090580;
+                9'b110_000_???: return 22'h021580;
+                9'b110_001_???: return 22'h051580;
+                9'b110_010_???: return 22'h080580;
+                9'b110_011_000: return 22'h001580;
+                9'b110_011_001: return 22'h080980;
+                9'b110_011_010: return 22'h001580;
+                9'b110_011_011: return 22'h001580;
+                9'b110_011_100: return 22'h001580;
+                9'b110_011_101: return 22'h001580;
+                9'b110_011_110: return 22'h001580;
+                9'b110_011_111: return 22'h001580;
+                9'b110_100_???: return 22'h031580;
+                9'b110_101_???: return 22'h041580;
+                9'b110_110_???: return 22'h061580;
+                9'b110_111_???: return 22'h071580;
+                9'b111_000_???: return 22'h110400;
+                9'b111_001_???: return 22'h100180;
+                9'b111_010_???: return 22'h0F1500;
+                9'b111_011_???: return 22'h0F1500;
+                9'b111_100_000: return 22'h180000;
+                default: return 22'h000000;
+            endcase
+        end
+    endfunction
 
-    wire        x87_non11_inv = !m_has_mem_q && ((m_esc_op_q == 3'd2) || (m_esc_op_q == 3'd3)) &&
-                                (m_modrm_q[7:6] != 2'b11);
-    wire [21:0] x87_dec_w     = x87_non11_inv ? 22'd0 : x87_dec_rom_q;
+    wire cmd_non11_inv = !cmd.has_mem && ((cmd.esc_op == 3'd2) || (cmd.esc_op == 3'd3)) &&
+                         (cmd.modrm[7:6] != 2'b11);
+    wire x87_non11_inv = !m_has_mem_q && ((m_esc_op_q == 3'd2) || (m_esc_op_q == 3'd3)) &&
+                         (m_modrm_q[7:6] != 2'b11);
+
+    generate
+        if (!DOS_ULTIMATE) begin : gen_dec_rom_m10k
+            always_ff @(posedge clk_cpu) begin
+                if (mst_q == M_IDLE)
+                    x87_dec_rom_q <= x87_dec_rom[x87_dec_addr_c];
+            end
+        end else begin : gen_dec_rom_ff
+            always_ff @(posedge clk_cpu) begin
+                if (mst_q == M_IDLE)
+                    x87_dec_rom_q <= cmd_non11_inv ? 22'd0 : x87_decode_fn(x87_dec_addr_c);
+            end
+        end
+    endgenerate
+
+    wire [21:0] x87_dec_w = DOS_ULTIMATE ? x87_dec_rom_q : (x87_non11_inv ? 22'd0 : x87_dec_rom_q);
 
     x87_op_e    dec_xop;
     x87_src_e   dec_src;
@@ -725,8 +925,8 @@ module p55c_fpu_mmx
     wire [2:0] idle_mmx_a    = idle_mmx_rm_d ? c_rm : c_reg;
     wire [2:0] idle_mmx_b    = (cmd.mmx_op == 8'h7F) ? c_reg : c_rm;
 
-    assign     rf_rd_a_phys  = (mst_q == M_DEC) ? m_rd_a_phys_q : phys_st0;
-    assign     rf_rd_b_phys  = (mst_q == M_DEC) ? m_rd_b_phys_q : phys_fast_rm;
+    assign     rf_rd_a_phys  = DOS_ULTIMATE ? m_rd_a_phys_q : ((mst_q == M_DEC) ? m_rd_a_phys_q : phys_st0);
+    assign     rf_rd_b_phys  = DOS_ULTIMATE ? m_rd_b_phys_q : ((mst_q == M_DEC) ? m_rd_b_phys_q : phys_fast_rm);
     assign     rf_env_a_phys = st_phys_tbl[env_rd_st_a];
     assign     rf_env_b_phys = st_phys_tbl[env_rd_st_b];
     wire [2:0] phys_sti      = rf_rd_b_phys;
@@ -756,6 +956,9 @@ module p55c_fpu_mmx
     wire fast_fxch_go   = (mst_q == M_IDLE) && cmd.valid && !div_retire_pend && !cmd.env_wr_valid &&
                           !cmd.cr0_em && !cmd.cr0_ts && (!fsw_es || (!cmd.cr0_ne && !cmd.ignne_n)) &&
                           fire_fast_fxch;
+    wire fast_div_go    = (mst_q == M_IDLE) && cmd.valid && !div_user_busy && !div_retire_pend && !cmd.env_wr_valid &&
+                          !cmd.cr0_em && !cmd.cr0_ts && (!fsw_es || (!cmd.cr0_ne && !cmd.ignne_n)) &&
+                          fire_fast_div;
 
     always_comb begin
         cmd_mmx_valid = 1'b0;
@@ -891,6 +1094,21 @@ module p55c_fpu_mmx
     wire can_accept = !main_busy && !div_hazard && !div_retire_pend && !cmd.env_wr_valid && !cmd_ignne_stall;
     wire issue_now  = cmd.valid && can_accept && !cmd_fault_ud && !cmd_fault_nm && !cmd_fault_mf;
 
+    wire cmd_is_x87_div  = !cmd.is_mmx && !cmd.is_fwait && (
+                           (cmd.has_mem  && !cmd.esc_op[0] && (c_reg[2:1] == 2'b11)) ||
+                           (!cmd.has_mem && ((cmd.esc_op == 3'd0) || (cmd.esc_op == 3'd4) || (cmd.esc_op == 3'd6)) &&
+                            (cmd.modrm[5:4] == 2'b11)) ||
+                           (!cmd.has_mem && (cmd.esc_op == 3'd1) && (cmd.modrm == 8'hFA)));
+    wire cmd_is_x87_st   = !cmd.is_mmx && !cmd.is_fwait && cmd.has_mem && (
+                           (((cmd.esc_op == 3'd1) || (cmd.esc_op == 3'd5)) && (c_reg[2:1] == 2'b01)) ||
+                           (((cmd.esc_op == 3'd3) || (cmd.esc_op == 3'd7)) &&
+                            ((c_reg[2:1] == 2'b01) || (c_reg[2:1] == 2'b11))));
+    wire cmd_is_mmx_sync = cmd.is_mmx && ((cmd.mmx_op == 8'h77) || (cmd.mmx_op == 8'h7E) ||
+                                          (cmd.has_mem && (cmd.mmx_op == 8'h7F)));
+    wire cmd_early_ack   = DOS_ULTIMATE && !cmd.is_fwait && !fire_fast_fxch && !cmd_is_ctrl &&
+                           !cmd_is_x87_div && !cmd_is_x87_st && !cmd_is_mmx_sync;
+    logic m_early_acked_q;
+
     // Stack overflow/underflow in M_DEC via 1-bit st_empty and rf_rd_*_empty
     logic stack_ovf, stack_unf;
     always_comb begin
@@ -916,9 +1134,14 @@ module p55c_fpu_mmx
     logic        neg64_en;
 
     always_comb begin
-        s64_mem_ext  = (dec_src == SRC_M16INT) ? {{48{m_op_b_q[15]}}, m_op_b_q[15:0]} :
-                       (dec_src == SRC_M32INT) ? {{32{m_op_b_q[31]}}, m_op_b_q[31:0]} : m_op_b_q[63:0];
-        raw_tail_mul = mul_prod_out[127] ? mul_prod_out[63:0] : {mul_prod_out[62:0], 1'b0};
+        s64_mem_ext  = DOS_ULTIMATE
+                       ? ((m_mem_int_sz_q == 2'd0) ? {{48{m_op_b_q[15]}}, m_op_b_q[15:0]} :
+                          (m_mem_int_sz_q == 2'd1) ? {{32{m_op_b_q[31]}}, m_op_b_q[31:0]} : m_op_b_q[63:0])
+                       : ((dec_src == SRC_M16INT)  ? {{48{m_op_b_q[15]}}, m_op_b_q[15:0]} :
+                          (dec_src == SRC_M32INT)  ? {{32{m_op_b_q[31]}}, m_op_b_q[31:0]} : m_op_b_q[63:0]);
+        raw_tail_mul = DOS_ULTIMATE
+                       ? tplo_tail_q
+                       : (mul_prod_out[127] ? mul_prod_out[63:0] : {mul_prod_out[62:0], 1'b0});
 
         if (mst_q == M_WAIT_RINT) begin
             neg64_in = rnd_fp80[63:0];
@@ -930,14 +1153,15 @@ module p55c_fpu_mmx
             neg64_in = s64_mem_ext;
             neg64_en = s64_mem_ext[63];
         end
-        neg64_out = neg64_en ? (64'd0 - neg64_in) : neg64_in;
+        neg64_out = DOS_ULTIMATE
+                    ? ((neg64_in ^ {64{neg64_en}}) + {63'd0, neg64_en})
+                    : (neg64_en ? (64'd0 - neg64_in) : neg64_in);
     end
 
     // Shared Unit Feeds
     logic u_add_req, u_add_sub, u_mul_req, u_div_req, u_div_sqrt, u_div_pop;
     logic [2:0] u_div_dst;
 
-    fp_preround_t mul_out_pre;
     always_comb begin
         mul_out_pre         = '0;
         mul_out_pre.sign    = (mul_spec_q == 2'd3) ? m_op_a_q[79] : mul_sign_q;
@@ -953,14 +1177,19 @@ module p55c_fpu_mmx
         mul_out_pre.exc     = mul_exc_q;
     end
 
-    wire tmul_raw_fire = (mst_q == M_WAIT_TRANS) && t_mul_req && t_mul_raw;
-    wire tmul_fp_fire  = (mst_q == M_WAIT_TRANS) && (((t_mul_req && !t_mul_raw) && !fmul_has_den) ||
-                                                     (tmul_pend_q && m_de_q));
-    wire fmul_fire_now = tmul_raw_fire || tmul_fp_fire || u_mul_req;
-    assign mul_req_mux = fmul_fire_now;
+    wire tmul_raw_fire   = (mst_q == M_WAIT_TRANS) && t_mul_req && t_mul_raw;
+    wire tmul_fp_fire    = (mst_q == M_WAIT_TRANS) && (((t_mul_req && !t_mul_raw) && !fmul_has_den) ||
+                                                       (tmul_pend_q && m_de_q));
+    wire fmul_prep_fire  = DOS_ULTIMATE && (mst_q == M_PREP) && (m_xop_q == XOP_FMUL);
+    wire fmul_fire_now   = tmul_raw_fire || tmul_fp_fire || u_mul_req;
+    wire fmul_meta_latch = DOS_ULTIMATE
+                           ? (tmul_raw_fire || tmul_fp_fire ||
+                              ((mst_q == M_EXEC) && (m_xop_q == XOP_FMUL) && !m_stk_fault_q && (m_de_q || !fmul_has_den)))
+                           : fmul_fire_now;
+    assign mul_req_mux   = fmul_fire_now || fmul_prep_fire;
 
     // Single swap point for FSUBR / FDIVR (m_op_a_q / m_op_b_q shared directly with fpu_trans)
-    wire        is_rev_op    = (mst_q == M_EXEC) && ((m_xop_q == XOP_FSUBR) || (m_xop_q == XOP_FDIVR));
+    wire        is_rev_op    = (mst_q == M_EXEC) && (DOS_ULTIMATE ? m_is_rev_q : ((m_xop_q == XOP_FSUBR) || (m_xop_q == XOP_FDIVR)));
     wire        fast_div_rev = !cmd.esc_op[0] && cmd.modrm[3];
     wire [79:0] shared_a     = is_rev_op ? m_op_b_q : m_op_a_q;
     wire [79:0] shared_b     = is_rev_op ? m_op_a_q : m_op_b_q;
@@ -973,8 +1202,12 @@ module p55c_fpu_mmx
 
     assign div_req_mux      = (mst_q == M_WAIT_TRANS) ? t_div_req : u_div_req;
     assign div_is_sqrt_mux  = (mst_q == M_WAIT_TRANS) ? 1'b0      : u_div_sqrt;
-    assign div_a_mux        = (mst_q == M_IDLE)       ? (fast_div_rev ? rf_rd_b_data : rf_rd_a_data) : shared_a;
-    assign div_b_mux        = (mst_q == M_IDLE)       ? (fast_div_rev ? rf_rd_a_data : rf_rd_b_data) : shared_b;
+    assign div_a_mux        = DOS_ULTIMATE
+                              ? (fast_div_rd_q ? rf_rd_a_data : shared_a)
+                              : ((mst_q == M_IDLE) ? (fast_div_rev ? rf_rd_b_data : rf_rd_a_data) : shared_a);
+    assign div_b_mux        = DOS_ULTIMATE
+                              ? (fast_div_rd_q ? rf_rd_b_data : shared_b)
+                              : ((mst_q == M_IDLE) ? (fast_div_rev ? rf_rd_a_data : rf_rd_b_data) : shared_b);
     assign div_pc_mux       = (mst_q == M_WAIT_TRANS) ? PC_64     : fcw_q[9:8];
     assign div_rc_mux       = (mst_q == M_WAIT_TRANS) ? RC_RN     : fcw_q[11:10];
     assign div_dst_phys_mux = (mst_q == M_WAIT_TRANS) ? 3'd0      : u_div_dst;
@@ -982,10 +1215,9 @@ module p55c_fpu_mmx
     assign div_is_int_mux   = (mst_q == M_WAIT_TRANS);
 
     wire frnd_fast = any_nan_a || (cls_a == CLS_INF) || (cls_a == CLS_ZERO) ||
-                     ((cls_a == CLS_NORMAL) && (m_op_a_q[78:64] >= 15'd16447));
+                     ((cls_a == CLS_NORMAL) && (DOS_ULTIMATE ? a_ge_16447_q : (m_op_a_q[78:64] >= 15'd16447)));
 
     // Lightweight exec_pre for FST / RINT / FSCALE
-    fp_preround_t exec_pre;
     logic         exec_rnd_fire;
     rnd_tag_e     exec_rnd_tag;
     logic [1:0]   exec_rnd_fmt, exec_rnd_rc, exec_rnd_pc;
@@ -1002,7 +1234,7 @@ module p55c_fpu_mmx
         exec_rnd_rc   = fcw_q[11:10];
         exec_rnd_pc   = fcw_q[9:8];
 
-        use_b   = (m_xop_q == XOP_FSCALE && mst_q == M_EXEC);
+        use_b   = ((DOS_ULTIMATE ? m_is_fscale_q : (m_xop_q == XOP_FSCALE)) && mst_q == M_EXEC);
         cs      = use_b ? cls_b : cls_a;
         a_unsup = (mst_q == M_EXEC) && !use_b && !m_de_q && (cls_a == CLS_UNSUP);
         sc_i    = 18'sd0;
@@ -1011,7 +1243,57 @@ module p55c_fpu_mmx
                        a_unsup ? 64'hC000_0000_0000_0000 :
                                  {m_op_a_q[63], ((mst_q == M_EXEC && !m_de_q && any_nan_a) ? 1'b1 : m_op_a_q[62]), m_op_a_q[61:0]};
 
-        if ((mst_q == M_EXEC) && !m_stk_fault_q &&
+        if (DOS_ULTIMATE) begin
+            // Unconditionally pre-drive exec_pre / exec_rnd_fmt without exec_rnd_fire gating so
+            // fpu_round Stage-0 s0_sh_raw_q never pays for exec_rnd_fire / frnd_fast decode cones.
+            if (mst_q == M_FSCALE_GO) begin
+                exec_rnd_fire = 1'b1;
+                exec_rnd_tag  = RT_USER_REG;
+                exec_rnd_fmt  = FMT_EXT80;
+                exec_rnd_pc   = PC_64;
+                if (m_fsc_spec_q == 2'd3) begin
+                    exec_pre.is_nan = 1'b1;
+                    exec_pre.sign   = m_op_a_q[79];
+                    exec_pre.exp    = {3'd0, m_op_a_q[78:64]};
+                    exec_pre.exc.ie = m_fsc_ie_q;
+                end else if (m_fsc_spec_q == 2'd2) begin
+                    exec_pre.is_inf = 1'b1; exec_pre.sign = m_fsc_sgn_q; exec_pre.exc.de = m_de_q;
+                end else if (m_fsc_spec_q == 2'd1) begin
+                    exec_pre.is_zero = 1'b1; exec_pre.sign = m_fsc_sgn_q; exec_pre.exc.de = m_de_q;
+                end else begin
+                    exec_pre.sign   = m_op_a_q[79];
+                    exec_pre.exc.de = m_de_q;
+                    exec_pre.exp    = m_fsc_exp_q;
+                end
+            end else begin
+                exec_rnd_tag  = m_is_fst_q    ? RT_USER_FST : RT_USER_RINT;
+                exec_rnd_fmt  = m_is_fst_q    ? m_fmt_q     : FMT_RINT;
+                exec_rnd_pc   = m_is_fst_q    ? fcw_q[9:8]  : PC_64;
+                exec_rnd_rc   = m_is_fscale_q ? RC_RZ       : fcw_q[11:10];
+                exec_pre.sign = a_unsup ? 1'b1 : (use_b ? m_op_b_q[79] : m_op_a_q[79]);
+                if (m_de_q && m_xop_q == XOP_FST) begin
+                    exec_pre.exp    = m_ea_q;
+                    exec_pre.exc.de = 1'b1;
+                end else if (!use_b && any_nan_a) begin
+                    exec_pre.is_nan = 1'b1;
+                    exec_pre.exp    = 18'sd32767;
+                    exec_pre.exc.ie = (cls_a == CLS_SNAN) || (cls_a == CLS_UNSUP);
+                end else if (cs == CLS_INF) begin
+                    exec_pre.is_inf = 1'b1;
+                end else if (cs == CLS_ZERO) begin
+                    exec_pre.is_zero = 1'b1;
+                end else begin
+                    exec_pre.exp    = (cs == CLS_DENORM) ? 18'sd1 : {3'd0, use_b ? m_op_b_q[78:64] : m_op_a_q[78:64]};
+                    exec_pre.exc.de = (cs == CLS_DENORM);
+                end
+                exec_rnd_fire = (mst_q == M_EXEC) && !m_stk_fault_q &&
+                                ((m_xop_q == XOP_FST && m_has_mem_q && (m_src_q != SRC_M80FP) && (cs != CLS_DENORM || m_de_q)) ||
+                                 (m_xop_q == XOP_FIST) ||
+                                 (m_xop_q == XOP_FRNDINT && !m_de_q && !frnd_fast) ||
+                                 (m_xop_q == XOP_FSCALE && !(any_nan_a || any_nan_b || cls_a == CLS_INF || cls_b == CLS_INF || cls_a == CLS_ZERO)) ||
+                                 (m_xop_q == XOP_TRANS && m_is_mem_q));
+            end
+        end else if ((mst_q == M_EXEC) && !m_stk_fault_q &&
             ((m_xop_q == XOP_FST && m_has_mem_q && (m_src_q != SRC_M80FP) && (cs != CLS_DENORM || m_de_q)) ||
              (m_xop_q == XOP_FIST) ||
              (m_xop_q == XOP_FRNDINT && !m_de_q && !frnd_fast) ||
@@ -1054,20 +1336,31 @@ module p55c_fpu_mmx
             end else if (m_fsc_spec_q == 2'd1) begin
                 exec_pre.is_zero = 1'b1; exec_pre.sign = m_fsc_sgn_q; exec_pre.exc.de = m_de_q;
             end else begin
-                if (m_rint_ovf_q || (|m_op_b_q[63:17]) || (m_op_b_q[16] && (|m_op_b_q[15:0])))
-                    sc_i = m_rint_sgn_q ? -18'sd65536 : 18'sd65536;
-                else
-                    sc_i = m_rint_sgn_q ? -$signed({1'b0, m_op_b_q[16:0]}) : $signed({1'b0, m_op_b_q[16:0]});
                 exec_pre.sign   = m_op_a_q[79];
-                exec_pre.exp    = m_ea_q + sc_i;
                 exec_pre.exc.de = m_de_q;
+                if (m_rint_ovf_q || (|m_op_b_q[63:17]) || (m_op_b_q[16] && (|m_op_b_q[15:0]))) begin
+                    exec_pre.exp = m_ea_q + (m_rint_sgn_q ? -18'sd65536 : 18'sd65536);
+                end else if (DOS_ULTIMATE) begin
+                    exec_pre.exp = m_rint_sgn_q ? (m_ea_q - $signed({1'b0, m_op_b_q[16:0]}))
+                                                : (m_ea_q + $signed({1'b0, m_op_b_q[16:0]}));
+                end else begin
+                    sc_i         = m_rint_sgn_q ? -$signed({1'b0, m_op_b_q[16:0]}) : $signed({1'b0, m_op_b_q[16:0]});
+                    exec_pre.exp = m_ea_q + sc_i;
+                end
             end
         end
     end
 
+    // Fast 1-LUT exponent feed exclusively for fpu_round Stage-0 shift/tininess/rovf:
+    // decoupled from any_nan_a / CLS_INF / CLS_ZERO / m_xop_q because in_tiny_c & in_rovf_c
+    // already mask out NaN/Inf/Zero via in.is_nan / in.is_inf / in.is_zero.
+    assign exec_sh_exp_c = (mst_q == M_FSCALE_GO) ? m_fsc_exp_q :
+                           (m_is_fscale_q && (mst_q == M_EXEC))
+                               ? {3'd0, m_op_b_q[78:65], m_op_b_q[64] | (cls_b_q == CLS_DENORM)}
+                               : {3'd0, m_op_a_q[78:65], m_op_a_q[64] | (cls_a_q == CLS_DENORM)};
+
     // Pure-state 4:1 rnd_in mux into u_round
     rnd_tag_e     rnd_req_tag;
-    logic [1:0]   rnd_src_sel;
     always_comb begin
         rnd_req_valid  = 1'b0;
         rnd_req_tag    = RT_NONE;
@@ -1080,9 +1373,16 @@ module p55c_fpu_mmx
 
         if ((mst_q == M_EXEC) || (mst_q == M_FSCALE_GO)) begin
             rnd_src_sel = 2'd3;
+            if (DOS_ULTIMATE) begin
+                rnd_fmt = exec_rnd_fmt;
+                rnd_rc  = exec_rnd_rc;
+                rnd_pc  = exec_rnd_pc;
+            end
             if (exec_rnd_fire) begin
                 rnd_req_valid = 1'b1; rnd_req_tag = exec_rnd_tag;
-                rnd_fmt = exec_rnd_fmt; rnd_rc = exec_rnd_rc; rnd_pc = exec_rnd_pc;
+                if (!DOS_ULTIMATE) begin
+                    rnd_fmt = exec_rnd_fmt; rnd_rc = exec_rnd_rc; rnd_pc = exec_rnd_pc;
+                end
             end
         end else if (mst_q == M_WAIT_TRANS) begin
             rnd_pc = PC_64; rnd_rc = RC_RN; rnd_fmt = FMT_EXT80; rnd_om_mask = 1'b1; rnd_um_mask = 1'b1;
@@ -1096,7 +1396,7 @@ module p55c_fpu_mmx
                 rnd_req_tag   = RT_TRANS_MUL;
             end
         end else if (mst_q == M_WAIT_RND) begin
-            rnd_src_sel   = (m_xop_q == XOP_FMUL) ? 2'd1 : 2'd0;
+            rnd_src_sel   = (DOS_ULTIMATE ? m_is_fmul_q : (m_xop_q == XOP_FMUL)) ? 2'd1 : 2'd0;
             rnd_req_valid = add_out_valid || mul_out_valid;
             rnd_req_tag   = RT_USER_REG;
         end else begin
@@ -1194,6 +1494,13 @@ module p55c_fpu_mmx
                              (m_xop_q == XOP_FIST) ||
                              (m_xop_q == XOP_TRANS && m_is_mem_q);
 
+    wire dec_skip_prep = DOS_ULTIMATE && (
+                         (dec_xop == XOP_FADD) || (dec_xop == XOP_FSUB)  || (dec_xop == XOP_FSUBR) ||
+                         (dec_xop == XOP_FDIV) || (dec_xop == XOP_FDIVR) || (dec_xop == XOP_FSQRT) ||
+                         (dec_xop == XOP_FST)  || (dec_xop == XOP_FIST)  ||
+                         (dec_xop == XOP_FLD)  || (dec_xop == XOP_FCHS)  || (dec_xop == XOP_FABS)  ||
+                         ((dec_xop == XOP_FLD_CONST) && ((dec_const_sel == 3'd0) || (dec_const_sel == 3'd6))));
+
     always_comb begin
         mmx_req        = 1'b0;
         u_add_req      = 1'b0;
@@ -1203,8 +1510,10 @@ module p55c_fpu_mmx
         u_div_sqrt     = 1'b0;
         u_div_pop      = 1'b0;
         u_div_dst      = m_dst_phys_q;
-        trans_req      = 1'b0;
-        trans_op       = m_trans_op_q;
+        trans_req      = DOS_ULTIMATE && (
+                         ((mst_q == M_EXEC) && !m_stk_fault_q && (m_xop_q == XOP_TRANS) && !m_is_mem_q) ||
+                         ((mst_q == M_WAIT_RINT) && (rnd_t2_q == RT_USER_RINT) && m_is_mem_q));
+        trans_op       = (DOS_ULTIMATE && (mst_q == M_WAIT_RINT)) ? 4'd11 : m_trans_op_q;
 
         rf_fninit      = cmd.fninit_rst;
         rf_data_we     = 1'b0;
@@ -1234,7 +1543,7 @@ module p55c_fpu_mmx
         end else if (mst_q == M_PUSH2) begin
             rf_top_wdata = arch_push;
         end else if (mst_q == M_DEC) begin
-            rf_top_wdata = (!m_is_mmx_q && (dec_xop == XOP_FDECSTP)) ? arch_push : (top_q + 3'd1);
+            rf_top_wdata = (!m_is_mmx_q && ((DOS_ULTIMATE && dec_is_push) || (dec_xop == XOP_FDECSTP))) ? arch_push : (top_q + 3'd1);
         end else if (mst_q == M_WAIT_TRANS) begin
             rf_top_wdata = (!m_is_mem_q && m_is_push_q && (m_trans_op_q == 4'd10)) ? arch_push : (top_q + 3'd1);
         end else if (mst_q == M_EXEC) begin
@@ -1272,7 +1581,12 @@ module p55c_fpu_mmx
                 rf_top_we   = 1'b1;
             end else begin
                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
-                if (m_pop_cnt_q == 2'd1) rf_top_we = 1'b1;
+                if (m_pop_cnt_q == 2'd1) begin
+                    if (DOS_ULTIMATE) begin
+                        rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                    end
+                    rf_top_we = 1'b1;
+                end
             end
         end else if ((mst_q == M_WAIT_RND) && (rnd_t2_q == RT_USER_FST)) begin
             if (m_pop_cnt_q == 2'd1) begin
@@ -1287,7 +1601,7 @@ module p55c_fpu_mmx
                 end
             end else if ((m_xop_q == XOP_FRNDINT) && rnd_rint_ovf) begin
                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd0;
-            end else if (m_xop_q == XOP_TRANS) begin
+            end else if (!DOS_ULTIMATE && (m_xop_q == XOP_TRANS)) begin
                 trans_req = 1'b1; trans_op = 4'd11;
             end
         end else if (div_wb_now) begin
@@ -1298,12 +1612,15 @@ module p55c_fpu_mmx
             end
         end else if (mst_q == M_DEC) begin
             if (m_is_mmx_q) begin
-                if (mmx_dec_emms) rf_emms = 1'b1;
+                if (DOS_ULTIMATE ? m_dec_emms_q : mmx_dec_emms) rf_emms = 1'b1;
+            end else if (DOS_ULTIMATE && m_dec_ffree_q) begin
+                rf_empty_we = 1'b1; rf_empty_phys = phys_sti;
+                if (m_esc_op_q[1]) rf_top_we = 1'b1;
             end else begin
                 case (dec_xop)
                     XOP_FDECSTP: rf_top_we = 1'b1;
                     XOP_FINCSTP: rf_top_we = 1'b1;
-                    XOP_FFREE:   begin
+                    XOP_FFREE: if (!DOS_ULTIMATE) begin
                         rf_empty_we = 1'b1; rf_empty_phys = phys_sti;
                         if (dec_pop_cnt == 2'd1) rf_top_we = 1'b1;
                     end
@@ -1339,7 +1656,12 @@ module p55c_fpu_mmx
                             rf_top_we   = 1'b1;
                         end else begin
                             rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q;
-                            if (m_pop_cnt_q != 2'd0) rf_top_we = 1'b1;
+                            if (m_pop_cnt_q != 2'd0) begin
+                                rf_top_we = 1'b1;
+                                if (DOS_ULTIMATE && (m_pop_cnt_q == 2'd1) && !m_stk_ovf_q) begin
+                                    rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                                end
+                            end
                         end
                     end
                 end
@@ -1404,7 +1726,7 @@ module p55c_fpu_mmx
                     XOP_FADD, XOP_FSUB, XOP_FSUBR: begin
                         u_add_req = 1'b1; u_add_sub = (m_xop_q != XOP_FADD);
                     end
-                    XOP_FMUL: if (m_de_q || !fmul_has_den) u_mul_req = 1'b1;
+                    XOP_FMUL: if (m_de_q || (!DOS_ULTIMATE && !fmul_has_den)) u_mul_req = 1'b1;
                     XOP_FDIV, XOP_FDIVR, XOP_FSQRT: begin
                         u_div_req  = 1'b1;
                         u_div_sqrt = (m_xop_q == XOP_FSQRT);
@@ -1416,7 +1738,7 @@ module p55c_fpu_mmx
                             end
                         end
                     end
-                    XOP_TRANS: if (!m_is_mem_q) trans_req = 1'b1;
+                    XOP_TRANS: if (!DOS_ULTIMATE && !m_is_mem_q) trans_req = 1'b1;
                     default: ;
                 endcase
             end
@@ -1424,6 +1746,9 @@ module p55c_fpu_mmx
             if (!trans_no_write && !m_is_mem_q) begin
                 rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd3;
                 if ((m_is_push_q && (m_trans_op_q == 4'd10)) || (m_pop_cnt_q == 2'd1)) rf_top_we = 1'b1;
+                if (DOS_ULTIMATE && !trans_has_res1 && (m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) begin
+                    rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
+                end
             end else if (m_is_mem_q && (m_pop_cnt_q == 2'd1)) begin
                 rf_empty_we = 1'b1; rf_empty_phys = m_st0_phys_q;
                 rf_top_we   = 1'b1;
@@ -1438,14 +1763,17 @@ module p55c_fpu_mmx
             end
         end else if (mst_q == M_MMX_EXEC) begin
             mmx_req = 1'b1;
-        end else if ((mst_q == M_MMX_MUL) && mmx_mul_valid_q) begin
-            rf_mmx_touch = 1'b1;
-            if (mmx_ex_wr_mm_q) begin
-                rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd2;
+        end else if (mst_q == M_MMX_MUL) begin
+            if (DOS_ULTIMATE) rf_wsel = 2'd2;
+            if (mmx_mul_valid_q) begin
+                rf_mmx_touch = 1'b1;
+                if (mmx_ex_wr_mm_q) begin
+                    rf_data_we = 1'b1; rf_data_phys = m_dst_phys_q; rf_wsel = 2'd2;
+                end
             end
         end else if (fast_fxch_go) begin
             rf_fxch_en = 1'b1;
-        end else if ((mst_q == M_IDLE) && issue_now && fire_fast_div) begin
+        end else if (DOS_ULTIMATE ? fast_div_go : ((mst_q == M_IDLE) && issue_now && fire_fast_div)) begin
             u_div_req  = 1'b1;
             u_div_sqrt = is_fast_sqrt;
             u_div_dst  = (is_fast_div && cmd.esc_op[2]) ? phys_fast_rm : phys_st0;
@@ -1464,7 +1792,9 @@ module p55c_fpu_mmx
             2'd2:    rf_wr_data = {16'hFFFF, mmx_res};
             default: rf_wr_data = cmd.env_wr_valid
                                   ? (env_wr_hi32 ? {cmd.env_wdata, m_op_a_q[47:0]} : {cmd.env_wdata[15:0], m_op_a_q[63:0]})
-                                  : {rf_a_wsgn, m_op_a_q[78:63], rf_a_qbit ? 1'b1 : m_op_a_q[62], m_op_a_q[61:0]};
+                                  : ((DOS_ULTIMATE && (mst_q == M_EXEC) && (m_xop_q == XOP_FLD_CONST) && (m_const_q == 3'd0)) ? FP80_POS_ONE :
+                                     (DOS_ULTIMATE && (mst_q == M_EXEC) && (m_xop_q == XOP_FLD_CONST) && (m_const_q == 3'd6)) ? FP80_POS_ZERO :
+                                     {rf_a_wsgn, m_op_a_q[78:63], rf_a_qbit ? 1'b1 : m_op_a_q[62], m_op_a_q[61:0]});
         endcase
     end
 
@@ -1483,11 +1813,11 @@ module p55c_fpu_mmx
                             (mem_e64 == 11'h7FF) ? {m_op_b_q[63], 15'h7FFF, 1'b1, mem_m64, 11'd0} :
                                                    {m_op_b_q[63], {4'd0, mem_e64} + 15'd15360, 1'b1, mem_m64, 11'd0};
 
-    wire        dec_has_mem_conv = m_has_mem_q && (dec_xop == XOP_FILD ||
+    wire        dec_has_mem_conv = DOS_ULTIMATE ? m_mem_conv_q : (m_has_mem_q && (dec_xop == XOP_FILD ||
                                    (dec_xop == XOP_FLD && dec_src != SRC_M80FP) ||
                                    dec_xop == XOP_FADD || dec_xop == XOP_FSUB || dec_xop == XOP_FSUBR ||
                                    dec_xop == XOP_FMUL || dec_xop == XOP_FDIV || dec_xop == XOP_FDIVR ||
-                                   dec_xop == XOP_FCOM);
+                                   dec_xop == XOP_FCOM));
 
     wire signed [17:0] fxt_ue_w    = ((mst_q == M_NORM) ? norm_e_q : {3'd0, m_op_a_q[78:64]}) - 18'sd16383;
     wire [17:0]        fxt_ue_mag18 = fxt_ue_w[17] ? (18'd0 - fxt_ue_w) : fxt_ue_w;
@@ -1497,37 +1827,53 @@ module p55c_fpu_mmx
                               (nret_q == N_FST_A)  || (nret_q == N_FSC_A)  || (nret_q == N_FXT_A);
     wire        norm_msb    = norm_on_a ? m_op_a_q[63] : m_op_b_q[63];
     wire        norm_is_tplo = (nret_q == N_TPLO);
-    wire        norm_tplo_u = norm_is_tplo && (norm_e_q <= 18'sd1) && !m_op_b_q[63];
+    wire        norm_tplo_u = norm_is_tplo && (DOS_ULTIMATE ? norm_tplo_le1_q : (norm_e_q <= 18'sd1)) && !m_op_b_q[63];
     wire        norm_done   = norm_msb || (norm_cnt_q == 6'd0) || norm_tplo_u;
     wire        norm_sh16   = !norm_on_a && (m_op_b_q[63:48] == 16'd0) &&
-                              (norm_cnt_q >= 6'd16) && (!norm_is_tplo || (norm_e_q > 18'sd16));
+                              (norm_cnt_q >= 6'd16) && (!norm_is_tplo || (DOS_ULTIMATE ? norm_tplo_gt16_q : (norm_e_q > 18'sd16)));
     wire [5:0]  norm_sh     = norm_sh16 ? 6'd16 : 6'd1;
     wire [63:0] norm_sh_b   = norm_sh16 ? {m_op_b_q[47:0], 16'd0} : {m_op_b_q[62:0], 1'b0};
 
-    // FIST range check on rnd_fp80 / neg64_out
-    logic        fist_oor;
+    // FIST range check on rnd_fp80 / dedicated 32-bit carry-select FIST negator under DOS_ULTIMATE
+    (* maxfan = 16 *) logic fist_oor;
     logic [79:0] fist_wdata;
+    logic [63:0] fist_val64_c;
     always_comb begin
+        if (DOS_ULTIMATE) begin
+            logic [31:0] inv_lo, inv_hi, lo_neg, hi_p0, hi_p1;
+            logic        lo_nz;
+            inv_lo       = rnd_fp80[31:0]  ^ {32{rnd_fp80[79]}};
+            inv_hi       = rnd_fp80[63:32] ^ {32{rnd_fp80[79]}};
+            lo_nz        = |rnd_fp80[31:0];
+            lo_neg       = inv_lo + {31'd0, rnd_fp80[79]};
+            hi_p0        = inv_hi;
+            hi_p1        = inv_hi + 32'd1;
+            fist_val64_c = {(rnd_fp80[79] && !lo_nz) ? hi_p1 : hi_p0, lo_neg};
+        end else begin
+            fist_val64_c = neg64_out;
+        end
         case (m_mem_sz_q)
             FPU_MEM_16: begin
                 fist_oor   = rnd_rint_ovf || (|rnd_fp80[63:16]) || (rnd_fp80[15] && (!rnd_fp80[79] || (|rnd_fp80[14:0])));
-                fist_wdata = fist_oor ? 80'h0000_0000_0000_0000_8000 : {64'd0, neg64_out[15:0]};
+                fist_wdata = fist_oor ? 80'h0000_0000_0000_0000_8000 : {64'd0, fist_val64_c[15:0]};
             end
             FPU_MEM_32: begin
                 fist_oor   = rnd_rint_ovf || (|rnd_fp80[63:32]) || (rnd_fp80[31] && (!rnd_fp80[79] || (|rnd_fp80[30:0])));
-                fist_wdata = fist_oor ? 80'h0000_0000_0000_8000_0000 : {48'd0, neg64_out[31:0]};
+                fist_wdata = fist_oor ? 80'h0000_0000_0000_8000_0000 : {48'd0, fist_val64_c[31:0]};
             end
             default: begin
                 fist_oor   = rnd_rint_ovf || (rnd_fp80[63] && (!rnd_fp80[79] || (|rnd_fp80[62:0])));
-                fist_wdata = fist_oor ? 80'h0000_8000_0000_0000_0000 : {16'd0, neg64_out};
+                fist_wdata = fist_oor ? 80'h0000_8000_0000_0000_0000 : {16'd0, fist_val64_c};
             end
         endcase
     end
 
     // Factored 2-stage datapath muxes for m_op_a_q and m_op_b_q
-    logic        opa_hdr_we, opa_sig_we, opa_use_wb, opa_nan_indef, norm_exp_3fff;
+    (* maxfan = 32 *) logic opa_sig_we;
+    logic        opa_hdr_we, opa_use_wb, opa_nan_indef, norm_exp_3fff;
     logic [1:0]  opa_asel, opa_bsel;
-    logic        opb_hdr_we, opb_sig_we, opb_use_alt;
+    (* maxfan = 32 *) logic opb_sig_we;
+    logic        opb_hdr_we, opb_use_alt;
     logic [1:0]  opb_asel, opb_bsel;
     logic [79:0] opa_grp_a;
     logic [79:0] opa_grp_b;
@@ -1570,7 +1916,7 @@ module p55c_fpu_mmx
                 if (m_is_mmx_q) begin
                     if (!mmx_dec_emms) begin
                         opa_hdr_we = 1'b1; opa_sig_we = 1'b1;
-                        if (!m_has_mem_q && (m_mmx_op_q != 8'h6E)) begin
+                        if (!m_has_mem_q && (DOS_ULTIMATE ? !m_mmx_is_6e_q : (m_mmx_op_q != 8'h6E))) begin
                             opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_asel = 2'd2;
                         end
                     end
@@ -1581,7 +1927,7 @@ module p55c_fpu_mmx
 
                     if (dec_has_mem_conv) begin
                         opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_use_alt = 1'b1;
-                        opb_bsel   = ((dec_src == SRC_M32FP) || (dec_src == SRC_M64FP)) ? 2'd0 : 2'd1;
+                        opb_bsel   = (DOS_ULTIMATE ? m_mem_fp_q : ((dec_src == SRC_M32FP) || (dec_src == SRC_M64FP))) ? 2'd0 : 2'd1;
                     end else if (!m_has_mem_q) begin
                         opb_hdr_we = 1'b1; opb_sig_we = 1'b1; opb_asel = 2'd2;
                     end
@@ -1690,6 +2036,18 @@ module p55c_fpu_mmx
             default: ;
         endcase
 
+        if (DOS_ULTIMATE) begin
+            opa_bsel   = {(mst_q == M_WAIT_RND)  || (mst_q == M_MMX_MUL),
+                          (mst_q == M_WAIT_RINT) || (mst_q == M_MMX_MUL)};
+            opa_use_wb = (mst_q == M_WAIT_RINT) || (mst_q == M_WAIT_RND) || (mst_q == M_MMX_MUL) ||
+                         ((mst_q == M_PREP) && (m_xop_q == XOP_TRANS)) ||
+                         ((mst_q == M_DEC)  && !m_is_mmx_q && (|m_st_cwsw_q));
+            if (mst_q == M_WAIT_RINT) begin
+                opb_use_alt = 1'b1;
+                opb_bsel    = 2'd3;
+            end
+        end
+
         case (opa_asel)
             2'd0:    opa_grp_a = (mst_q == M_PREP) ? fld_const_adj : t_wdata;
             2'd1:    opa_grp_a = rf_rd_a_data;
@@ -1719,11 +2077,11 @@ module p55c_fpu_mmx
         begin
             logic signed [17:0] tplo_e;
             logic               tplo_z;
-            tplo_e = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
-            tplo_z = (mst_q == M_WAIT_TRANS) && ((mul_spec_q != 2'd0) || (tplo_e <= 18'sd64));
+            tplo_e = DOS_ULTIMATE ? tplo_e_q : (mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0));
+            tplo_z = (mst_q == M_WAIT_TRANS) && (DOS_ULTIMATE ? tplo_z_q : ((mul_spec_q != 2'd0) || (tplo_e <= 18'sd64)));
 
             case (opb_bsel)
-                2'd0: opb_grp_b = (dec_src == SRC_M32FP) ? mem_cv32 : mem_cv64;
+                2'd0: opb_grp_b = (DOS_ULTIMATE ? (!m_esc_op_q[2]) : (dec_src == SRC_M32FP)) ? mem_cv32 : mem_cv64;
                 2'd1: opb_grp_b = tplo_z ? FP80_POS_ZERO :
                                   {(mst_q == M_WAIT_TRANS) ? (rnd_c1 ? ~mul_sign_q : mul_sign_q) : s64_mem_ext[63],
                                    15'd0, neg64_out};
@@ -1743,9 +2101,20 @@ module p55c_fpu_mmx
     end
 
     // Block 1: Reset-free datapath & decoded-metadata registers
+    wire [63:0] env_opa_w64 = {cmd.env_wdata[31:16],
+                               env_lo16_to_s1  ? cmd.env_wdata[31:16] : cmd.env_wdata[15:0],
+                               env_lo16_to_s1  ? cmd.env_wdata[15:0]  : cmd.env_wdata[31:16],
+                               env_hi16_to_s0  ? cmd.env_wdata[31:16] : cmd.env_wdata[15:0]};
+    wire [63:0] opa_sig_in  = (DOS_ULTIMATE && cmd.env_wr_valid) ? env_opa_w64 : opa_mux_d[63:0];
+
     always_ff @(posedge clk_cpu) begin
         if (opa_hdr_we) m_op_a_q[79:64] <= opa_mux_d[79:64];
-        if (opa_sig_we) begin
+        if (DOS_ULTIMATE) begin
+            if (opa_sig_we || env_we16[0]) m_op_a_q[15:0]  <= opa_sig_in[15:0];
+            if (opa_sig_we || env_we16[1]) m_op_a_q[31:16] <= opa_sig_in[31:16];
+            if (opa_sig_we || env_we16[2]) m_op_a_q[47:32] <= opa_sig_in[47:32];
+            if (opa_sig_we || env_we16[3]) m_op_a_q[63:48] <= opa_sig_in[63:48];
+        end else if (opa_sig_we) begin
             m_op_a_q[63:0] <= opa_mux_d[63:0];
         end else begin
             if (env_we16[0]) m_op_a_q[15:0]  <= env_hi16_to_s0 ? cmd.env_wdata[31:16] : cmd.env_wdata[15:0];
@@ -1757,11 +2126,21 @@ module p55c_fpu_mmx
         if (opb_hdr_we) m_op_b_q[79:64] <= opb_mux_d[79:64];
         if (opb_sig_we) m_op_b_q[63:0]  <= opb_mux_d[63:0];
 
-        cls_a_q        <= fp80_classify(m_op_a_q);
+        cls_a_q        <= (DOS_ULTIMATE && (mst_q == M_DEC)) ? rf_rd_a_cls : fp80_classify(m_op_a_q);
         cls_b_q        <= fp80_classify(m_op_b_q);
         mag_b_gt_a_q   <= mag_diff[79];
         mag_a_eq_b_q   <= (m_op_a_q[78:0] == m_op_b_q[78:0]);
         a_is_one_mag_q <= (m_op_a_q[78:0] == 79'h3FFF_8000000000000000);
+        a_ge_16447_q   <= (DOS_ULTIMATE && (mst_q == M_DEC)) ? rf_rd_a_ge_16447
+                                                             : (m_op_a_q[78:64] >= 15'd16447);
+
+        if (DOS_ULTIMATE && (mst_q == M_WAIT_TRANS) && mul_out_valid && !mul_is_raw_q) begin
+            logic signed [17:0] e_pre;
+            e_pre       = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
+            tplo_tail_q <= mul_prod_out[127] ? mul_prod_out[63:0] : {mul_prod_out[62:0], 1'b0};
+            tplo_e_q    <= e_pre;
+            tplo_z_q    <= (mul_spec_q != 2'd0) || (e_pre <= 18'sd64);
+        end
 
         div_wb_phys0_q <= div_res_dst_phys;
         div_wb_phys1_q <= div_wb_phys0_q;
@@ -1770,7 +2149,7 @@ module p55c_fpu_mmx
         div_wb_pop1_q  <= div_wb_pop0_q;
         div_wb_pop2_q  <= div_wb_pop1_q;
 
-        if (fmul_fire_now) begin
+        if (fmul_meta_latch) begin
             mul_is_raw_q <= tmul_raw_fire;
             mul_spec_q   <= 2'd0;
             mul_exc_q    <= '0;
@@ -1812,13 +2191,25 @@ module p55c_fpu_mmx
         if (mst_q == M_IDLE) begin
             m_is_mmx_q     <= cmd.is_mmx;
             m_has_mem_q    <= cmd.has_mem;
+            m_mem_conv_q   <= !cmd.is_mmx && cmd.has_mem &&
+                              (!cmd.esc_op[0] || (c_reg == 3'd0) || ((cmd.esc_op == 3'd7) && (c_reg == 3'd5)));
+            m_mem_fp_q     <= !cmd.esc_op[1];
+            m_mem_int_sz_q <= !cmd.esc_op[2] ? 2'd1 : (c_reg[2] ? 2'd2 : 2'd0);
+            m_dec_ffree_q  <= !cmd.is_mmx && !cmd.has_mem && ((cmd.esc_op == 3'd5) || (cmd.esc_op == 3'd7)) && (c_reg == 3'd0);
+            m_dec_emms_q   <= cmd.is_mmx && !cmd.has_mem && (cmd.mmx_op == 8'h77);
+            m_mmx_is_6e_q  <= (cmd.mmx_op == 8'h6E);
             m_esc_op_q     <= cmd.esc_op;
             m_modrm_q      <= cmd.modrm;
             m_mmx_op_q     <= cmd.mmx_op;
             m_mem_sz_q     <= cmd.mem_sz;
             m_imm8_q       <= cmd.imm8;
-            m_rd_a_phys_q  <= cmd.is_mmx ? rename_tbl[idle_mmx_a] : phys_st0;
-            m_rd_b_phys_q  <= cmd.is_mmx ? rename_tbl[idle_mmx_b] : st_phys_tbl[idle_st_idx];
+            if (DOS_ULTIMATE && fire_fast_div && fast_div_rev) begin
+                m_rd_a_phys_q <= st_phys_tbl[idle_st_idx];
+                m_rd_b_phys_q <= phys_st0;
+            end else begin
+                m_rd_a_phys_q <= cmd.is_mmx ? rename_tbl[idle_mmx_a] : phys_st0;
+                m_rd_b_phys_q <= cmd.is_mmx ? rename_tbl[idle_mmx_b] : st_phys_tbl[idle_st_idx];
+            end
             m_rd_b_arch_q  <= top_q + idle_st_idx;
             m_rd_b_st_q    <= idle_st_idx;
             m_st_cwsw_q[0] <= !cmd.is_mmx && cmd.has_mem && (cmd.esc_op == 3'd1) && (c_reg == 3'd7);
@@ -1827,11 +2218,18 @@ module p55c_fpu_mmx
         end
 
         if (mst_q == M_DEC) begin
-            norm_cnt_q <= 6'd63;
+            norm_cnt_q   <= 6'd63;
+            m_fld_snan_q <= m_has_mem_q && (m_esc_op_q[2]
+                            ? ((mem_e64 == 11'h7FF) && !mem_m64[51] && (mem_m64[50:0] != 51'd0))
+                            : ((mem_e32 == 8'hFF)  && !mem_m32[22] && (mem_m32[21:0] != 22'd0)));
             if (m_is_mmx_q) begin
                 m_dst_phys_q <= rf_rd_a_phys;
             end else begin
                 m_xop_q       <= dec_xop;
+                m_is_rev_q    <= (dec_xop == XOP_FSUBR) || (dec_xop == XOP_FDIVR);
+                m_is_fscale_q <= (dec_xop == XOP_FSCALE);
+                m_is_fst_q    <= (dec_xop == XOP_FST);
+                m_is_fmul_q   <= (dec_xop == XOP_FMUL);
                 m_src_q       <= dec_src;
                 m_trans_op_q  <= dec_trans_op;
                 m_const_q     <= dec_const_sel;
@@ -1859,17 +2257,25 @@ module p55c_fpu_mmx
 
                 if (dec_has_mem_conv) begin
                     nret_q <= N_MEM_B;
-                    case (dec_src)
-                        SRC_M32FP: norm_e_q <= 18'sd16257;
-                        SRC_M64FP: norm_e_q <= 18'sd15361;
-                        default:   norm_e_q <= 18'sd16446;
-                    endcase
+                    if (DOS_ULTIMATE) begin
+                        norm_e_q <= m_mem_fp_q ? ((!m_esc_op_q[2]) ? 18'sd16257 : 18'sd15361) : 18'sd16446;
+                    end else begin
+                        case (dec_src)
+                            SRC_M32FP: norm_e_q <= 18'sd16257;
+                            SRC_M64FP: norm_e_q <= 18'sd15361;
+                            default:   norm_e_q <= 18'sd16446;
+                        endcase
+                    end
                 end
             end
         end else if (mst_q == M_NORM) begin
             if (!norm_done) begin
-                norm_e_q   <= norm_e_q   - $signed({12'd0, norm_sh});
-                norm_cnt_q <= norm_cnt_q - norm_sh;
+                logic signed [17:0] e_nxt;
+                e_nxt            = norm_e_q - $signed({12'd0, norm_sh});
+                norm_e_q         <= e_nxt;
+                norm_tplo_le1_q  <= (e_nxt <= 18'sd1);
+                norm_tplo_gt16_q <= (e_nxt >  18'sd16);
+                norm_cnt_q       <= norm_cnt_q - norm_sh;
             end else begin
                 norm_cnt_q <= 6'd63;
                 case (nret_q)
@@ -1882,7 +2288,15 @@ module p55c_fpu_mmx
                             norm_e_q <= {3'd0, m_op_b_q[78:64]};
                         end
                     end
-                    N_FST_A, N_FSC_A: m_ea_q <= norm_e_q;
+                    N_FST_A, N_FSC_A: begin
+                        m_ea_q <= norm_e_q;
+                        if (DOS_ULTIMATE) begin
+                            m_fsc_exp_q <= m_rint_big_q
+                                           ? (norm_e_q + (m_rint_sgn_q ? -18'sd65536 : 18'sd65536))
+                                           : (m_rint_sgn_q ? (norm_e_q - $signed({1'b0, m_op_b_q[16:0]}))
+                                                           : (norm_e_q + $signed({1'b0, m_op_b_q[16:0]})));
+                        end
+                    end
                     N_FXT_A: begin
                         norm_e_q <= 18'sd16400;
                         nret_q   <= N_FXT_E;
@@ -1949,9 +2363,18 @@ module p55c_fpu_mmx
                 endcase
             end
         end else if ((mst_q == M_WAIT_RINT) && (rnd_t2_q == RT_USER_RINT)) begin
+            logic r_big;
+            r_big        = rnd_rint_ovf || (|rnd_fp80[63:17]) || (rnd_fp80[16] && (|rnd_fp80[15:0]));
             norm_cnt_q   <= 6'd63;
             m_rint_sgn_q <= rnd_fp80[79];
             m_rint_ovf_q <= rnd_rint_ovf;
+            m_rint_big_q <= r_big;
+            if (DOS_ULTIMATE) begin
+                m_fsc_exp_q <= r_big
+                               ? (m_ea_q + (rnd_fp80[79] ? -18'sd65536 : 18'sd65536))
+                               : (rnd_fp80[79] ? (m_ea_q - $signed({1'b0, rnd_fp80[16:0]}))
+                                               : (m_ea_q + $signed({1'b0, rnd_fp80[16:0]})));
+            end
             if ((m_xop_q == XOP_FRNDINT) && !rnd_rint_ovf) begin
                 norm_e_q <= 18'sd16446; nret_q <= N_FRND;
             end else if ((m_xop_q == XOP_FSCALE) && (cls_a == CLS_DENORM)) begin
@@ -1972,10 +2395,13 @@ module p55c_fpu_mmx
                     nret_q <= N_TMUL_B;
                 end
             end else if (t_mul_hi_done && t_want_tplo) begin
-                logic signed [17:0] e_eff;
-                e_eff    = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
-                norm_e_q <= e_eff - 18'sd64;
-                nret_q   <= N_TPLO;
+                logic signed [17:0] e_eff, e_tplo;
+                e_eff            = DOS_ULTIMATE ? tplo_e_q : (mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0));
+                e_tplo           = e_eff - 18'sd64;
+                norm_e_q         <= e_tplo;
+                norm_tplo_le1_q  <= (e_tplo <= 18'sd1);
+                norm_tplo_gt16_q <= (e_tplo >  18'sd16);
+                nret_q           <= N_TPLO;
             end else if (trans_done && !m_is_mem_q) begin
                 if (trans_has_res1 && !trans_no_write) begin
                     m_pop_on_done_q <= 1'b0;
@@ -2120,7 +2546,8 @@ module p55c_fpu_mmx
                                 XOP_FXCH, XOP_FLD_CONST, XOP_FCHS, XOP_FABS: fsw_cc_q[1] <= 1'b0;
                                 XOP_FLD, XOP_FILD: begin
                                     if (m_mem_de_q) fsw_exc_q[1] <= 1'b1;
-                                    if ((m_xop_q == XOP_FLD) && (m_src_q != SRC_REG) && (m_src_q != SRC_M80FP) && (cls_b == CLS_SNAN))
+                                    if ((m_xop_q == XOP_FLD) && (m_src_q != SRC_REG) && (m_src_q != SRC_M80FP) &&
+                                        (DOS_ULTIMATE ? m_fld_snan_q : (cls_b == CLS_SNAN)))
                                         fsw_exc_q[0] <= 1'b1;
                                     fsw_cc_q[1] <= 1'b0;
                                 end
@@ -2180,16 +2607,18 @@ module p55c_fpu_mmx
     wire pipe_rst = rst || cmd.fninit_rst || cmd.flush;
     always_ff @(posedge clk_cpu) begin
         if (pipe_rst) begin
-            mst_q         <= M_IDLE;
-            rnd_t0_q      <= RT_NONE;
-            rnd_t1_q      <= RT_NONE;
-            rnd_t2_q      <= RT_NONE;
-            tmul_pend_q   <= 1'b0;
-            tp_done_q     <= 1'b0;
-            m_stk_fault_q <= 1'b0;
-            m_de_q        <= 1'b0;
-            m_mem_de_q    <= 1'b0;
-            wb_valid_q    <= 1'b0;
+            mst_q           <= M_IDLE;
+            rnd_t0_q        <= RT_NONE;
+            rnd_t1_q        <= RT_NONE;
+            rnd_t2_q        <= RT_NONE;
+            tmul_pend_q     <= 1'b0;
+            tp_done_q       <= 1'b0;
+            m_stk_fault_q   <= 1'b0;
+            m_de_q          <= 1'b0;
+            m_mem_de_q      <= 1'b0;
+            m_early_acked_q <= 1'b0;
+            fast_div_rd_q   <= 1'b0;
+            wb_valid_q      <= 1'b0;
             wb_mem_we_q   <= 1'b0;
             wb_gpr_we_q   <= 1'b0;
             wb_cc_we_q    <= 1'b0;
@@ -2208,6 +2637,7 @@ module p55c_fpu_mmx
             fault_nm_q    <= 1'b0;
             fault_mf_q    <= 1'b0;
             tp_done_q     <= 1'b0;
+            fast_div_rd_q <= DOS_ULTIMATE ? fast_div_go : ((mst_q == M_IDLE) && issue_now && fire_fast_div);
             pend_ptr_we_q <= (mst_q == M_IDLE) && issue_now && !cmd.is_fwait && !cmd.is_mmx && !cmd_is_ctrl;
 
             rnd_t0_q <= rnd_req_valid ? rnd_req_tag : RT_NONE;
@@ -2224,15 +2654,16 @@ module p55c_fpu_mmx
 
             case (mst_q)
                 M_IDLE: if (issue_now) begin
-                    if (cmd.is_fwait || fire_fast_fxch) wb_valid_q <= 1'b1;
-                    else if (!fire_fast_div)            mst_q      <= M_DEC;
+                    m_early_acked_q <= cmd_early_ack;
+                    if (cmd.is_fwait || fire_fast_fxch || cmd_early_ack) wb_valid_q <= 1'b1;
+                    if (!cmd.is_fwait && !fire_fast_fxch && !fire_fast_div) mst_q <= M_DEC;
                 end
 
                 M_DEC: begin
                     m_de_q     <= 1'b0;
                     m_mem_de_q <= 1'b0;
                     if (m_is_mmx_q) begin
-                        if (mmx_dec_emms) begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                        if (mmx_dec_emms) begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
                         else                    mst_q      <= M_MMX_EXEC;
                     end else if (stack_ovf || stack_unf) begin
                         m_stk_fault_q <= 1'b1;
@@ -2241,8 +2672,10 @@ module p55c_fpu_mmx
                         m_stk_fault_q <= 1'b0;
                         if (dec_has_mem_conv) begin
                             case (dec_src)
-                                SRC_M32FP: if (mem_den32) begin m_mem_de_q <= 1'b1; mst_q <= M_NORM; end else mst_q <= M_PREP;
-                                SRC_M64FP: if (mem_den64) begin m_mem_de_q <= 1'b1; mst_q <= M_NORM; end else mst_q <= M_PREP;
+                                SRC_M32FP: if (mem_den32) begin m_mem_de_q <= 1'b1; mst_q <= M_NORM; end
+                                           else           mst_q <= dec_skip_prep ? M_EXEC : M_PREP;
+                                SRC_M64FP: if (mem_den64) begin m_mem_de_q <= 1'b1; mst_q <= M_NORM; end
+                                           else           mst_q <= dec_skip_prep ? M_EXEC : M_PREP;
                                 default:   mst_q <= M_NORM;
                             endcase
                         end else begin
@@ -2250,7 +2683,7 @@ module p55c_fpu_mmx
                                 XOP_NOP, XOP_FFREE, XOP_FLDENV, XOP_FRSTOR,
                                 XOP_FDECSTP, XOP_FINCSTP, XOP_FLDCW, XOP_FNCLEX,
                                 XOP_FNINIT, XOP_FNSTENV, XOP_FNSAVE: begin
-                                    wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                    wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                                 end
                                 XOP_FNSTCW, XOP_FNSTSW_M: begin
                                     wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_16; mst_q <= M_IDLE;
@@ -2259,9 +2692,9 @@ module p55c_fpu_mmx
                                     wb_valid_q <= 1'b1; wb_gpr_we_q <= 1'b1; mst_q <= M_IDLE;
                                 end
                                 XOP_FXCH, XOP_FCHS, XOP_FABS: mst_q <= M_EXEC;
-                                XOP_FLD: mst_q <= (!m_has_mem_q || (dec_src == SRC_M80FP)) ? M_EXEC : M_PREP;
-                                XOP_FST: mst_q <= (!m_has_mem_q || (dec_src == SRC_M80FP)) ? M_EXEC : M_PREP;
-                                default: mst_q <= M_PREP;
+                                XOP_FLD: mst_q <= (DOS_ULTIMATE || !m_has_mem_q || (dec_src == SRC_M80FP)) ? M_EXEC : M_PREP;
+                                XOP_FST: mst_q <= (DOS_ULTIMATE || !m_has_mem_q || (dec_src == SRC_M80FP)) ? M_EXEC : M_PREP;
+                                default: mst_q <= dec_skip_prep ? M_EXEC : M_PREP;
                             endcase
                         end
                     end
@@ -2271,7 +2704,11 @@ module p55c_fpu_mmx
 
                 M_NORM: if (norm_done) begin
                     case (nret_q)
-                        N_MEM_B: mst_q <= (m_xop_q == XOP_FILD) ? M_EXEC : M_PREP;
+                        N_MEM_B: mst_q <= ((m_xop_q == XOP_FILD) ||
+                                           (DOS_ULTIMATE && ((m_xop_q == XOP_FLD) ||
+                                                             (m_xop_q == XOP_FADD) || (m_xop_q == XOP_FSUB)  || (m_xop_q == XOP_FSUBR) ||
+                                                             (m_xop_q == XOP_FDIV) || (m_xop_q == XOP_FDIVR))))
+                                          ? M_EXEC : M_PREP;
                         N_FMUL_A, N_TMUL_A: if (cls_b != CLS_DENORM) begin
                             m_de_q <= 1'b1; mst_q <= (nret_q == N_TMUL_A) ? M_WAIT_TRANS : M_EXEC;
                         end
@@ -2290,9 +2727,9 @@ module p55c_fpu_mmx
                     if (m_stk_fault_q) begin
                         m_stk_fault_q <= 1'b0;
                         if ((m_xop_q == XOP_FCOM) || (m_xop_q == XOP_FUCOM) || (m_xop_q == XOP_FTST)) begin
-                            wb_cc_we_q <= 1'b1; wb_cc_q <= 4'b1101;
+                            wb_cc_we_q <= !m_early_acked_q; wb_cc_q <= 4'b1101;
                             if (fcw_q[0] && (m_pop_cnt_q == 2'd2)) mst_q <= M_PUSH2;
-                            else begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                            else begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
                         end else if (fcw_q[0]) begin
                             if (m_xop_q == XOP_FXCH && m_stk_a_emp_q && m_stk_b_emp_q) begin
                                 m_stk_fault_q <= 1'b1;
@@ -2300,34 +2737,35 @@ module p55c_fpu_mmx
                                 if (m_xop_q == XOP_FST && m_src_q == SRC_M80FP) begin
                                     wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_80; mst_q <= M_IDLE;
                                 end
-                            end else if (!m_stk_ovf_q && (m_xop_q != XOP_FXCH) &&
+                            end else if (!DOS_ULTIMATE && !m_stk_ovf_q && (m_xop_q != XOP_FXCH) &&
                                          (m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) begin
                                 mst_q <= M_PUSH2;
                             end else begin
-                                wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                             end
                         end else begin
-                            wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                            wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                         end
                     end else begin
                         case (m_xop_q)
                             XOP_FXCH, XOP_FLD, XOP_FILD, XOP_FLD_CONST, XOP_FCHS, XOP_FABS: begin
-                                wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                             end
                             XOP_FXAM: begin
-                                wb_cc_we_q <= 1'b1; wb_cc_q <= fxam_cc; wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                wb_cc_we_q <= !m_early_acked_q; wb_cc_q <= fxam_cc;
+                                wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                             end
                             XOP_FCOM, XOP_FUCOM, XOP_FTST: begin
-                                wb_cc_we_q <= 1'b1; wb_cc_q <= fcom_cc;
+                                wb_cc_we_q <= !m_early_acked_q; wb_cc_q <= fcom_cc;
                                 if (m_pop_cnt_q == 2'd2) mst_q <= M_PUSH2;
-                                else begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                                else begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
                             end
                             XOP_FADD, XOP_FSUB, XOP_FSUBR: mst_q <= M_WAIT_RND;
                             XOP_FMUL: mst_q <= (!m_de_q && fmul_has_den) ? M_NORM : M_WAIT_RND;
                             XOP_FDIV, XOP_FDIVR, XOP_FSQRT: mst_q <= M_IDLE;
                             XOP_FST: begin
                                 if (!m_has_mem_q) begin
-                                    wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                                    wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                                 end else if (m_src_q == SRC_M80FP) begin
                                     wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_80; mst_q <= M_IDLE;
                                 end else begin
@@ -2350,7 +2788,7 @@ module p55c_fpu_mmx
                             XOP_FIST:  mst_q <= M_WAIT_RINT;
                             XOP_TRANS: begin m_de_q <= 1'b0; mst_q <= m_is_mem_q ? M_WAIT_RINT : M_WAIT_TRANS; end
                             XOP_FRNDINT: begin
-                                if (m_de_q || frnd_fast) begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                                if (m_de_q || frnd_fast) begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
                                 else                           mst_q      <= M_WAIT_RINT;
                             end
                             XOP_FXTRACT: begin
@@ -2358,7 +2796,7 @@ module p55c_fpu_mmx
                                 else if (cls_a == CLS_ZERO || cls_a == CLS_INF) m_de_q <= 1'b1;
                                 else                                    mst_q  <= M_NORM;
                             end
-                            default: begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                            default: begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
                         endcase
                     end
                 end
@@ -2368,7 +2806,7 @@ module p55c_fpu_mmx
                         wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= m_mem_sz_q; mst_q <= M_IDLE;
                     end else if (m_xop_q == XOP_FRNDINT) begin
                         if (rnd_rint_ovf) begin
-                            wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                            wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                         end else begin
                             mst_q <= M_NORM;
                         end
@@ -2383,8 +2821,8 @@ module p55c_fpu_mmx
 
                 M_WAIT_RND: begin
                     if (rnd_t2_q == RT_USER_REG) begin
-                        if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) mst_q <= M_PUSH2;
-                        else begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                        if (!DOS_ULTIMATE && (m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q)) mst_q <= M_PUSH2;
+                        else begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
                     end else if (rnd_t2_q == RT_USER_FST) begin
                         wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= m_mem_sz_q; mst_q <= M_IDLE;
                     end
@@ -2399,33 +2837,33 @@ module p55c_fpu_mmx
 
                     if (t_mul_hi_done && t_want_tplo) begin
                         logic signed [17:0] e_eff;
-                        e_eff = mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0);
-                        if ((mul_spec_q != 2'd0) || (e_eff <= 18'sd64) || neg64_out[63])
+                        e_eff = DOS_ULTIMATE ? tplo_e_q : (mul_exp_q + (mul_norm_exp_inc ? 18'sd1 : 18'sd0));
+                        if ((DOS_ULTIMATE ? tplo_z_q : ((mul_spec_q != 2'd0) || (e_eff <= 18'sd64))) || neg64_out[63])
                             tp_done_q <= 1'b1;
                         else
                             mst_q <= M_NORM;
                     end
 
                     if (trans_done) begin
-                        if (trans_cc_we) begin wb_cc_we_q <= 1'b1; wb_cc_q <= trans_cc_val; end
+                        if (trans_cc_we) begin wb_cc_we_q <= !m_early_acked_q; wb_cc_q <= trans_cc_val; end
                         if (m_is_mem_q) begin
                             wb_valid_q <= 1'b1; wb_mem_we_q <= 1'b1; wb_mem_sz_q <= FPU_MEM_80; mst_q <= M_IDLE;
                         end else if (trans_has_res1 && !trans_no_write) begin
                             mst_q <= M_PUSH2;
-                        end else if ((m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q) && !trans_no_write) begin
+                        end else if (!DOS_ULTIMATE && (m_pop_cnt_q == 2'd1) && (m_dst_phys_q != m_st0_phys_q) && !trans_no_write) begin
                             mst_q <= M_PUSH2;
                         end else begin
-                            wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                            wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                         end
                     end
                 end
 
-                M_PUSH2: begin wb_valid_q <= 1'b1; mst_q <= M_IDLE; end
+                M_PUSH2: begin wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE; end
 
                 M_MMX_EXEC: mst_q <= M_MMX_MUL;
 
                 M_MMX_MUL: if (mmx_mul_valid_q) begin
-                    wb_valid_q <= 1'b1; mst_q <= M_IDLE;
+                    wb_valid_q <= !m_early_acked_q; mst_q <= M_IDLE;
                     if (mmx_ex_wr_mem_q) begin
                         wb_mem_we_q <= 1'b1; wb_mem_sz_q <= mmx_ex_sz64_q ? FPU_MEM_64 : FPU_MEM_32;
                     end else if (mmx_ex_wr_gpr_q) begin

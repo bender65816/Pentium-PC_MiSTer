@@ -237,8 +237,8 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hp
     .ioctl_wait         (ioctl_wait)
 );
 
-wire [1:0] cfg_cpu_freq = status[14:13];
-wire       cfg_pci_div3 = status[7] | cfg_cpu_freq[1];
+wire [2:0] cfg_cpu_freq = {1'b0, status[14:13]};
+wire       cfg_pci_div3 = status[7] | (cfg_cpu_freq >= 3'd2);
 
 cpu_pll_reconfig u_cpu_pll_reconfig (
     .clk_50m           (CLK_50M),
@@ -317,6 +317,7 @@ pentium_pc_top #(
     .pc_rst        (pc_rst),
     .por_rst       (por_rst),
     .cfg_cpu_freq     (cfg_cpu_freq),
+    .cfg_cpu_throttle (3'd0),
     .cfg_pci_div3     (cfg_pci_div3),
     .cfg_vga_a0000_wc (status[15]),
     .cfg_id_440fx     (~status[3]),

@@ -6,7 +6,9 @@
 // Reference: IBM PS/2 Technical Reference, Winbond W83977TF Datasheet,
 //            and Microsoft IntelliMouse PS/2 Extensions Specification.
 
-module kbc_8042 (
+module kbc_8042 #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
     input  logic        rst,
@@ -94,7 +96,7 @@ module kbc_8042 (
     wire obf_pop_kbd = !obf_q && !data_rd_ev && !kbd_empty;
     wire obf_pop_aux = !obf_q && !data_rd_ev &&  kbd_empty && !aux_empty;
 
-    sio_fifo_m10k #(.WIDTH(8)) u_kbd_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_kbd_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (1'b0),
@@ -108,7 +110,7 @@ module kbc_8042 (
         .full        (kbd_full)
     );
 
-    sio_fifo_m10k #(.WIDTH(8)) u_aux_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_aux_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (1'b0),

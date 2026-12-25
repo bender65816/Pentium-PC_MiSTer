@@ -6,7 +6,9 @@
 // waveforms, M10K log-sine & exp tables, 4-channel pan, exact 49.716 kHz
 // internal tick rate and 80 us / 320 us AdLib timers.
 
-module ymf262_opl3 (
+module ymf262_opl3 #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_aud,
     input  logic               rst_aud,
     input  logic               en_awe,
@@ -225,7 +227,8 @@ module ymf262_opl3 (
     logic [7:0]  hw_data_cur;
 
     sio_fifo_m10k #(
-        .WIDTH (17)
+        .WIDTH    (17),
+        .USE_MLAB (USE_MLAB)
     ) u_hw_fifo (
         .clk         (clk_aud),
         .rst         (rst_aud),

@@ -41,8 +41,10 @@ RTL_SRCS := \
 	$(RTL_DIR)/cache/l2_cache.sv \
 	tb_p2a_subsys.sv
 
+VFLAGS_EXTRA ?=
 VFLAGS := --cc --exe --build -j 0 -O3 -Wall \
 	-Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+	$(VFLAGS_EXTRA) \
 	--top-module tb_p2a_subsys
 
 CFLAGS_X86   := -m32 -march=pentium-mmx -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -Wall -Wextra

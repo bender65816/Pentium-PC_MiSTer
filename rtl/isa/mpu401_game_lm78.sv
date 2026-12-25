@@ -6,10 +6,12 @@
 // Reference: Roland MPU-401 Technical Reference, Creative AWE32 Dev Info,
 //            IBM PC Game Control Adapter Tech Ref, National Semiconductor LM78 Datasheet.
 
-module mpu401_game_lm78 (
+module mpu401_game_lm78 #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
-    input  logic [1:0]  cfg_cpu_freq,
+    input  logic [2:0]  cfg_cpu_freq,
     input  logic        cfg_pci_div3,
     input  logic        rst,
     input  logic        io_sel_mpu,    // 0x330..0x331
@@ -34,30 +36,50 @@ module mpu401_game_lm78 (
     // 1. MPU-401 (0x330/0x331) + AWE32 MFBEN Loopback + 31,250-baud MIDI TX
     // -------------------------------------------------------------------------
     logic [10:0] midi_bit_max;
-    logic [7:0]  dds_pre_max;
+    logic [8:0]  dds_pre_max;
     logic [6:0]  usec_div_max;
     logic        dds_half_q;
 
     always_comb begin
         case (cfg_cpu_freq)
-            2'd0: begin //  80 MHz clk_cpu / 40.00 or 26.67 MHz pci_ce
+            3'd0: begin //  80 MHz clk_cpu / 40.00 or 26.67 MHz pci_ce
                 midi_bit_max = cfg_pci_div3 ? 11'd852  : 11'd1279;
-                dds_pre_max  = 8'd199;
+                dds_pre_max  = 9'd199;
                 usec_div_max = 7'd79;
             end
-            2'd1: begin //  85 MHz clk_cpu / 42.50 or 28.33 MHz pci_ce
+            3'd1: begin //  85 MHz clk_cpu / 42.50 or 28.33 MHz pci_ce
                 midi_bit_max = cfg_pci_div3 ? 11'd906  : 11'd1359;
-                dds_pre_max  = dds_half_q   ? 8'd212   : 8'd211;
+                dds_pre_max  = dds_half_q   ? 9'd212   : 9'd211;
                 usec_div_max = 7'd84;
             end
-            2'd2: begin //  90 MHz clk_cpu / 30.00 MHz pci_ce
+            3'd2: begin //  90 MHz clk_cpu / 30.00 MHz pci_ce
                 midi_bit_max = 11'd959;
-                dds_pre_max  = 8'd224;
+                dds_pre_max  = 9'd224;
                 usec_div_max = 7'd89;
             end
-            2'd3: begin // 100 MHz clk_cpu / 33.33 MHz pci_ce
+            3'd4: begin // 110 MHz clk_cpu / 36.67 MHz pci_ce
+                midi_bit_max = 11'd1172;
+                dds_pre_max  = 9'd274;
+                usec_div_max = 7'd109;
+            end
+            3'd5: begin // 120 MHz clk_cpu / 40.00 MHz pci_ce
+                midi_bit_max = 11'd1279;
+                dds_pre_max  = 9'd299;
+                usec_div_max = 7'd119;
+            end
+            3'd6: begin //  95 MHz clk_cpu / 31.67 MHz pci_ce
+                midi_bit_max = 11'd1012;
+                dds_pre_max  = dds_half_q ? 9'd237 : 9'd236;
+                usec_div_max = 7'd94;
+            end
+            3'd7: begin // 105 MHz clk_cpu / 35.00 MHz pci_ce
+                midi_bit_max = 11'd1119;
+                dds_pre_max  = dds_half_q ? 9'd262 : 9'd261;
+                usec_div_max = 7'd104;
+            end
+            default: begin // 100 MHz clk_cpu / 33.33 MHz pci_ce
                 midi_bit_max = 11'd1066;
-                dds_pre_max  = 8'd249;
+                dds_pre_max  = 9'd249;
                 usec_div_max = 7'd99;
             end
         endcase
@@ -103,7 +125,7 @@ module mpu401_game_lm78 (
     logic       c2h_req_q;
 
     // DSP-backed 192-PPQN tempo DDS: exact 400 kHz prescaler on clk_cpu, acc mod 1,000,000.
-    logic [7:0]  dds_pre_q;
+    logic [8:0]  dds_pre_q;
     logic [19:0] dds_acc_q;
     logic        tempo_pend_q;
     logic [10:0] tempo_x_k_q;
@@ -208,7 +230,7 @@ module mpu401_game_lm78 (
         end
     end
 
-    sio_fifo_m10k #(.WIDTH(8)) u_tx_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_tx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (1'b0),
@@ -267,7 +289,7 @@ module mpu401_game_lm78 (
 
     wire rx_pop_ev = mpu_normal_rd_data && !rx_empty;
 
-    sio_fifo_m10k #(.WIDTH(8)) u_rx_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_rx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (mpu_reset_cmd),
@@ -500,7 +522,7 @@ module mpu401_game_lm78 (
             ovf_cnt_q       <= 8'd0;
             ovf_req_q       <= 1'b0;
             c2h_req_q       <= 1'b0;
-            dds_pre_q       <= 8'd0;
+            dds_pre_q       <= 9'd0;
             dds_half_q      <= 1'b0;
             dds_acc_q       <= 20'd0;
             tempo_pend_q    <= 1'b0;
@@ -571,11 +593,11 @@ module mpu401_game_lm78 (
             // ---- Tempo DDS ----
             tempo_x_k_q <= tempo_mul_w[10:0];
             if (dds_pre_hit) begin
-                dds_pre_q  <= 8'd0;
+                dds_pre_q  <= 9'd0;
                 dds_half_q <= ~dds_half_q;
                 dds_acc_q  <= dds_acc_ovf ? dds_acc_sub[19:0] : dds_acc_next[19:0];
             end else begin
-                dds_pre_q <= dds_pre_q + 8'd1;
+                dds_pre_q <= dds_pre_q + 9'd1;
             end
             if (tempo_tick_raw && (mpu_normal_wr_cmd || (mpu_normal_wr_data && !uart_mode_q))) begin
                 tempo_pend_q <= 1'b1;

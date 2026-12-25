@@ -11,7 +11,9 @@
 
 module p55c_alu
     import cpu_p55c_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
     input  logic        s1_latch,
@@ -219,6 +221,12 @@ module p55c_alu
     wire        add_zf_lo16 = (sz == OSZ_8) ? add_zf_lo8 : (add_zf_lo8 && add_zf_mid8);
     wire        add_zf_all  = add_zf_lo16 && ((sz != OSZ_32) || (add_zf_h0 && add_zf_h1 && add_zf_h2));
     wire [31:0] r_zsp       = is_shift_i ? r_shift : (is_logic_i ? r_logic : (sum33[31:0] & wmask));
+    wire        add_pf_c    = parity8(sum33[7:0]);
+    wire        logic_pf_c  = parity8(r_logic[7:0]);
+    wire        shl_pf_c    = parity8(shl_m_c[7:0]);
+    wire        shr_pf_c    = parity8(shr_m_c[7:0]);
+    wire        fast_pf_c   = is_shift_i ? (is_shl_i ? shl_pf_c : shr_pf_c) :
+                              (is_logic_i ? logic_pf_c : add_pf_c);
 
     always_comb begin
         logic [31:0] r, fl;
@@ -292,7 +300,7 @@ module p55c_alu
         if (upd_zsp) begin
             zf = zf_r;
             sf = (sz == OSZ_8) ? r_zsp[7] : (sz == OSZ_16) ? r_zsp[15] : r_zsp[31];
-            pf = parity8(r_zsp[7:0]);
+            pf = DOS_ULTIMATE ? fast_pf_c : parity8(r_zsp[7:0]);
         end
 
         fl[FL_CF]  = cf;

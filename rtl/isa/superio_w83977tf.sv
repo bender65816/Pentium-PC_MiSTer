@@ -8,10 +8,12 @@
 
 module superio_w83977tf
     import isa_pkg::*;
-(
+#(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_cpu,
     input  logic               pci_ce,
-    input  logic [1:0]         cfg_cpu_freq,
+    input  logic [2:0]         cfg_cpu_freq,
     input  logic               cfg_pci_div3,
     input  logic               rst,
     input  logic               por_rst,
@@ -326,7 +328,9 @@ module superio_w83977tf
     logic [7:0] lpt_rdata, lpt_dma_rdata;
     logic       lpt_drq, lpt_irq;
 
-    lpt_ieee1284 u_lpt (
+    lpt_ieee1284 #(
+        .USE_MLAB (USE_MLAB)
+    ) u_lpt (
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
         .cfg_cpu_freq(cfg_cpu_freq),
@@ -361,13 +365,21 @@ module superio_w83977tf
     logic [14:0] uart_std_inc;
     always_comb begin
         case ({cfg_pci_div3, cfg_cpu_freq})
-            3'b0_00: uart_std_inc = 15'd720;  // 40.00 MHz (80/2)
-            3'b1_00: uart_std_inc = 15'd1080; // 26.67 MHz (80/3)
-            3'b0_01: uart_std_inc = 15'd678;  // 42.50 MHz (85/2)
-            3'b1_01: uart_std_inc = 15'd1016; // 28.33 MHz (85/3)
-            3'b0_10,
-            3'b1_10: uart_std_inc = 15'd960;  // 30.00 MHz (90/3)
-            default: uart_std_inc = 15'd864;  // 33.33 MHz (100/3)
+            4'b0_000: uart_std_inc = 15'd720;  // 40.00 MHz (80/2)
+            4'b1_000: uart_std_inc = 15'd1080; // 26.67 MHz (80/3)
+            4'b0_001: uart_std_inc = 15'd678;  // 42.50 MHz (85/2)
+            4'b1_001: uart_std_inc = 15'd1016; // 28.33 MHz (85/3)
+            4'b0_010,
+            4'b1_010: uart_std_inc = 15'd960;  // 30.00 MHz (90/3)
+            4'b0_100,
+            4'b1_100: uart_std_inc = 15'd785;  // 36.67 MHz (110/3)
+            4'b0_101,
+            4'b1_101: uart_std_inc = 15'd720;  // 40.00 MHz (120/3)
+            4'b0_110,
+            4'b1_110: uart_std_inc = 15'd909;  // 31.67 MHz (95/3)
+            4'b0_111,
+            4'b1_111: uart_std_inc = 15'd823;  // 35.00 MHz (105/3)
+            default:  uart_std_inc = 15'd864;  // 33.33 MHz (100/3)
         endcase
     end
     wire  [14:0] uart_std_dds_next = {1'b0, uart_std_dds_q} + uart_std_inc;
@@ -385,7 +397,8 @@ module superio_w83977tf
     end
 
     uart_16550a #(
-        .USE_EXT_SPEED (1'b1)
+        .USE_EXT_SPEED (1'b1),
+        .USE_MLAB      (USE_MLAB)
     ) u_com1 (
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
@@ -410,7 +423,8 @@ module superio_w83977tf
     );
 
     uart_16550a #(
-        .USE_EXT_SPEED (1'b0)
+        .USE_EXT_SPEED (1'b0),
+        .USE_MLAB      (USE_MLAB)
     ) u_com2 (
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
@@ -437,7 +451,9 @@ module superio_w83977tf
     logic [7:0] kbc_rdata;
     logic       kbc_irq1, kbc_irq12;
 
-    kbc_8042 u_kbc (
+    kbc_8042 #(
+        .USE_MLAB (USE_MLAB)
+    ) u_kbc (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .rst           (sub_rst),
@@ -464,7 +480,9 @@ module superio_w83977tf
 
     wire mpu_lm78_lsb = sel_lm78 ? (io_addr == 12'h296) : io_addr[0];
 
-    mpu401_game_lm78 u_mpu_game_lm78 (
+    mpu401_game_lm78 #(
+        .USE_MLAB (USE_MLAB)
+    ) u_mpu_game_lm78 (
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
         .cfg_cpu_freq(cfg_cpu_freq),

@@ -6,16 +6,18 @@
 // Targeted DMA/Decode Set Invalidation, and Speculative F2/WB 16-Entry MLAB RAS.
 // Reference: Intel Pentium Processor Family Developer's Manual (241428).
 
-module p55c_btb (
-    input  logic        clk_cpu,
-    input  logic        rst,
-    input  logic        flush_all,
+module p55c_btb #(
+    parameter int ENTRIES = 512
+) (
+    input  logic                 clk_cpu,
+    input  logic                 rst,
+    input  logic                 flush_all,
 
     // Targeted set invalidation (preserves unaffected BTB sets and RAS)
-    input  logic        inv_one_en,
-    input  logic [7:0]  inv_one_idx,
-    input  logic        inv_dma_en,
-    input  logic [7:0]  inv_dma_base_idx,
+    input  logic                 inv_one_en,
+    input  logic [$clog2(ENTRIES/2)-1:0] inv_one_idx,
+    input  logic                 inv_dma_en,
+    input  logic [$clog2(ENTRIES/2)-1:0] inv_dma_base_idx,
 
     // F1 lookup
     input  logic        lookup_en,
@@ -54,18 +56,24 @@ module p55c_btb (
     input  logic        upd_mispred
 );
 
-    // 2 ways x 256 sets x 72-bit SDP M10K BTB (4 M10Ks):
+    localparam int SETS     = ENTRIES / 2;
+    localparam int IDX_BITS = $clog2(SETS);
+    localparam bit BIG_BTB  = (ENTRIES > 512);
+    localparam int DIR_HALF = BIG_BTB ? 10 : 12;
+    localparam int DIR_W    = DIR_HALF * 2;
+
+    // 2 ways x SETS x 72-bit SDP M10K BTB (4 M10Ks @ 512 entries, 8 M10Ks @ 1024 entries):
     // {end4[3:0], epoch[1:0], bht[1:0], is_tail, cs_d, off_or_tail[3:0], len[3:0], btype[1:0], tag[19:0], target_eip[31:0]}
-    (* ramstyle = "M10K, no_rw_check" *) logic [71:0] btb_w0 [0:255];
-    (* ramstyle = "M10K, no_rw_check" *) logic [71:0] btb_w1 [0:255];
+    (* ramstyle = "M10K, no_rw_check" *) logic [71:0] btb_w0 [0:SETS-1];
+    (* ramstyle = "M10K, no_rw_check" *) logic [71:0] btb_w1 [0:SETS-1];
     logic [71:0] btb_r0_raw_q, btb_r1_raw_q;
     logic        byp_conflict_q;
 
-    // 256 x 24-bit SDP M10K Way-Match & BHT Directory (1 M10K, 12 bits/way: {1'b0, ep2[1:0], is_tail, off[3:0], tag2[1:0], bht[1:0]}).
-    (* ramstyle = "M10K, no_rw_check" *) logic [23:0] dir_ram [0:255];
-    logic [23:0] dir_rd_raw_q;
-    logic        dir_byp_en_q;
-    logic [23:0] dir_byp_val_q;
+    // SETS x DIR_W SDP M10K Way-Match & BHT Directory (1 M10K at both 256x24 and 512x20!).
+    (* ramstyle = "M10K, no_rw_check" *) logic [DIR_W-1:0] dir_ram [0:SETS-1];
+    logic [DIR_W-1:0] dir_rd_raw_q;
+    logic             dir_byp_en_q;
+    logic [DIR_W-1:0] dir_byp_val_q;
 
     // 16-entry x 32-bit MLAB Return Address Stack with registered read address (OUTCLOCK) & 1-slot victim backup.
     (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] ras_ram [0:15];
@@ -80,53 +88,63 @@ module p55c_btb (
 
     assign spec_ras_tos = spec_ras_tos_q;
 
-    logic [1:0]  epoch_q;
-    logic        sweeping_q;
-    logic [7:0]  sweep_idx_q;
-    logic [1:0]  dma_inv_cnt_q;
-    logic [7:0]  dma_inv_idx_q;
-    logic        repl_rr_q;
+    logic [1:0]          epoch_q;
+    logic                sweeping_q;
+    logic [IDX_BITS-1:0] sweep_idx_q;
+    logic [1:0]          dma_inv_cnt_q;
+    logic [IDX_BITS-1:0] dma_inv_idx_q;
+    logic                repl_rr_q;
 
     // Stage U1 (Cycle T+1): decode branch geometry & launch synchronous dir_ram M10K read.
-    wire [4:0]  u1_end5_c    = {1'b0, upd_pc[3:0]} + {1'b0, upd_len4};
-    wire        u1_in_16b_c  = (upd_len4 != 4'd0) && (u1_end5_c <= 5'd16);
-    wire        u1_is_tail_c = (upd_len4 >= 4'd2) && (u1_end5_c > 5'd16);
-    wire        u1_ok_c      = u1_in_16b_c || u1_is_tail_c;
-    wire [27:0] u1_tail_ln_c = upd_pc[31:4] + 28'd1;
-    wire [7:0]  u1_set_c     = u1_is_tail_c ? u1_tail_ln_c[7:0]  : upd_pc[11:4];
-    wire [19:0] u1_tag_c     = u1_is_tail_c ? u1_tail_ln_c[27:8] : upd_pc[31:12];
-    wire [3:0]  u1_off_c     = u1_is_tail_c ? u1_end5_c[3:0]     : upd_pc[3:0];
-    wire [3:0]  u1_end4_c    = u1_end5_c[3:0];
+    wire [4:0]          u1_end5_c    = {1'b0, upd_pc[3:0]} + {1'b0, upd_len4};
+    wire                u1_in_16b_c  = (upd_len4 != 4'd0) && (u1_end5_c <= 5'd16);
+    wire                u1_is_tail_c = (upd_len4 >= 4'd2) && (u1_end5_c > 5'd16);
+    wire                u1_ok_c      = u1_in_16b_c || u1_is_tail_c;
+    wire [27:0]         u1_tail_ln_c = upd_pc[31:4] + 28'd1;
+    wire [IDX_BITS-1:0] u1_set_c     = u1_is_tail_c ? u1_tail_ln_c[IDX_BITS-1:0] : upd_pc[4 +: IDX_BITS];
+    wire [19:0]         u1_tag_c     = u1_is_tail_c ? u1_tail_ln_c[27:8]         : upd_pc[31:12];
+    wire [3:0]          u1_off_c     = u1_is_tail_c ? u1_end5_c[3:0]             : upd_pc[3:0];
+    wire [3:0]          u1_end4_c    = u1_end5_c[3:0];
 
     // Stage U2 (Cycle T+2): registered branch update fields aligned with dir_rd_raw_q.
-    logic        u2_valid_q;
-    logic [7:0]  u2_set_q;
-    logic [19:0] u2_tag_q;
-    logic [3:0]  u2_off_q;
-    logic [3:0]  u2_end4_q;
-    logic [3:0]  u2_len4_q;
-    logic        u2_is_tail_q;
-    logic        u2_cs_d_q;
-    logic [31:0] u2_target_q;
-    logic [1:0]  u2_btype_q;
-    logic        u2_taken_q;
+    logic                u2_valid_q;
+    logic [IDX_BITS-1:0] u2_set_q;
+    logic [19:0]         u2_tag_q;
+    logic [3:0]          u2_off_q;
+    logic [3:0]          u2_end4_q;
+    logic [3:0]          u2_len4_q;
+    logic                u2_is_tail_q;
+    logic                u2_cs_d_q;
+    logic [31:0]         u2_target_q;
+    logic [1:0]          u2_btype_q;
+    logic                u2_taken_q;
 
     // Stage U3 (Cycle T+3): registered M10K write stage decoupling dir_ram readout from M10K write setup.
-    logic        u3_we0_q;
-    logic        u3_we1_q;
-    logic        u3_dir_we_q;
-    logic [7:0]  u3_waddr_q;
-    logic [71:0] u3_wdata_q;
-    logic [23:0] u3_dir_wval_q;
+    logic                u3_we0_q;
+    logic                u3_we1_q;
+    logic                u3_dir_we_q;
+    logic [IDX_BITS-1:0] u3_waddr_q;
+    logic [71:0]         u3_wdata_q;
+    logic [DIR_W-1:0]    u3_dir_wval_q;
 
-    wire [23:0] dir_upd_c  = (u3_dir_we_q && (u3_waddr_q == u2_set_q)) ? u3_dir_wval_q :
-                             (dir_byp_en_q ? dir_byp_val_q : dir_rd_raw_q);
-    wire [11:0] d0         = dir_upd_c[11:0];
-    wire [11:0] d1         = dir_upd_c[23:12];
-    wire        w0_val_c   = (d0[10:9] == epoch_q) && (epoch_q != 2'd0);
-    wire        w1_val_c   = (d1[10:9] == epoch_q) && (epoch_q != 2'd0);
-    wire        w0_match_c = w0_val_c && (d0[8] == u2_is_tail_q) && (d0[7:4] == u2_off_q) && (d0[3:2] == u2_tag_q[1:0]);
-    wire        w1_match_c = w1_val_c && (d1[8] == u2_is_tail_q) && (d1[7:4] == u2_off_q) && (d1[3:2] == u2_tag_q[1:0]);
+    wire [DIR_W-1:0]    dir_upd_c = (u3_dir_we_q && (u3_waddr_q == u2_set_q)) ? u3_dir_wval_q :
+                                    (dir_byp_en_q ? dir_byp_val_q : dir_rd_raw_q);
+    wire [DIR_HALF-1:0] d0        = dir_upd_c[0        +: DIR_HALF];
+    wire [DIR_HALF-1:0] d1        = dir_upd_c[DIR_HALF +: DIR_HALF];
+    logic               w0_val_c, w1_val_c, w0_match_c, w1_match_c;
+    generate
+        if (!BIG_BTB) begin : gen_dir_256
+            assign w0_val_c   = (d0[10:9] == epoch_q) && (epoch_q != 2'd0);
+            assign w1_val_c   = (d1[10:9] == epoch_q) && (epoch_q != 2'd0);
+            assign w0_match_c = w0_val_c && (d0[8] == u2_is_tail_q) && (d0[7:4] == u2_off_q) && (d0[3:2] == u2_tag_q[1:0]);
+            assign w1_match_c = w1_val_c && (d1[8] == u2_is_tail_q) && (d1[7:4] == u2_off_q) && (d1[3:2] == u2_tag_q[1:0]);
+        end else begin : gen_dir_512
+            assign w0_val_c   = (d0[9:8] == epoch_q) && (epoch_q != 2'd0);
+            assign w1_val_c   = (d1[9:8] == epoch_q) && (epoch_q != 2'd0);
+            assign w0_match_c = w0_val_c && (d0[7] == u2_is_tail_q) && (d0[6:3] == u2_off_q) && (d0[2] == u2_tag_q[1]);
+            assign w1_match_c = w1_val_c && (d1[7] == u2_is_tail_q) && (d1[6:3] == u2_off_q) && (d1[2] == u2_tag_q[1]);
+        end
+    endgenerate
 
     logic       upd_do_wr_c;
     logic       upd_way_c;
@@ -162,34 +180,41 @@ module p55c_btb (
         end
     end
 
-    wire        clr_both_c    = sweeping_q || inv_one_en || (dma_inv_cnt_q != 2'd0);
-    wire [7:0]  clr_idx_c     = sweeping_q ? sweep_idx_q :
-                                inv_one_en ? inv_one_idx : dma_inv_idx_q;
-    wire [71:0] u2_wdata_c    = {u2_end4_q, epoch_q, upd_bht_c, u2_is_tail_q, u2_cs_d_q,
-                                 u2_off_q, u2_len4_q, u2_btype_q, u2_tag_q, u2_target_q};
-    wire [11:0] upd_dir12_c   = {1'b0, epoch_q, u2_is_tail_q, u2_off_q, u2_tag_q[1:0], upd_bht_c};
-    wire [23:0] u2_dir_wval_c = upd_way_c ? {upd_dir12_c, d0} : {d1, upd_dir12_c};
+    wire                clr_both_c    = sweeping_q || inv_one_en || (dma_inv_cnt_q != 2'd0);
+    wire [IDX_BITS-1:0] clr_idx_c     = sweeping_q ? sweep_idx_q :
+                                        inv_one_en ? inv_one_idx : dma_inv_idx_q;
+    wire [71:0]         u2_wdata_c    = {u2_end4_q, epoch_q, upd_bht_c, u2_is_tail_q, u2_cs_d_q,
+                                         u2_off_q, u2_len4_q, u2_btype_q, u2_tag_q, u2_target_q};
+    logic [DIR_HALF-1:0] upd_dir_half_c;
+    generate
+        if (!BIG_BTB) begin : gen_upd_dir_256
+            assign upd_dir_half_c = {1'b0, epoch_q, u2_is_tail_q, u2_off_q, u2_tag_q[1:0], upd_bht_c};
+        end else begin : gen_upd_dir_512
+            assign upd_dir_half_c = {epoch_q, u2_is_tail_q, u2_off_q, u2_tag_q[1], upd_bht_c};
+        end
+    endgenerate
+    wire [DIR_W-1:0]    u2_dir_wval_c = upd_way_c ? {upd_dir_half_c, d0} : {d1, upd_dir_half_c};
 
-    wire        btb_we0_c     = clr_both_c || u3_we0_q;
-    wire        btb_we1_c     = clr_both_c || u3_we1_q;
-    wire        dir_we_c      = clr_both_c || u3_dir_we_q;
-    wire [7:0]  btb_waddr_c   = clr_both_c ? clr_idx_c : u3_waddr_q;
-    wire [71:0] btb_wdata_c   = clr_both_c ? 72'd0     : u3_wdata_q;
-    wire [23:0] dir_wval_c    = clr_both_c ? 24'd0     : u3_dir_wval_q;
+    wire                btb_we0_c     = clr_both_c || u3_we0_q;
+    wire                btb_we1_c     = clr_both_c || u3_we1_q;
+    wire                dir_we_c      = clr_both_c || u3_dir_we_q;
+    wire [IDX_BITS-1:0] btb_waddr_c   = clr_both_c ? clr_idx_c : u3_waddr_q;
+    wire [71:0]         btb_wdata_c   = clr_both_c ? 72'd0     : u3_wdata_q;
+    wire [DIR_W-1:0]    dir_wval_c    = clr_both_c ? '0        : u3_dir_wval_q;
 
-    wire [7:0]  f1_idx      = lookup_pc[11:4];
-    wire [31:0] ras_rd_val  = (ras_wr_en_q && (ras_wr_idx_q == spec_ras_tos_q)) ? ras_wr_val_q : ras_ram[spec_ras_tos_q];
+    wire [IDX_BITS-1:0] f1_idx      = lookup_pc[4 +: IDX_BITS];
+    wire [31:0]         ras_rd_val  = (ras_wr_en_q && (ras_wr_idx_q == spec_ras_tos_q)) ? ras_wr_val_q : ras_ram[spec_ras_tos_q];
 
-    logic        f2_en_q;
-    logic [7:0]  f2_idx_q;
-    logic [19:0] f2_tag_q;
-    logic [3:0]  f2_off_q;
-    logic        f2_cs_d_q;
-    logic        f2_seq_fall_q;
-    logic [1:0]  f2_epoch_q;
-    logic [31:0] f2_ras_top_q;
+    logic                f2_en_q;
+    logic [IDX_BITS-1:0] f2_idx_q;
+    logic [19:0]         f2_tag_q;
+    logic [3:0]          f2_off_q;
+    logic                f2_cs_d_q;
+    logic                f2_seq_fall_q;
+    logic [1:0]          f2_epoch_q;
+    logic [31:0]         f2_ras_top_q;
 
-    wire [7:0] btb_raddr_c = f2_en_q ? f2_idx_q : f1_idx;
+    wire [IDX_BITS-1:0] btb_raddr_c = f2_en_q ? f2_idx_q : f1_idx;
 
     // Reset-free Simple Dual-Port M10Ks + registered-read MLAB RAS.
     always_ff @(posedge clk_cpu) begin
@@ -214,9 +239,9 @@ module p55c_btb (
         if (rst) begin
             epoch_q        <= 2'd1;
             sweeping_q     <= 1'b1;
-            sweep_idx_q    <= 8'd0;
+            sweep_idx_q    <= '0;
             dma_inv_cnt_q  <= 2'd0;
-            dma_inv_idx_q  <= 8'd0;
+            dma_inv_idx_q  <= '0;
             repl_rr_q      <= 1'b0;
             spec_ras_tos_q <= 4'd0;
             arch_ras_tos_q <= 4'd0;
@@ -224,7 +249,7 @@ module p55c_btb (
             ras_bak_idx_q  <= 4'd0;
             ras_bak_val_q  <= 32'd0;
             f2_en_q        <= 1'b0;
-            f2_idx_q       <= 8'd0;
+            f2_idx_q       <= '0;
             f2_tag_q       <= 20'd0;
             f2_off_q       <= 4'd0;
             f2_cs_d_q      <= 1'b0;
@@ -235,7 +260,7 @@ module p55c_btb (
             ras_wr_idx_q   <= 4'd0;
             ras_wr_val_q   <= 32'd0;
             u2_valid_q     <= 1'b0;
-            u2_set_q       <= 8'd0;
+            u2_set_q       <= '0;
             u2_tag_q       <= 20'd0;
             u2_off_q       <= 4'd0;
             u2_end4_q      <= 4'd0;
@@ -248,9 +273,9 @@ module p55c_btb (
             u3_we0_q       <= 1'b0;
             u3_we1_q       <= 1'b0;
             u3_dir_we_q    <= 1'b0;
-            u3_waddr_q     <= 8'd0;
+            u3_waddr_q     <= '0;
             u3_wdata_q     <= 72'd0;
-            u3_dir_wval_q  <= 24'd0;
+            u3_dir_wval_q  <= '0;
         end else begin
             ras_wr_en_q <= 1'b0;
 
@@ -259,7 +284,7 @@ module p55c_btb (
                 dma_inv_idx_q <= inv_dma_base_idx;
             end else if (!sweeping_q && !inv_one_en && (dma_inv_cnt_q != 2'd0)) begin
                 dma_inv_cnt_q <= dma_inv_cnt_q - 2'd1;
-                dma_inv_idx_q <= dma_inv_idx_q + 8'd1;
+                dma_inv_idx_q <= dma_inv_idx_q + IDX_BITS'(1);
             end
 
             // Architectural + speculative RAS management (survives targeted set invalidations).
@@ -317,12 +342,12 @@ module p55c_btb (
                 u3_we0_q    <= 1'b0;
                 u3_we1_q    <= 1'b0;
                 u3_dir_we_q <= 1'b0;
-                if (sweep_idx_q == 8'd255) begin
+                if (sweep_idx_q == IDX_BITS'(SETS - 1)) begin
                     sweeping_q  <= 1'b0;
-                    sweep_idx_q <= 8'd0;
+                    sweep_idx_q <= '0;
                     epoch_q     <= 2'd1;
                 end else begin
-                    sweep_idx_q <= sweep_idx_q + 8'd1;
+                    sweep_idx_q <= sweep_idx_q + IDX_BITS'(1);
                 end
             end else if (flush_all) begin
                 f2_en_q     <= 1'b0;
@@ -332,7 +357,7 @@ module p55c_btb (
                 u3_dir_we_q <= 1'b0;
                 if (epoch_q == 2'd3) begin
                     sweeping_q  <= 1'b1;
-                    sweep_idx_q <= 8'd0;
+                    sweep_idx_q <= '0;
                 end else begin
                     epoch_q <= epoch_q + 2'd1;
                 end

@@ -10,6 +10,7 @@ P1C_SV := \
 	$(ROOT)/rtl/pkg/ddr3_map_pkg.sv \
 	$(ROOT)/rtl/pkg/host_bus_pkg.sv \
 	$(ROOT)/rtl/pkg/pci_pkg.sv \
+	$(ROOT)/rtl/pkg/et6000_pkg.sv \
 	$(ROOT)/rtl/pkg/isa_pkg.sv \
 	$(ROOT)/rtl/chipset/chipset_bios_flash.sv \
 	$(ROOT)/rtl/chipset/piix4_pic_pit.sv \

@@ -1,0 +1,37 @@
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name TOP_LEVEL_ENTITY et6k_syn_top
+set_global_assignment -name LAST_QUARTUS_VERSION "17.0.2 Lite Edition"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_cpu
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_vram
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_vga
+set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+set_global_assignment -name TIMEQUEST_MULTICORNER_ANALYSIS ON
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP "-40"
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+set_global_assignment -name ALLOW_ANY_RAM_SIZE_FOR_RECOGNITION OFF
+set_global_assignment -name QII_AUTO_PACKED_REGISTERS AUTO
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
+set_global_assignment -name SYNTH_TIMING_DRIVEN_SYNTHESIS ON
+set_global_assignment -name AUTO_RESOURCE_SHARING OFF
+set_global_assignment -name REMOVE_REDUNDANT_LOGIC_CELLS ON
+set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 3.0
+set_global_assignment -name POST_FLOW_SCRIPT_FILE "quartus_sta:report_paths.tcl"
+
+set_global_assignment -name SDC_FILE et6k_syn.sdc
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/ddr3_map_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/pci_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/isa_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/et6000_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/video/et6000_00_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/video/et6000_bios_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/video/et6000_vga_dac.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/video/et6000_scanout.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/video/et6000_acl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/video/et6000_top.sv
+set_global_assignment -name SYSTEMVERILOG_FILE et6k_syn_top.sv

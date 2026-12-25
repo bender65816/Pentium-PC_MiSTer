@@ -4,7 +4,7 @@
 // Testbench wrapper flattening packed structs of chipset_430tx_piix4.
 
 module tb_chipset_wrap
-    import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*;
+    import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*, et6000_pkg::*;
 (
     input  logic        clk_cpu,
     input  logic        pci_ce,
@@ -153,6 +153,7 @@ module tb_chipset_wrap
     isa_rsp_t         isa_rsp;
     ddr3_req_t        ddr3_req;
     ddr3_rsp_t        ddr3_rsp;
+    vram_fast_req_t   vram_fast_req_unused;
 
     always_comb begin
         bios_ioctl.download = bio_download;
@@ -224,7 +225,7 @@ module tb_chipset_wrap
         .rst           (rst),
         .por_rst       (por_rst),
         .fdd0_present  (fdd0_present),
-        .cfg_cpu_freq  (2'd0),
+        .cfg_cpu_freq  (3'd0),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
         .hps_rtc       (hps_rtc),
@@ -251,7 +252,10 @@ module tb_chipset_wrap
         .kbc_rc_pulse  (1'b0),
         .pc_spkr_out   (pc_spkr_out),
         .acpi_soft_off (acpi_soft_off),
-        .port80_post   (port80_post)
+        .port80_post   (port80_post),
+        .et6k_fast_cfg (ET6K_FAST_CFG_IDLE),
+        .vram_fast_req (vram_fast_req_unused),
+        .vram_fast_rsp (VRAM_FAST_RSP_IDLE)
     );
 
     assign ide_sd_lba_0      = ide_blk_o[0].sd_lba;

@@ -11,6 +11,7 @@ P2B_SV := \
 	$(ROOT)/rtl/pkg/p55c_fpu_mmx_pkg.sv \
 	$(ROOT)/rtl/pkg/host_bus_pkg.sv \
 	$(ROOT)/rtl/pkg/pci_pkg.sv \
+	$(ROOT)/rtl/pkg/et6000_pkg.sv \
 	$(ROOT)/rtl/pkg/isa_pkg.sv \
 	$(ROOT)/rtl/pkg/aud_sdram_pkg.sv \
 	$(ROOT)/rtl/cpu/cpu_p55c_pkg.sv \

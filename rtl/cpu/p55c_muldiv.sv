@@ -107,25 +107,26 @@ module p55c_muldiv
     logic        idle_d_neg_c;
     logic [31:0] idle_d_abs_c;
     always_comb begin
-        logic [31:0] d_sext, d_neg_v;
+        logic [31:0] d_sext, d_abs_raw;
         case (sz)
             OSZ_8: begin
                 idle_d_neg_c = is_signed && op_b[7];
                 d_sext       = {{24{idle_d_neg_c}}, op_b[7:0]};
-                d_neg_v      = idle_d_neg_c ? -d_sext : d_sext;
-                idle_d_abs_c = {24'd0, d_neg_v[7:0]};
             end
             OSZ_16: begin
                 idle_d_neg_c = is_signed && op_b[15];
                 d_sext       = {{16{idle_d_neg_c}}, op_b[15:0]};
-                d_neg_v      = idle_d_neg_c ? -d_sext : d_sext;
-                idle_d_abs_c = {16'd0, d_neg_v[15:0]};
             end
             default: begin
                 idle_d_neg_c = is_signed && op_b[31];
                 d_sext       = op_b;
-                idle_d_abs_c = idle_d_neg_c ? -d_sext : d_sext;
             end
+        endcase
+        d_abs_raw = idle_d_neg_c ? -d_sext : d_sext;
+        case (sz)
+            OSZ_8:   idle_d_abs_c = {24'd0, d_abs_raw[7:0]};
+            OSZ_16:  idle_d_abs_c = {16'd0, d_abs_raw[15:0]};
+            default: idle_d_abs_c = d_abs_raw;
         endcase
     end
 
@@ -290,16 +291,19 @@ module p55c_muldiv
 
                 DIV_ADJ: begin
                     logic [31:0] fq, fr;
-                    logic        ferr;
-                    fq   = div_quot_q;
-                    fr   = div_rem_q;
-                    ferr = div_ovf_q;
+                    logic [30:0] q_lo_mask;
+                    logic        ferr, q_msb, q_lo_nz;
+                    q_msb     = (div_sz_q == OSZ_8)  ? div_quot_q[7]  :
+                                (div_sz_q == OSZ_16) ? div_quot_q[15] : div_quot_q[31];
+                    q_lo_mask = {(div_sz_q == OSZ_32) ? div_quot_q[30:15] : 16'd0,
+                                 (div_sz_q != OSZ_8)  ? div_quot_q[14:7]  : 8'd0,
+                                 div_quot_q[6:0]};
+                    q_lo_nz   = (q_lo_mask != 31'd0);
+                    fq        = div_quot_q;
+                    fr        = div_rem_q;
+                    ferr      = div_ovf_q;
                     if (!div_ovf_q && div_sgn_q) begin
-                        case (div_sz_q)
-                            OSZ_8:   if (div_q_neg_q ? (div_quot_q > 32'h0000_0080) : (div_quot_q > 32'h0000_007F)) ferr = 1'b1;
-                            OSZ_16:  if (div_q_neg_q ? (div_quot_q > 32'h0000_8000) : (div_quot_q > 32'h0000_7FFF)) ferr = 1'b1;
-                            default: if (div_q_neg_q ? (div_quot_q > 32'h8000_0000) : (div_quot_q > 32'h7FFF_FFFF)) ferr = 1'b1;
-                        endcase
+                        if (q_msb && (!div_q_neg_q || q_lo_nz)) ferr = 1'b1;
                         if (div_q_neg_q) fq = -div_quot_q;
                         if (div_r_neg_q) fr = -div_rem_q;
                     end

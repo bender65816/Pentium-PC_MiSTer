@@ -356,15 +356,15 @@ module superio_w83977tf
     logic       com1_irq, com2_irq;
     logic       com2_txd_unused, com2_rts_unused, com2_dtr_unused;
 
-    // Shared 1.8432 MHz UART clock tick on pci_ce (modulus 15625 across 85/80/90/100 MHz & /2 or /3 PCI).
+    // Shared 1.8432 MHz UART clock tick on pci_ce (modulus 15625 across 80/85/90/100 MHz & /2 or /3 PCI).
     logic [13:0] uart_std_dds_q;
     logic [14:0] uart_std_inc;
     always_comb begin
         case ({cfg_pci_div3, cfg_cpu_freq})
-            3'b0_00: uart_std_inc = 15'd678;  // 42.50 MHz (85/2)
-            3'b1_00: uart_std_inc = 15'd1016; // 28.33 MHz (85/3)
-            3'b0_01: uart_std_inc = 15'd720;  // 40.00 MHz (80/2)
-            3'b1_01: uart_std_inc = 15'd1080; // 26.67 MHz (80/3)
+            3'b0_00: uart_std_inc = 15'd720;  // 40.00 MHz (80/2)
+            3'b1_00: uart_std_inc = 15'd1080; // 26.67 MHz (80/3)
+            3'b0_01: uart_std_inc = 15'd678;  // 42.50 MHz (85/2)
+            3'b1_01: uart_std_inc = 15'd1016; // 28.33 MHz (85/3)
             3'b0_10,
             3'b1_10: uart_std_inc = 15'd960;  // 30.00 MHz (90/3)
             default: uart_std_inc = 15'd864;  // 33.33 MHz (100/3)

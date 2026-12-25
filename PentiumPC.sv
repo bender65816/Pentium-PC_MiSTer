@@ -53,7 +53,7 @@ localparam CONF_STR = {
 `else
     "O[2:1],Audio Card,AWE32 + SB16,SB16 + OPL3 Only,Off;",
 `endif
-    "O[14:13],CPU Frequency,85 MHz,80 MHz,90 MHz (Turbo),100 MHz (Turbo);",
+    "O[14:13],CPU Frequency,80 MHz,85 MHz (Turbo),90 MHz (Turbo),100 MHz (Turbo);",
     "O[6:4],Memory,256MB,128MB,64MB,32MB,16MB;",
     "O[3],Chipset ID,440FX (1237),430TX (7100);",
     "O[7],PCI Ratio,2:1 (Auto),Force 3:1;",

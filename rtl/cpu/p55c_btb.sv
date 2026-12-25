@@ -189,7 +189,7 @@ module p55c_btb (
     logic [1:0]  f2_epoch_q;
     logic [31:0] f2_ras_top_q;
 
-    wire [7:0] btb_raddr_c = f2_hold ? f2_idx_q : f1_idx;
+    wire [7:0] btb_raddr_c = f2_en_q ? f2_idx_q : f1_idx;
 
     // Reset-free Simple Dual-Port M10Ks + registered-read MLAB RAS.
     always_ff @(posedge clk_cpu) begin
@@ -339,8 +339,8 @@ module p55c_btb (
             end else begin
                 if (wb_flush || recover_ras_en) begin
                     f2_en_q <= 1'b0;
-                end else if (!f2_hold) begin
-                    f2_en_q       <= lookup_en;
+                end else if (lookup_en) begin
+                    f2_en_q       <= 1'b1;
                     f2_idx_q      <= f1_idx;
                     f2_tag_q      <= lookup_pc[31:12];
                     f2_off_q      <= lookup_pc[3:0];
@@ -348,6 +348,8 @@ module p55c_btb (
                     f2_seq_fall_q <= lookup_seq_fall;
                     f2_epoch_q    <= epoch_q;
                     f2_ras_top_q  <= ras_rd_val;
+                end else if (!f2_hold) begin
+                    f2_en_q       <= 1'b0;
                 end
 
                 u2_valid_q   <= upd_valid && u1_ok_c;

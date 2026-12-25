@@ -224,7 +224,7 @@ module tb_chipset_wrap
         .rst           (rst),
         .por_rst       (por_rst),
         .fdd0_present  (fdd0_present),
-        .cfg_cpu_freq  (2'd1),
+        .cfg_cpu_freq  (2'd0),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
         .hps_rtc       (hps_rtc),

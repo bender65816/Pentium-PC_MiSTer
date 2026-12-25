@@ -4,8 +4,8 @@
 // Cyclone V runtime CPU PLL reconfiguration controller (50 MHz CLK_50M domain).
 // Programs integer 50%-duty N and M dividers via lightweight pll_cfg_hdmi
 // (C0 stays fixed at 5+5 = 10 as configured in rtl/pll_sys.v) for OSD presets:
-//   2'd0:  85.000 MHz (N = 1, M = 17 [9+8 odd], VCO =  850 MHz, C0 = 10)
-//   2'd1:  80.000 MHz (N = 1, M = 16 [8+8],     VCO =  800 MHz, C0 = 10)
+//   2'd0:  80.000 MHz (N = 1, M = 16 [8+8],     VCO =  800 MHz, C0 = 10)
+//   2'd1:  85.000 MHz (N = 1, M = 17 [9+8 odd], VCO =  850 MHz, C0 = 10)
 //   2'd2:  90.000 MHz (N = 1, M = 18 [9+9],     VCO =  900 MHz, C0 = 10)
 //   2'd3: 100.000 MHz (N = 1, M = 20 [10+10],   VCO = 1000 MHz, C0 = 10)
 
@@ -58,8 +58,8 @@ module cpu_pll_reconfig (
     logic [31:0] m_reg_val;
     always_comb begin
         case (tgt_freq_q)
-            2'd0: m_reg_val = {16'h0002, 8'd9,  8'd8};  // 85 MHz: M = 9+8 = 17 (odd_div=1, 850 MHz)
-            2'd1: m_reg_val = {16'h0000, 8'd8,  8'd8};  // 80 MHz: M = 8+8 = 16 (800 MHz)
+            2'd0: m_reg_val = {16'h0000, 8'd8,  8'd8};  // 80 MHz: M = 8+8 = 16 (800 MHz)
+            2'd1: m_reg_val = {16'h0002, 8'd9,  8'd8};  // 85 MHz: M = 9+8 = 17 (odd_div=1, 850 MHz)
             2'd2: m_reg_val = {16'h0000, 8'd9,  8'd9};  // 90 MHz: M = 9+9 = 18 (900 MHz)
             2'd3: m_reg_val = {16'h0000, 8'd10, 8'd10}; // 100 MHz: M = 10+10 = 20 (1000 MHz)
         endcase

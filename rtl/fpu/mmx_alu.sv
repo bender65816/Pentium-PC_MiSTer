@@ -3,8 +3,8 @@
 //
 // Compact 64-bit P55C MMX SIMD execution unit (all 57 opcodes).
 // Uses registered 4-bit truth-table logical/move unit, sign-reduction saturators,
-// dual 36-bit carry-breakable adder/compare units, compact 8/2/1 lane-masked
-// shifter, and 4x 16x16 DSPs with internal input/output pipeline registers.
+// single 72-bit carry-breakable adder/compare unit, 1-LUT/bit iterative lane shifter,
+// and 4x 16x16 DSPs with internal input/output pipeline registers.
 // Reference: Intel Architecture MMX Technology Programmer's Manual (243007).
 
 module mmx_alu
@@ -235,54 +235,34 @@ module mmx_alu
         end
     end
 
-    // Compact 8/2/1 lane-masked MMX shifter (1-4 cycles for 16-bit shifts, 1-8 for 64-bit)
+    // 1-LUT/bit iterative lane-masked MMX shifter
     logic [63:0] sh_acc_q, sh_next;
-    logic [5:0]  sh_cnt_q, sh_dec;
-    logic        sh_busy_q, sh_done_q, sh_step8, sh_step2;
+    logic [5:0]  sh_cnt_q;
+    logic        sh_busy_q, sh_done_q;
 
     always_comb begin
-        logic [63:0] sh1, sh2, sh8;
-        logic        sgn_en;
-        logic [3:0]  sf;
+        for (int i = 0; i < 64; i = i + 1) begin
+            logic l_in, r_in;
+            if (i == 0)
+                l_in = 1'b0;
+            else if ((i == 16 || i == 48) && (sh_sz_q == 2'd0))
+                l_in = 1'b0;
+            else if ((i == 32) && (sh_sz_q != 2'd2))
+                l_in = 1'b0;
+            else
+                l_in = sh_acc_q[i - 1];
 
-        sgn_en   = sh_arith_q & (~sh_left_q);
-        sf[0]    = sgn_en & ((sh_sz_q == 2'd0) ? sh_acc_q[15] : sh_acc_q[31]);
-        sf[1]    = sgn_en & sh_acc_q[31];
-        sf[2]    = sgn_en & ((sh_sz_q == 2'd0) ? sh_acc_q[47] : sh_acc_q[63]);
-        sf[3]    = sgn_en & sh_acc_q[63];
+            if (i == 63)
+                r_in = sh_arith_q & sh_acc_q[63];
+            else if ((i == 15 || i == 47) && (sh_sz_q == 2'd0))
+                r_in = sh_arith_q & sh_acc_q[i];
+            else if ((i == 31) && (sh_sz_q != 2'd2))
+                r_in = sh_arith_q & sh_acc_q[31];
+            else
+                r_in = sh_acc_q[i + 1];
 
-        sh_step8 = (sh_cnt_q >= 6'd8);
-        sh_step2 = !sh_step8 && (sh_cnt_q >= 6'd2);
-        sh_dec   = sh_step8 ? 6'd8 : (sh_step2 ? 6'd2 : 6'd1);
-
-        sh1 = sh_left_q ? {sh_acc_q[62:48], (sh_sz_q == 2'd0) ? 1'b0 : sh_acc_q[47],
-                           sh_acc_q[46:32], (sh_sz_q != 2'd2) ? 1'b0 : sh_acc_q[31],
-                           sh_acc_q[30:16], (sh_sz_q == 2'd0) ? 1'b0 : sh_acc_q[15],
-                           sh_acc_q[14:0],  1'b0}
-                        : {sf[3], sh_acc_q[63:49],
-                           (sh_sz_q == 2'd0) ? sf[2] : sh_acc_q[48], sh_acc_q[47:33],
-                           (sh_sz_q != 2'd2) ? sf[1] : sh_acc_q[32], sh_acc_q[31:17],
-                           (sh_sz_q == 2'd0) ? sf[0] : sh_acc_q[16], sh_acc_q[15:1]};
-
-        sh2 = sh_left_q ? {sh_acc_q[61:48], (sh_sz_q == 2'd0) ? 2'd0 : sh_acc_q[47:46],
-                           sh_acc_q[45:32], (sh_sz_q != 2'd2) ? 2'd0 : sh_acc_q[31:30],
-                           sh_acc_q[29:16], (sh_sz_q == 2'd0) ? 2'd0 : sh_acc_q[15:14],
-                           sh_acc_q[13:0],  2'd0}
-                        : {{2{sf[3]}}, sh_acc_q[63:50],
-                           (sh_sz_q == 2'd0) ? {2{sf[2]}} : sh_acc_q[49:48], sh_acc_q[47:34],
-                           (sh_sz_q != 2'd2) ? {2{sf[1]}} : sh_acc_q[33:32], sh_acc_q[31:18],
-                           (sh_sz_q == 2'd0) ? {2{sf[0]}} : sh_acc_q[17:16], sh_acc_q[15:2]};
-
-        sh8 = sh_left_q ? {sh_acc_q[55:48], (sh_sz_q == 2'd0) ? 8'd0 : sh_acc_q[47:40],
-                           sh_acc_q[39:32], (sh_sz_q != 2'd2) ? 8'd0 : sh_acc_q[31:24],
-                           sh_acc_q[23:16], (sh_sz_q == 2'd0) ? 8'd0 : sh_acc_q[15:8],
-                           sh_acc_q[7:0],   8'd0}
-                        : {{8{sf[3]}}, sh_acc_q[63:56],
-                           (sh_sz_q == 2'd0) ? {8{sf[2]}} : sh_acc_q[55:48], sh_acc_q[47:40],
-                           (sh_sz_q != 2'd2) ? {8{sf[1]}} : sh_acc_q[39:32], sh_acc_q[31:24],
-                           (sh_sz_q == 2'd0) ? {8{sf[0]}} : sh_acc_q[23:16], sh_acc_q[15:8]};
-
-        sh_next = sh_step8 ? sh8 : (sh_step2 ? sh2 : sh1);
+            sh_next[i] = sh_left_q ? l_in : r_in;
+        end
     end
 
     // 1-LUT/bit 4-bit truth-table logical/move + pack/unpack + 3:1 combinational mux
@@ -368,7 +348,7 @@ module mmx_alu
             sh_cnt_q <= sh_lo8[5:0];
         end else if (sh_busy_q) begin
             sh_acc_q <= sh_next;
-            sh_cnt_q <= sh_cnt_q - sh_dec;
+            sh_cnt_q <= sh_cnt_q - 6'd1;
         end
     end
 
@@ -403,7 +383,7 @@ module mmx_alu
                 end else begin
                     sh_busy_q <= 1'b1;
                 end
-            end else if (sh_busy_q && (sh_cnt_q == sh_dec)) begin
+            end else if (sh_busy_q && (sh_cnt_q == 6'd1)) begin
                 sh_busy_q <= 1'b0;
                 sh_done_q <= 1'b1;
             end

@@ -46,7 +46,7 @@ module piix4_pic_pit (
 );
 
     // -------------------------------------------------------------------------
-    // Shared 24-bit NCO: 85/80/90/100 MHz -> 3.579545 MHz (ACPI PMTMR) -> /3 = 1.193182 MHz (PIT)
+    // Shared 24-bit NCO: 80/85/90/100 MHz -> 3.579545 MHz (ACPI PMTMR) -> /3 = 1.193182 MHz (PIT)
     // -------------------------------------------------------------------------
     logic [23:0] nco_acc_q;
     logic [24:0] pmtmr_nco_inc;
@@ -55,8 +55,8 @@ module piix4_pic_pit (
 
     always_comb begin
         case (cfg_cpu_freq)
-            2'd0: pmtmr_nco_inc = 25'd706527; //  85.000 MHz
-            2'd1: pmtmr_nco_inc = 25'd750685; //  80.000 MHz
+            2'd0: pmtmr_nco_inc = 25'd750685; //  80.000 MHz
+            2'd1: pmtmr_nco_inc = 25'd706527; //  85.000 MHz
             2'd2: pmtmr_nco_inc = 25'd667276; //  90.000 MHz
             2'd3: pmtmr_nco_inc = 25'd600548; // 100.000 MHz
         endcase

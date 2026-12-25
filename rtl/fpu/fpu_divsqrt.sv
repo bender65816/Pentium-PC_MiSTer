@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Compact non-blocking 1-carry-chain parallel radix-4 (2-bit/cycle) FDIV / FDIVR /
-// FSQRT engine with dynamic CW.PC early-out, single-cycle ST_CLASSIFY->ST_RUN
-// normal FDIV launch, and pre-registered m3_q (3*den_q / 3*Q+1) threshold.
+// Compact non-blocking 2-bit/cycle FDIV / FDIVR / FSQRT engine with dynamic CW.PC
+// early-out, raw ST_IDLE latch, and parallelized 2-step restoring radix-4 step.
 // Reference: Intel Pentium Processor Family Developer's Manual (241428/243192).
 
 module fpu_divsqrt
@@ -54,7 +53,6 @@ module fpu_divsqrt
     fp_exc_t            exc_q;
 
     logic [63:0]        den_q, rad_q;
-    logic [65:0]        m3_q;
     logic [65:0]        rem_q;
     logic [64:0]        q_q;
 
@@ -66,7 +64,7 @@ module fpu_divsqrt
     assign res_do_pop      = do_pop_q;
     assign res_is_internal = is_internal_q;
 
-    // True 1-carry-chain parallel radix-4 step: d1, d2_0, and d2_1 all launch directly from FFs
+    // Parallelized 2-step restoring radix-4 step (d2_0 and d2_1 run in parallel with d1)
     logic [67:0] r1, s1, r2_0, s2_0, r2_1, s2_1;
     logic [68:0] d1, d2_0, d2_1;
     logic [65:0] rem_next;
@@ -82,17 +80,17 @@ module fpu_divsqrt
         b1          = ~d1[68];
 
         r2_0        = use_setup_r ? {3'b000, rad_q, 1'b0} :
-                      (is_sqrt_q  ? {rem_q[63:0], rad_q[63:60]} : {2'b00, rem_q[63:0], 2'b00});
+                      (is_sqrt_q  ? {r1[65:0], rad_q[61:60]} : {2'b00, r1[65:0]});
         s2_0        = (!use_setup_r && is_sqrt_q) ? {2'b00, q_q[62:0], 3'b001} : {4'b0000, den_q};
         d2_0        = {1'b0, r2_0} - {1'b0, s2_0};
 
-        r2_1        = is_sqrt_q ? {rem_q[63:0], rad_q[63:60]} : {2'b00, rem_q[63:0], 2'b00};
-        s2_1        = is_sqrt_q ? {m3_q[64:0], 3'b001}        : {2'b00, m3_q};
+        r2_1        = is_sqrt_q ? {d1[65:0], rad_q[61:60]} : {2'b00, d1[65:0]};
+        s2_1        = is_sqrt_q ? {2'b00, q_q[62:0], 3'b101} : {4'b0000, den_q};
         d2_1        = {1'b0, r2_1} - {1'b0, s2_1};
 
         if (b1) begin
             b0       = ~d2_1[68];
-            rem_next = b0 ? d2_1[65:0] : (is_sqrt_q ? {d1[63:0], rad_q[61:60]} : d1[65:0]);
+            rem_next = b0 ? d2_1[65:0] : r2_1[65:0];
         end else begin
             b0       = ~d2_0[68];
             rem_next = b0 ? d2_0[65:0] : r2_0[65:0];
@@ -129,30 +127,14 @@ module fpu_divsqrt
         cb_cls = fp80_classify({b_sign_q,   raw_eb_q, den_q});
     end
 
-    wire signed [17:0] unb_e_w   = ea_q - 18'sd16383;
-    wire [5:0]         run_iters = (pc_q == PC_24) ? 6'd12 : ((pc_q == PC_53) ? 6'd27 : 6'd32);
-    wire [65:0]        den3_c    = {1'b0, den_q, 1'b0} + {2'b00, den_q};
+    wire signed [17:0] unb_e_w = ea_q - 18'sd16383;
 
     always_ff @(posedge clk_cpu) begin
-        if ((st_q == ST_CLASSIFY) || (st_q == ST_SETUP)) begin
-            q_q <= 65'd1;
-        end else if (st_q == ST_RUN) begin
-            q_q <= {q_q[62:0], q_digit};
-        end
+        if (st_q == ST_SETUP)    q_q <= 65'd1;
+        else if (st_q == ST_RUN) q_q <= {q_q[62:0], q_digit};
 
         if (st_q == ST_IDLE)                                  den_q <= op_b[63:0];
         else if (st_q == ST_NORM && !is_sqrt_q && !den_q[63]) den_q <= {den_q[62:0], 1'b0};
-
-        if ((st_q == ST_CLASSIFY) || (st_q == ST_SETUP)) begin
-            m3_q <= is_sqrt_q ? 66'd4 : den3_c;
-        end else if ((st_q == ST_RUN) && is_sqrt_q) begin
-            case (q_digit)
-                2'd0: m3_q <= {m3_q[63:0], 2'b00} - 66'd3;
-                2'd1: m3_q <= {m3_q[63:0], 2'b00};
-                2'd2: m3_q <= {m3_q[63:0], 2'b00} + 66'd3;
-                2'd3: m3_q <= {m3_q[63:0], 2'b00} + 66'd6;
-            endcase
-        end
 
         if (st_q == ST_IDLE) begin
             rad_q <= op_a[63:0];
@@ -237,17 +219,14 @@ module fpu_divsqrt
                         spec_q <= 2'd1; res_sign_q <= res_sign_q ^ b_sign_q;
                         exc_q.de <= (ca_cls == CLS_DENORM) || (cb_cls == CLS_DENORM);
                     end else begin
-                        exc_q.de   <= (ca_cls == CLS_DENORM) || (cb_cls == CLS_DENORM);
+                        exc_q.de <= (ca_cls == CLS_DENORM) || (cb_cls == CLS_DENORM);
                         res_sign_q <= res_sign_q ^ b_sign_q;
-                        iter_q     <= run_iters;
-                        res_exp_q  <= {3'd0, raw_ea_q} - {3'd0, raw_eb_q} + (d1[68] ? 18'sd16382 : 18'sd16383);
-                        rem_q      <= d1[68] ? d2_0[65:0] : d1[65:0];
                     end
                 end
             end
 
             ST_SETUP: begin
-                iter_q <= run_iters;
+                iter_q <= (pc_q == PC_24) ? 6'd12 : ((pc_q == PC_53) ? 6'd27 : 6'd32);
                 if (is_sqrt_q) begin
                     res_exp_q <= (unb_e_w >>> 1) + 18'sd16383;
                     rem_q     <= unb_e_w[0] ? ({64'd0, 1'b0, rad_q[62]} + 66'd1) : 66'd0;
@@ -287,7 +266,7 @@ module fpu_divsqrt
                             (ca_cls == CLS_ZERO) || (cb_cls == CLS_ZERO) || (ca_cls == CLS_INF) || (cb_cls == CLS_INF))
                             st_q <= ST_DONE;
                         else
-                            st_q <= ((ca_cls == CLS_DENORM) || (cb_cls == CLS_DENORM)) ? ST_NORM : ST_RUN;
+                            st_q <= ((ca_cls == CLS_DENORM) || (cb_cls == CLS_DENORM)) ? ST_NORM : ST_SETUP;
                     end
                 end
 

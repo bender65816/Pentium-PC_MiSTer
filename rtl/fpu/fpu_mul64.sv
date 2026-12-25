@@ -12,7 +12,6 @@ module fpu_mul64
     input  logic         flush,
 
     input  logic         req_valid,
-    input  logic         en_in,
     input  logic [63:0]  a_in,
     input  logic [63:0]  b_in,
 

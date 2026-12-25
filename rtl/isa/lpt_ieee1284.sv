@@ -49,10 +49,10 @@ module lpt_ieee1284 (
 
     always_comb begin
         case ({cfg_pci_div3, cfg_cpu_freq})
-            3'b0_00: dss_tick_max = 13'd6070; // 42.50 MHz (85/2) / 7000 Hz - 1
-            3'b1_00: dss_tick_max = 13'd4047; // 28.33 MHz (85/3) / 7000 Hz - 1
-            3'b0_01: dss_tick_max = 13'd5713; // 40.00 MHz (80/2) / 7000 Hz - 1
-            3'b1_01: dss_tick_max = 13'd3809; // 26.67 MHz (80/3) / 7000 Hz - 1
+            3'b0_00: dss_tick_max = 13'd5713; // 40.00 MHz (80/2) / 7000 Hz - 1
+            3'b1_00: dss_tick_max = 13'd3809; // 26.67 MHz (80/3) / 7000 Hz - 1
+            3'b0_01: dss_tick_max = 13'd6070; // 42.50 MHz (85/2) / 7000 Hz - 1
+            3'b1_01: dss_tick_max = 13'd4047; // 28.33 MHz (85/3) / 7000 Hz - 1
             3'b0_10,
             3'b1_10: dss_tick_max = 13'd4285; // 30.00 MHz (90/3) / 7000 Hz - 1
             default: dss_tick_max = 13'd4761; // 33.33 MHz (100/3) / 7000 Hz - 1

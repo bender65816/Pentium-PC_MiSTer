@@ -40,15 +40,15 @@ module mpu401_game_lm78 (
 
     always_comb begin
         case (cfg_cpu_freq)
-            2'd0: begin //  85 MHz clk_cpu / 42.50 or 28.33 MHz pci_ce
-                midi_bit_max = cfg_pci_div3 ? 11'd906  : 11'd1359;
-                dds_pre_max  = dds_half_q   ? 8'd212   : 8'd211;
-                usec_div_max = 7'd84;
-            end
-            2'd1: begin //  80 MHz clk_cpu / 40.00 or 26.67 MHz pci_ce
+            2'd0: begin //  80 MHz clk_cpu / 40.00 or 26.67 MHz pci_ce
                 midi_bit_max = cfg_pci_div3 ? 11'd852  : 11'd1279;
                 dds_pre_max  = 8'd199;
                 usec_div_max = 7'd79;
+            end
+            2'd1: begin //  85 MHz clk_cpu / 42.50 or 28.33 MHz pci_ce
+                midi_bit_max = cfg_pci_div3 ? 11'd906  : 11'd1359;
+                dds_pre_max  = dds_half_q   ? 8'd212   : 8'd211;
+                usec_div_max = 7'd84;
             end
             2'd2: begin //  90 MHz clk_cpu / 30.00 MHz pci_ce
                 midi_bit_max = 11'd959;

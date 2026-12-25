@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Fast 80-bit x87 floating-point Add/Sub core with 1-cycle parallel sticky
-// barrel alignment, 0-cycle post-add fast-out, and compact 16/4/1 normalization.
+// Sequential 80-bit x87 floating-point Add/Sub core with radix-16/4/1 sticky
+// alignment and normalization shifters and pre-decoded exponent flags.
 // Reference: Intel Pentium Processor Family Developer's Manual (241428/243192).
 
 module fpu_addsub
@@ -22,19 +22,21 @@ module fpu_addsub
     output fp_preround_t out_pre
 );
 
-    typedef enum logic [1:0] {
-        AS_IDLE = 2'd0,
-        AS_PREP = 2'd1,
-        AS_ADD  = 2'd2,
-        AS_NORM = 2'd3
+    typedef enum logic [2:0] {
+        AS_IDLE  = 3'd0,
+        AS_PREP  = 3'd1,
+        AS_ALIGN = 3'd2,
+        AS_ADD   = 3'd3,
+        AS_NORM  = 3'd4
     } astate_e;
 
     (* syn_encoding = "one-hot" *) astate_e st_q;
     logic               sa_q, sb_q, ea_z_q, eb_z_q, ea_max_q, eb_max_q;
-    logic               eff_sub_q, res_sign_q, nan_indef_q, out_v_q;
+    logic               eff_sub_q, res_sign_q, sum_ovf_q, nan_indef_q, out_v_q;
     logic [1:0]         rc_q, spec_q; // 0=norm, 1=zero, 2=inf, 3=nan
     logic [14:0]        ea_q, eb_q;   // Pre-adjusted effective exponents (denorm -> 1)
     logic signed [17:0] exp_q;
+    logic [6:0]         sh_q;
     logic [66:0]        big_q, small_q;
     fp_exc_t            exc_q;
 
@@ -62,43 +64,24 @@ module fpu_addsub
     fp_class_e   ca_p, cb_p;
     logic [15:0] ediff_ab, ediff_ba;
     logic [64:0] sig_diff;
-    logic [6:0]  sh_ab, sh_ba, sh_fast;
-    logic        ea_eq_eb, sig_a_lt_b, a_ge_b;
-    logic [66:0] sh_in, sh_out, norm_next_c;
-    logic [67:0] add_sum_c;
-    logic [4:0]  norm_step_c;
+    logic [6:0]  sh_ab, sh_ba, sh_sel;
+    logic        sig_a_lt_b, a_ge_b;
 
     always_comb begin
         ca_p       = cls_fast(ea_z_q, ea_max_q, big_q[66],   big_q[65],   (big_q[64:3]   == 62'd0));
         cb_p       = cls_fast(eb_z_q, eb_max_q, small_q[66], small_q[65], (small_q[64:3] == 62'd0));
         ediff_ab   = {1'b0, ea_q} - {1'b0, eb_q};
         ediff_ba   = {1'b0, eb_q} - {1'b0, ea_q};
-        ea_eq_eb   = (ea_q == eb_q);
         sh_ab      = (|ediff_ab[14:7]) ? 7'd68 : ediff_ab[6:0];
         sh_ba      = (|ediff_ba[14:7]) ? 7'd68 : ediff_ba[6:0];
-        // Decouple 67-bit barrel sticky right-shift completely from 64-bit sig_diff compare
-        sh_fast    = (~ediff_ab[15]) ? sh_ab : sh_ba;
-        sh_in      = (~ediff_ab[15]) ? small_q : big_q;
-        sh_out     = rshift67_sticky(sh_in, sh_fast);
-
         sig_diff   = {1'b0, big_q[66:3]} - {1'b0, small_q[66:3]};
         sig_a_lt_b = sig_diff[64];
-        a_ge_b     = (~ediff_ab[15]) & ((~ea_eq_eb) | (~sig_a_lt_b));
-
-        add_sum_c  = eff_sub_q ? ({1'b0, big_q} - {1'b0, small_q})
-                               : ({1'b0, big_q} + {1'b0, small_q});
-
-        if (small_q[66:51] == 16'd0) begin
-            norm_step_c = 5'd16;
-            norm_next_c = {small_q[50:0], 16'd0};
-        end else if (small_q[66:63] == 4'd0) begin
-            norm_step_c = 5'd4;
-            norm_next_c = {small_q[62:0], 4'd0};
-        end else begin
-            norm_step_c = 5'd1;
-            norm_next_c = {small_q[65:0], 1'b0};
-        end
+        a_ge_b     = (~ediff_ab[15]) & ((ea_q != eb_q) | (~sig_a_lt_b));
+        sh_sel     = a_ge_b ? sh_ab : sh_ba;
     end
+
+    wire norm_hi16_z = (small_q[66:51] == 16'd0);
+    wire norm_hi4_z  = (small_q[66:63] == 4'd0);
 
     // Resettable FSM control
     always_ff @(posedge clk_cpu) begin
@@ -117,28 +100,24 @@ module fpu_addsub
                         ((ca_p == CLS_ZERO) && (cb_p == CLS_ZERO))) begin
                         out_v_q <= 1'b1;
                         st_q    <= AS_IDLE;
-                    end else if (ca_p == CLS_ZERO) begin
-                        if (small_q[66]) begin out_v_q <= 1'b1; st_q <= AS_IDLE; end
-                        else                   st_q    <= AS_NORM;
-                    end else if (cb_p == CLS_ZERO) begin
-                        if (big_q[66])   begin out_v_q <= 1'b1; st_q <= AS_IDLE; end
-                        else                   st_q    <= AS_NORM;
-                    end else begin
+                    end else if ((ca_p == CLS_ZERO) || (cb_p == CLS_ZERO)) begin
+                        st_q <= AS_NORM;
+                    end else if (sh_sel == 7'd0) begin
                         st_q <= AS_ADD;
+                    end else begin
+                        st_q <= AS_ALIGN;
                     end
                 end
 
-                AS_ADD: begin
-                    if (add_sum_c[67] || add_sum_c[66]) begin
-                        out_v_q <= 1'b1;
-                        st_q    <= AS_IDLE;
-                    end else begin
-                        st_q <= AS_NORM;
-                    end
+                AS_ALIGN: begin
+                    if ((sh_q == 7'd16) || (sh_q == 7'd4) || (sh_q == 7'd1))
+                        st_q <= AS_ADD;
                 end
+
+                AS_ADD: st_q <= AS_NORM;
 
                 AS_NORM: begin
-                    if ((small_q == 67'd0) || norm_next_c[66]) begin
+                    if (sum_ovf_q || small_q[66] || (norm_hi16_z && sh_q[2])) begin
                         out_v_q <= 1'b1;
                         st_q    <= AS_IDLE;
                     end
@@ -170,6 +149,7 @@ module fpu_addsub
                 spec_q      <= 2'd0;
                 nan_indef_q <= 1'b0;
                 exc_q       <= '0;
+                sum_ovf_q   <= 1'b0;
             end
 
             AS_PREP: begin
@@ -177,6 +157,7 @@ module fpu_addsub
                 a_nan  = (ca_p == CLS_QNAN) || (ca_p == CLS_SNAN);
                 b_nan  = (cb_p == CLS_QNAN) || (cb_p == CLS_SNAN);
                 pick_b = (!a_nan) || (b_nan && !a_ge_b);
+                sh_q   <= 7'd0;
 
                 if ((ca_p == CLS_UNSUP) || (cb_p == CLS_UNSUP)) begin
                     spec_q      <= 2'd3;
@@ -212,31 +193,62 @@ module fpu_addsub
                 end else if (cb_p == CLS_ZERO) begin
                     res_sign_q <= sa_q; exp_q <= {3'd0, ea_q}; small_q <= big_q; exc_q.de <= (ca_p == CLS_DENORM);
                 end else begin
-                    eff_sub_q  <= (sa_q != sb_q);
-                    exc_q.de   <= (ca_p == CLS_DENORM) || (cb_p == CLS_DENORM);
-                    res_sign_q <= a_ge_b ? sa_q : sb_q;
-                    exp_q      <= a_ge_b ? {3'd0, ea_q} : {3'd0, eb_q};
-                    big_q      <= a_ge_b ? big_q : small_q;
-                    small_q    <= ea_eq_eb ? (sig_a_lt_b ? big_q : small_q) : sh_out;
+                    eff_sub_q <= (sa_q != sb_q);
+                    exc_q.de  <= (ca_p == CLS_DENORM) || (cb_p == CLS_DENORM);
+                    sh_q      <= sh_sel;
+                    if (a_ge_b) begin
+                        res_sign_q <= sa_q;
+                        exp_q      <= {3'd0, ea_q};
+                    end else begin
+                        res_sign_q <= sb_q;
+                        exp_q      <= {3'd0, eb_q};
+                        big_q      <= small_q;
+                        small_q    <= big_q;
+                    end
+                end
+            end
+
+            AS_ALIGN: begin
+                if (|sh_q[6:4]) begin
+                    small_q <= {16'd0, small_q[66:17], small_q[16] | (|small_q[15:0])};
+                    sh_q    <= sh_q - 7'd16;
+                end else if (|sh_q[3:2]) begin
+                    small_q <= {4'd0, small_q[66:5], small_q[4] | (|small_q[3:0])};
+                    sh_q    <= sh_q - 7'd4;
+                end else begin
+                    small_q <= {1'b0, small_q[66:2], small_q[1] | small_q[0]};
+                    sh_q    <= sh_q - 7'd1;
                 end
             end
 
             AS_ADD: begin
-                if (add_sum_c[67]) begin
-                    exp_q   <= exp_q + 18'sd1;
-                    small_q <= {1'b1, add_sum_c[66:2], add_sum_c[1] | add_sum_c[0]};
-                end else begin
-                    small_q <= add_sum_c[66:0];
-                end
+                sh_q <= 7'd0;
+                if (eff_sub_q) {sum_ovf_q, small_q} <= {1'b0, big_q} - {1'b0, small_q};
+                else           {sum_ovf_q, small_q} <= {1'b0, big_q} + {1'b0, small_q};
             end
 
             AS_NORM: begin
-                if (small_q == 67'd0) begin
-                    spec_q     <= 2'd1;
-                    res_sign_q <= (rc_q == RC_RD);
-                end else begin
-                    small_q <= norm_next_c;
-                    exp_q   <= exp_q - $signed({13'd0, norm_step_c});
+                if (sum_ovf_q) begin
+                    sum_ovf_q <= 1'b0;
+                    exp_q     <= exp_q + 18'sd1;
+                    small_q   <= {1'b1, small_q[66:2], small_q[1] | small_q[0]};
+                end else if (!small_q[66]) begin
+                    if (norm_hi16_z) begin
+                        if (sh_q[2]) begin
+                            spec_q     <= 2'd1;
+                            res_sign_q <= (rc_q == RC_RD);
+                        end else begin
+                            small_q <= {small_q[50:0], 16'd0};
+                            exp_q   <= exp_q - 18'sd16;
+                            sh_q    <= sh_q + 7'd1;
+                        end
+                    end else if (norm_hi4_z) begin
+                        small_q <= {small_q[62:0], 4'd0};
+                        exp_q   <= exp_q - 18'sd4;
+                    end else begin
+                        small_q <= {small_q[65:0], 1'b0};
+                        exp_q   <= exp_q - 18'sd1;
+                    end
                 end
             end
 

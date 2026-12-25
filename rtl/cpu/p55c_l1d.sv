@@ -618,42 +618,32 @@ module p55c_l1d
             l1i_snoop_is_smc = 1'b0;
         end
 
-        if (host_bwr_act_q) begin
-            host_req.valid  = 1'b1;
-            host_req.we     = 1'b1;
-            host_req.burst4 = 1'b1;
-            host_req.addr   = {evict_tag_q, evict_set_q, beat_q, 3'b000};
-            host_req.be     = 8'hFF;
-        end else case (st_q)
-            D_FILL_ISS: begin
-                host_req.valid  = 1'b1;
-                host_req.we     = 1'b0;
-                host_req.burst4 = 1'b1;
-                host_req.addr   = {cur_pa_q[31:3], 3'b000};
-                host_req.be     = 8'hFF;
-            end
+        // Direct 6-state OR/mux for host_req control/be (avoids deep 36-state decoder into L2 state_q).
+        begin
+            automatic logic h_fill  = (st_q == D_FILL_ISS);
+            automatic logic h_ucrd  = (st_q == D_UC_RD_ISS);
+            automatic logic h_sbwr  = (st_q == D_SB_UC_WR);
+            automatic logic h_ptw   = (st_q == D_PTW_ISS);
+            automatic logic h_l1i   = (st_q == D_L1I_ISS);
+            automatic logic h_bwr   = host_bwr_act_q;
 
-            D_UC_RD_ISS: begin
-                host_req.valid  = 1'b1;
-                host_req.is_io  = uc_is_io_q;
-                host_req.we     = 1'b0;
-                host_req.lock   = uc_lock_q;
-                host_req.burst4 = 1'b0;
-                host_req.addr   = uc_is_io_q ? cur_pa_q : {cur_pa_q[31:3], 3'b000};
-                host_req.be     = uc_be_q;
-            end
+            host_req.valid    = h_bwr || h_fill || h_ucrd || h_sbwr || h_ptw || h_l1i;
+            host_req.we       = h_bwr || (!h_bwr && (h_sbwr || (h_ptw && cur_we_q)));
+            host_req.burst4   = h_bwr || (!h_bwr && (h_fill || h_l1i));
+            host_req.is_io    = !h_bwr && ((h_ucrd && uc_is_io_q) || (h_sbwr && sb_head_e.is_io));
+            host_req.is_code  = !h_bwr && h_l1i;
+            host_req.lock     = !h_bwr && ((h_ucrd && uc_lock_q) || (h_sbwr && sb_head_e.lock));
+            host_req.smiact_n = (!h_bwr && h_sbwr) ? sb_head_e.smiact_n : smiact_n;
+            host_req.addr     = h_bwr  ? {evict_tag_q, evict_set_q, beat_q, 3'b000} :
+                                h_sbwr ? (sb_head_e.is_io ? sb_head_e.paddr : {sb_head_e.paddr[31:3], 3'b000}) :
+                                (h_ucrd && uc_is_io_q) ? cur_pa_q : {cur_pa_q[31:3], 3'b000};
+            host_req.be       = (h_bwr || h_fill || h_l1i) ? 8'hFF :
+                                h_ucrd ? uc_be_q :
+                                h_sbwr ? sb_uc_be_c :
+                                (cur_pa_q[2] ? 8'hF0 : 8'h0F);
+        end
 
-            D_SB_UC_WR: begin
-                host_req.valid    = 1'b1;
-                host_req.is_io    = sb_head_e.is_io;
-                host_req.we       = 1'b1;
-                host_req.lock     = sb_head_e.lock;
-                host_req.burst4   = 1'b0;
-                host_req.smiact_n = sb_head_e.smiact_n;
-                host_req.addr     = sb_head_e.is_io ? sb_head_e.paddr : {sb_head_e.paddr[31:3], 3'b000};
-                host_req.be       = sb_uc_be_c;
-            end
-
+        if (!host_bwr_act_q) case (st_q)
             D_PTW_HIT: begin
                 ptw_rsp_ready  = 1'b1;
                 ptw_rsp_rvalid = !cur_we_q;
@@ -661,11 +651,6 @@ module p55c_l1d
             end
 
             D_PTW_ISS: begin
-                host_req.valid  = 1'b1;
-                host_req.we     = cur_we_q;
-                host_req.burst4 = 1'b0;
-                host_req.addr   = {cur_pa_q[31:3], 3'b000};
-                host_req.be     = cur_pa_q[2] ? 8'hF0 : 8'h0F;
                 ptw_rsp_ready   = host_rsp.ready;
             end
 
@@ -677,12 +662,6 @@ module p55c_l1d
             end
 
             D_L1I_ISS: begin
-                host_req.valid   = 1'b1;
-                host_req.is_code = 1'b1;
-                host_req.we      = 1'b0;
-                host_req.burst4  = 1'b1;
-                host_req.addr    = {cur_pa_q[31:3], 3'b000};
-                host_req.be      = 8'hFF;
                 l1i_req_ready    = host_rsp.ready;
             end
 

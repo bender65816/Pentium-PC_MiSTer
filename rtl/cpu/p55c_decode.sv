@@ -463,8 +463,7 @@ module p55c_decode
         endcase
 
         merged_push_c = (iq_zero_q ? 208'd0 : iq_vec_q) | push_at_cnt;
-        // simul_pop_ok_c guarantees iq_cnt_q != 0 (hence iq_zero_q == 0), so pre_pop fuses in 1 LUT.
-        pre_pop       = iq_vec_q | ((do_iq_push && simul_pop_ok_c) ? push_at_cnt : 208'd0);
+        pre_pop       = (do_iq_push && simul_pop_ok_c) ? merged_push_c : iq_vec_q;
 
         case (pop_amt_c[3:2])
             2'd0:    p4 = pre_pop;

@@ -23,17 +23,20 @@ module p55c_alu
     input  logic        is_neg_i,
     input  logic        is_logic_i,
     input  logic        is_shift_i,
+    input  logic        is_shl_i,
+    input  logic        is_sar_i,
     input  logic [1:0]  logic_sel_i,
     input  logic [31:0] a,
     input  logic [31:0] b,
     input  logic [4:0]  sh_cnt_i,
     input  logic [31:0] shd_src,   // 3rd operand for SHLD/SHRD (reg)
     input  logic [31:0] flags_in,
-    input  logic [3:0]  cc,        // Condition code for SETcc
+    input  logic [3:0]  cc,        // Condition code for SETcc / fused CMP+Jcc
 
     output logic [31:0] fast_res,
     output logic [31:0] fast_flags,
     output logic        fast_uzf,
+    output logic        fast_cc_tkn,
 
     output logic [31:0] slow_res,
     output logic [31:0] slow_flags,
@@ -129,32 +132,130 @@ module p55c_alu
     wire        raw_cout  = (sz == OSZ_8) ? sum33[8] : (sz == OSZ_16) ? sum33[16] : sum33[32];
     wire        add_cf    = is_sub_op ? ~raw_cout : raw_cout;
     wire        add_af    = is_sub_op ? ~sum5[4]  : sum5[4];
-    function automatic logic [31:0] bitrev32(input logic [31:0] v);
-        logic [31:0] r;
-        for (int i = 0; i < 32; i = i + 1) r[i] = v[31 - i];
-        return r;
-    endfunction
+    wire [31:0] r_logic  = (logic_sel_i == 2'd0) ? (am & bm) :
+                           (logic_sel_i == 2'd1) ? (am | bm) : (am ^ bm);
+    wire        sh_msb_a = (sz == OSZ_8) ? a[7] : (sz == OSZ_16) ? a[15] : a[31];
+    wire        sh_sfill = is_sar_i && sh_msb_a;
 
-    wire [31:0] r_logic = (logic_sel_i == 2'd0) ? (am & bm) :
-                          (logic_sel_i == 2'd1) ? (am | bm) : (am ^ bm);
-    wire               sh_msb_a = (sz == OSZ_8) ? am[7] : (sz == OSZ_16) ? am[15] : am[31];
-    wire               sh_sfill = (op == ALU_SAR) && sh_msb_a;
-    wire        [31:0] sh_rin32 = (op == ALU_SHL) ? bitrev32(am) :
-                                  (op == ALU_SAR) ?
-                                  ((sz == OSZ_8)  ? {{24{am[7]}},  am[7:0]}  :
-                                   (sz == OSZ_16) ? {{16{am[15]}}, am[15:0]} : am) : am;
-    wire signed [33:0] shr34    = $signed({sh_sfill, sh_rin32, 1'b0}) >>> sh_cnt_i;
-    wire        [31:0] r_shift  = ((op == ALU_SHL) ? bitrev32(shr34[32:1]) : shr34[32:1]) & wmask;
+    // Dedicated radix-4 2-LUT6-stage left and zero-filled right barrel shifters (SAR sign-fill mask
+    // is applied after shr_z33 so sh_msb_a never fans out ahead of the barrel-shift stages),
+    // plus parallel surviving-bit mask shift_zf (decoupling ZF/UZF from the barrel shifter).
+    logic [32:0] shl_s1, shl_s2, shl33;
+    logic [32:0] shr_s1, shr_s2, shr_z33;
+    logic [31:0] sh_zf_mask, sar_fill_mask;
+    always_comb begin
+        logic [32:0] shl_s0, shr_s0;
+        logic [5:0]  shl_max_idx;
+        logic        shl_keep_i;
+        shl_s0 = {1'b0, a};
+        case (sh_cnt_i[4:3])
+            2'd0:    shl_s1 = shl_s0;
+            2'd1:    shl_s1 = {shl_s0[24:0], 8'd0};
+            2'd2:    shl_s1 = {shl_s0[16:0], 16'd0};
+            default: shl_s1 = {shl_s0[8:0],  24'd0};
+        endcase
+        case (sh_cnt_i[2:1])
+            2'd0:    shl_s2 = shl_s1;
+            2'd1:    shl_s2 = {shl_s1[30:0], 2'd0};
+            2'd2:    shl_s2 = {shl_s1[28:0], 4'd0};
+            default: shl_s2 = {shl_s1[26:0], 6'd0};
+        endcase
+        shl33 = sh_cnt_i[0] ? {shl_s2[31:0], 1'b0} : shl_s2;
+
+        shr_s0 = {am, 1'b0};
+        case (sh_cnt_i[4:3])
+            2'd0:    shr_s1 = shr_s0;
+            2'd1:    shr_s1 = {8'd0,  shr_s0[32:8]};
+            2'd2:    shr_s1 = {16'd0, shr_s0[32:16]};
+            default: shr_s1 = {24'd0, shr_s0[32:24]};
+        endcase
+        case (sh_cnt_i[2:1])
+            2'd0:    shr_s2 = shr_s1;
+            2'd1:    shr_s2 = {2'd0, shr_s1[32:2]};
+            2'd2:    shr_s2 = {4'd0, shr_s1[32:4]};
+            default: shr_s2 = {6'd0, shr_s1[32:6]};
+        endcase
+        shr_z33 = sh_cnt_i[0] ? {1'b0, shr_s2[32:1]} : shr_s2;
+
+        shl_max_idx = (sz == OSZ_8) ? 6'd7 : (sz == OSZ_16) ? 6'd15 : 6'd31;
+        for (int i = 0; i < 32; i = i + 1) begin
+            shl_keep_i       = ({1'b0, 5'(i)} + {1'b0, sh_cnt_i}) <= shl_max_idx;
+            sar_fill_mask[i] = wmask[i] && !shl_keep_i;
+            sh_zf_mask[i]    = is_shl_i ? shl_keep_i : ((5'(i) >= sh_cnt_i) && wmask[i]);
+        end
+    end
+
+    wire [31:0] r_shr_sar       = shr_z33[32:1] | (sh_sfill ? sar_fill_mask : 32'd0);
+    wire        shr_cf_c        = shr_z33[0] ||
+                                  (sh_sfill && (((sz == OSZ_8)  && (sh_cnt_i > 5'd8)) ||
+                                                ((sz == OSZ_16) && (sh_cnt_i > 5'd16))));
+    wire [31:0] r_shift         = (is_shl_i ? shl33[31:0] : r_shr_sar) & wmask;
     (* keep = 1 *) wire add_zf_lo8  = (sum33[7:0]   == 8'd0);
     (* keep = 1 *) wire add_zf_mid8 = (sum33[15:8]  == 8'd0);
     (* keep = 1 *) wire add_zf_h0   = (sum33[20:16] == 5'd0);
     (* keep = 1 *) wire add_zf_h1   = (sum33[26:21] == 6'd0);
     (* keep = 1 *) wire add_zf_h2   = (sum33[31:27] == 5'd0);
     (* keep = 1 *) wire logic_zf    = (r_logic == 32'd0);
-    (* keep = 1 *) wire shift_zf    = (r_shift == 32'd0);
+    (* keep = 1 *) wire shift_zf    = !sh_sfill && ((a & sh_zf_mask) == 32'd0);
     wire        add_zf_lo16 = (sz == OSZ_8) ? add_zf_lo8 : (add_zf_lo8 && add_zf_mid8);
     wire        add_zf_all  = add_zf_lo16 && ((sz != OSZ_32) || (add_zf_h0 && add_zf_h1 && add_zf_h2));
     wire [31:0] r_zsp       = is_shift_i ? r_shift : (is_logic_i ? r_logic : (sum33[31:0] & wmask));
+
+    // Direct CMP/TEST condition evaluation (decoupled from barrel shifter) for fused CMP/TEST + Jcc.
+    // Pre-evaluates early condition coefficients from operand sign/parity/opcode fields so late
+    // sum33[32:31] / add_zf_all pass through only 2 LUT6 stages inside p55c_alu.
+    wire        cc_msb_l     = (sz == OSZ_8) ? am[7]      : (sz == OSZ_16) ? am[15]      : am[31];
+    wire        cc_msb_r     = (sz == OSZ_8) ? bm[7]      : (sz == OSZ_16) ? bm[15]      : bm[31];
+    wire        cc_l_msb     = (sz == OSZ_8) ? r_logic[7] : (sz == OSZ_16) ? r_logic[15] : r_logic[31];
+    wire        cc_diff_sign = (cc_msb_l != cc_msb_r);
+    wire        cc_cmp_pf    = parity8(is_logic_i ? r_logic[7:0] : sum33[7:0]);
+    (* keep = 1 *) wire  cc_msb_s16  = (sz == OSZ_8) ? sum33[7] : sum33[15];
+    (* keep = 1 *) wire  cc_cout_s16 = (sz == OSZ_8) ? sum33[8] : sum33[16];
+    (* keep = 1 *) logic cc_k_const, cc_k_zf, cc_k_cf, cc_k_sp, cc_k_sn;
+    always_comb begin
+        cc_k_const = 1'b0;
+        cc_k_zf    = 1'b0;
+        cc_k_cf    = 1'b0;
+        cc_k_sp    = 1'b0;
+        cc_k_sn    = 1'b0;
+        case (cc[3:1])
+            3'd0: begin
+                cc_k_sp = !is_logic_i && cc_diff_sign && !cc_msb_l;
+                cc_k_sn = !is_logic_i && cc_diff_sign &&  cc_msb_l;
+            end
+            3'd1: begin
+                cc_k_cf = !is_logic_i;
+            end
+            3'd2: begin
+                cc_k_zf = 1'b1;
+            end
+            3'd3: begin
+                cc_k_zf = 1'b1;
+                cc_k_cf = !is_logic_i;
+            end
+            3'd4: begin
+                cc_k_const = is_logic_i && cc_l_msb;
+                cc_k_sp    = !is_logic_i;
+            end
+            3'd5: begin
+                cc_k_const = cc_cmp_pf;
+            end
+            3'd6: begin
+                cc_k_const = is_logic_i ? cc_l_msb : (cc_diff_sign && cc_msb_l);
+                cc_k_sp    = !is_logic_i && !cc_diff_sign;
+            end
+            default: begin // 3'd7
+                cc_k_const = is_logic_i ? cc_l_msb : (cc_diff_sign && cc_msb_l);
+                cc_k_zf    = 1'b1;
+                cc_k_sp    = !is_logic_i && !cc_diff_sign;
+            end
+        endcase
+    end
+    wire               cc_msb_s_c   = (sz == OSZ_32) ? sum33[31] : cc_msb_s16;
+    (* keep = 1 *) wire cc_s_term_c  = (cc_k_sp && cc_msb_s_c) || (cc_k_sn && !cc_msb_s_c);
+    (* keep = 1 *) wire cc_cf_term_c = cc_k_cf && (is_sub_op ^ ((sz == OSZ_32) ? sum33[32] : cc_cout_s16));
+    (* keep = 1 *) wire cc_zf_term_c = cc_k_zf && (is_logic_i ? logic_zf : add_zf_all);
+    assign fast_cc_tkn = cc[0] ^ (cc_k_const || cc_zf_term_c || cc_cf_term_c || cc_s_term_c);
 
     always_comb begin
         logic [31:0] r, fl;
@@ -208,7 +309,7 @@ module p55c_alu
                 if (sh_cnt_i != 5'd0) begin
                     r       = r_shift;
                     msb_r   = (sz == OSZ_8) ? r[7] : (sz == OSZ_16) ? r[15] : r[31];
-                    cf      = (sz == OSZ_8) ? shr34[24] : (sz == OSZ_16) ? shr34[16] : shr34[0];
+                    cf      = (sz == OSZ_8) ? shl33[8] : (sz == OSZ_16) ? shl33[16] : shl33[32];
                     of      = msb_r ^ cf;
                     upd_zsp = 1'b1;
                 end
@@ -217,8 +318,8 @@ module p55c_alu
             ALU_SHR, ALU_SAR: begin
                 if (sh_cnt_i != 5'd0) begin
                     r       = r_shift;
-                    cf      = shr34[0];
-                    of      = (op == ALU_SAR) ? 1'b0 : sh_msb_a;
+                    cf      = shr_cf_c;
+                    of      = is_sar_i ? 1'b0 : sh_msb_a;
                     upd_zsp = 1'b1;
                 end
             end

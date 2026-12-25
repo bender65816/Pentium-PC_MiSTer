@@ -318,6 +318,8 @@ module piix4_ide_bm
     logic        pio_is32_q;
     logic [15:0] tmp16_q;
     logic [23:0] mul_a_q;
+    logic [23:0] mul_acc_q;
+    logic [7:0]  mul_b_q;
 
     // Secondary-only ATAPI state (never modified when act_ch_q == 0, no swap needed)
     logic [79:0] cdb_sr_q;
@@ -413,12 +415,8 @@ module piix4_ide_bm
     end
 
     // -------------------------------------------------------------------------
-    // 5. Shared CHS DSP Multiplier, IDENTIFY & ATAPI Response Generators
+    // 5. Shared IDENTIFY & ATAPI Response Generators (0-DSP shift-add CHS in FSM)
     // -------------------------------------------------------------------------
-    wire [23:0] chs_m_a = (fsm_q == ST_CHS_MUL1) ? {8'd0, lba2_q, lba1_q} : mul_a_q;
-    wire [7:0]  chs_m_b = (fsm_q == ST_CHS_MUL1) ? drv_heads_q[sel_drv]   : drv_spt_q[sel_drv];
-    (* multstyle = "dsp" *) wire [31:0] chs_m_p = chs_m_a * chs_m_b;
-
     wire [31:0] sel_cap_c    = drv_sectors_q[sel_drv_abs];
     wire [16:0] id_cyl_raw_c = {1'b0, sel_cap_c[25:10]} + {7'd0, sel_cap_c[25:16]};
     logic [15:0] id_cyl_chs_q;
@@ -736,6 +734,8 @@ module piix4_ide_bm
             cmd_pend_q    <= 1'b0;
             cmd_byte_q    <= 8'h00;
             mul_a_q       <= 24'd0;
+            mul_acc_q     <= 24'd0;
+            mul_b_q       <= 8'd0;
 
             prd_ptr_q    <= 26'd0;
             buf_addr_q   <= 27'd0;
@@ -1049,8 +1049,11 @@ module piix4_ide_bm
                                                 bsy_q <= 1'b0; drq_q <= 1'b1; fsm_q <= ST_PIO_WAIT;
                                             end
                                         end else begin
-                                            bsy_q <= 1'b1;
-                                            fsm_q <= ST_CHS_MUL1;
+                                            bsy_q     <= 1'b1;
+                                            mul_acc_q <= {20'd0, drv_head_q[3:0]};
+                                            mul_a_q   <= {8'd0, lba2_q, lba1_q};
+                                            mul_b_q   <= drv_heads_q[sel_drv];
+                                            fsm_q     <= ST_CHS_MUL1;
                                         end
                                     end
                                     ATA_MULT: begin
@@ -1127,18 +1130,32 @@ module piix4_ide_bm
                             end
 
                             ST_CHS_MUL1: begin
-                                mul_a_q <= chs_m_p[23:0] + {20'd0, drv_head_q[3:0]};
-                                fsm_q   <= ST_CHS_MUL2;
+                                if (mul_b_q != 8'd0) begin
+                                    if (mul_b_q[0]) mul_acc_q <= mul_acc_q + mul_a_q;
+                                    mul_a_q <= {mul_a_q[22:0], 1'b0};
+                                    mul_b_q <= {1'b0, mul_b_q[7:1]};
+                                end else begin
+                                    mul_acc_q <= (lba0_q != 8'd0) ? ({16'd0, lba0_q} - 24'd1) : 24'd0;
+                                    mul_a_q   <= mul_acc_q;
+                                    mul_b_q   <= drv_spt_q[sel_drv];
+                                    fsm_q     <= ST_CHS_MUL2;
+                                end
                             end
 
                             ST_CHS_MUL2: begin
-                                cur_lba_q <= {8'd0, chs_m_p[23:0]} + ((lba0_q != 8'd0) ? ({24'd0, lba0_q} - 32'd1) : 32'd0);
-                                if (op_is_dma_q) begin
-                                    fsm_q <= bm_can_run ? (op_is_wr_q ? ST_BM_PRD0 : ST_HPS_RD) : ST_DMA_WAIT_EN;
-                                end else if (op_is_wr_q) begin
-                                    bsy_q <= 1'b0; drq_q <= 1'b1; fsm_q <= ST_PIO_WAIT;
+                                if (mul_b_q != 8'd0) begin
+                                    if (mul_b_q[0]) mul_acc_q <= mul_acc_q + mul_a_q;
+                                    mul_a_q <= {mul_a_q[22:0], 1'b0};
+                                    mul_b_q <= {1'b0, mul_b_q[7:1]};
                                 end else begin
-                                    fsm_q <= ST_HPS_RD;
+                                    cur_lba_q <= {8'd0, mul_acc_q};
+                                    if (op_is_dma_q) begin
+                                        fsm_q <= bm_can_run ? (op_is_wr_q ? ST_BM_PRD0 : ST_HPS_RD) : ST_DMA_WAIT_EN;
+                                    end else if (op_is_wr_q) begin
+                                        bsy_q <= 1'b0; drq_q <= 1'b1; fsm_q <= ST_PIO_WAIT;
+                                    end else begin
+                                        fsm_q <= ST_HPS_RD;
+                                    end
                                 end
                             end
 

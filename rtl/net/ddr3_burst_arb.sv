@@ -14,26 +14,48 @@ module ddr3_req_skid
     input  ddr3_req_t in_req,
     output logic      in_ready,
     output ddr3_req_t out_req,
+    output logic      out_forbidden,
+    output logic      out_cw_cand,
+    output logic      out_cw_start,
     input  logic      out_ready
 );
 
     ddr3_req_t pipe_q, skid_q;
     logic      skid_v_q;
+    logic      pipe_forb_q, skid_forb_q;
+    logic      pipe_cw_cand_q, skid_cw_cand_q;
+    logic      pipe_cw_start_q, skid_cw_start_q;
 
-    assign in_ready = !skid_v_q;
-    assign out_req  = pipe_q;
+    wire in_forb_c    = ddr3_addr_is_forbidden(in_req.addr);
+    wire in_cw_cand_c = in_req.we && (in_req.burstcnt == 8'd1) && (in_req.be == 8'hFF);
+    wire in_cw_st_c   = in_cw_cand_c && (in_req.addr[1:0] == 2'b00) && !in_forb_c;
+
+    assign in_ready      = !skid_v_q;
+    assign out_req       = pipe_q;
+    assign out_forbidden = pipe_forb_q;
+    assign out_cw_cand   = pipe_cw_cand_q;
+    assign out_cw_start  = pipe_cw_start_q;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            pipe_q.valid <= 1'b0;
-            skid_v_q     <= 1'b0;
+            pipe_q.valid    <= 1'b0;
+            skid_v_q        <= 1'b0;
+            pipe_forb_q     <= 1'b0;
+            pipe_cw_cand_q  <= 1'b0;
+            pipe_cw_start_q <= 1'b0;
         end else if (skid_v_q) begin
             if (out_ready) begin
-                pipe_q   <= skid_q;
-                skid_v_q <= 1'b0;
+                pipe_q          <= skid_q;
+                pipe_forb_q     <= skid_forb_q;
+                pipe_cw_cand_q  <= skid_cw_cand_q;
+                pipe_cw_start_q <= skid_cw_start_q;
+                skid_v_q        <= 1'b0;
             end
         end else if (!pipe_q.valid || out_ready) begin
-            pipe_q.valid <= in_req.valid;
+            pipe_q.valid    <= in_req.valid;
+            pipe_forb_q     <= in_forb_c;
+            pipe_cw_cand_q  <= in_cw_cand_c;
+            pipe_cw_start_q <= in_cw_st_c;
         end else if (in_req.valid) begin
             skid_v_q <= 1'b1;
         end
@@ -47,6 +69,9 @@ module ddr3_req_skid
                 pipe_q.burstcnt <= in_req.burstcnt;
             end else if (in_req.valid) begin
                 skid_q          <= in_req;
+                skid_forb_q     <= in_forb_c;
+                skid_cw_cand_q  <= in_cw_cand_c;
+                skid_cw_start_q <= in_cw_st_c;
             end
         end
     end
@@ -83,23 +108,32 @@ module ddr3_burst_arb
     ddr3_req_t scan_req_s, chip_skid_s, chip_req_s, draw_req_s, nic_req_s;
     logic      scan_in_ready, scan_pop, chip_in_ready, chip_skid_pop, chip_pop;
     logic      draw_in_ready, draw_pop, nic_in_ready, nic_pop;
+    logic      scan_forb_s, chip_skid_forb_s, draw_forb_s, nic_forb_s;
+    logic      chip_skid_cw_cand_s, chip_skid_cw_start_s;
+    logic      scan_cw_cand_u, scan_cw_st_u, draw_cw_cand_u, draw_cw_st_u, nic_cw_cand_u, nic_cw_st_u;
 
     ddr3_req_skid u_scan_skid (
-        .clk_cpu   (clk_cpu),
-        .rst       (skid_rst),
-        .in_req    (req_scan),
-        .in_ready  (scan_in_ready),
-        .out_req   (scan_req_s),
-        .out_ready (scan_pop)
+        .clk_cpu       (clk_cpu),
+        .rst           (skid_rst),
+        .in_req        (req_scan),
+        .in_ready      (scan_in_ready),
+        .out_req       (scan_req_s),
+        .out_forbidden (scan_forb_s),
+        .out_cw_cand   (scan_cw_cand_u),
+        .out_cw_start  (scan_cw_st_u),
+        .out_ready     (scan_pop)
     );
 
     ddr3_req_skid u_chip_skid (
-        .clk_cpu   (clk_cpu),
-        .rst       (skid_rst),
-        .in_req    (req_chipset),
-        .in_ready  (chip_in_ready),
-        .out_req   (chip_skid_s),
-        .out_ready (chip_skid_pop)
+        .clk_cpu       (clk_cpu),
+        .rst           (skid_rst),
+        .in_req        (req_chipset),
+        .in_ready      (chip_in_ready),
+        .out_req       (chip_skid_s),
+        .out_forbidden (chip_skid_forb_s),
+        .out_cw_cand   (chip_skid_cw_cand_s),
+        .out_cw_start  (chip_skid_cw_start_s),
+        .out_ready     (chip_skid_pop)
     );
 
     // 4-beat (32-byte) sequential chipset cache-line write packer:
@@ -113,12 +147,8 @@ module ddr3_burst_arb
     logic [2:0]  cw_wait_q;
     logic        cw_drain_q;
 
-    wire cw_start_ok = chip_skid_s.valid && chip_skid_s.we &&
-                       (chip_skid_s.burstcnt == 8'd1) && (chip_skid_s.be == 8'hFF) &&
-                       (chip_skid_s.addr[1:0] == 2'b00) &&
-                       !ddr3_addr_is_forbidden(chip_skid_s.addr);
-    wire cw_match_nx = chip_skid_s.valid && chip_skid_s.we &&
-                       (chip_skid_s.burstcnt == 8'd1) && (chip_skid_s.be == 8'hFF) &&
+    wire cw_start_ok = chip_skid_s.valid && chip_skid_cw_start_s;
+    wire cw_match_nx = chip_skid_s.valid && chip_skid_cw_cand_s &&
                        (chip_skid_s.addr == {cw_base_q, cw_cnt_q[1:0]});
 
     always_comb begin
@@ -188,21 +218,27 @@ module ddr3_burst_arb
     end
 
     ddr3_req_skid u_draw_skid (
-        .clk_cpu   (clk_cpu),
-        .rst       (skid_rst),
-        .in_req    (req_draw),
-        .in_ready  (draw_in_ready),
-        .out_req   (draw_req_s),
-        .out_ready (draw_pop)
+        .clk_cpu       (clk_cpu),
+        .rst           (skid_rst),
+        .in_req        (req_draw),
+        .in_ready      (draw_in_ready),
+        .out_req       (draw_req_s),
+        .out_forbidden (draw_forb_s),
+        .out_cw_cand   (draw_cw_cand_u),
+        .out_cw_start  (draw_cw_st_u),
+        .out_ready     (draw_pop)
     );
 
     ddr3_req_skid u_nic_skid (
-        .clk_cpu   (clk_cpu),
-        .rst       (skid_rst),
-        .in_req    (req_nic),
-        .in_ready  (nic_in_ready),
-        .out_req   (nic_req_s),
-        .out_ready (nic_pop)
+        .clk_cpu       (clk_cpu),
+        .rst           (skid_rst),
+        .in_req        (req_nic),
+        .in_ready      (nic_in_ready),
+        .out_req       (nic_req_s),
+        .out_forbidden (nic_forb_s),
+        .out_cw_cand   (nic_cw_cand_u),
+        .out_cw_start  (nic_cw_st_u),
+        .out_ready     (nic_pop)
     );
 
     // Register incoming sysmem read-return bus before fanning out across SoC masters
@@ -253,6 +289,7 @@ module ddr3_burst_arb
     logic [1:0] sel_id;
     ddr3_req_t  sel_req;
     logic       sel_forbidden;
+    logic       sel_forb_pre;
     logic [7:0] sel_burst_eff;
 
     always_comb begin
@@ -293,10 +330,10 @@ module ddr3_burst_arb
         end
 
         case (sel_id)
-            2'd0: sel_req = scan_req_s;
-            2'd1: sel_req = chip_req_s;
-            2'd2: sel_req = draw_req_s;
-            2'd3: sel_req = nic_req_s;
+            2'd0: begin sel_req = scan_req_s; sel_forb_pre = scan_forb_s; end
+            2'd1: begin sel_req = chip_req_s; sel_forb_pre = cw_drain_q ? 1'b0 : chip_skid_forb_s; end
+            2'd2: begin sel_req = draw_req_s; sel_forb_pre = draw_forb_s; end
+            2'd3: begin sel_req = nic_req_s;  sel_forb_pre = nic_forb_s;  end
         endcase
 
         if (wr_drain_q) begin
@@ -308,7 +345,7 @@ module ddr3_burst_arb
             ddr3_req.be       = 8'h00;
             ddr3_req.burstcnt = 8'd1;
         end else begin
-            sel_forbidden     = ddr3_addr_is_forbidden(sel_req.addr);
+            sel_forbidden     = sel_forb_pre;
             sel_burst_eff     = (sel_req.burstcnt == 8'd0) ? 8'd1 : sel_req.burstcnt;
             ddr3_req          = sel_req;
             ddr3_req.valid    = sel_valid && !sel_forbidden;

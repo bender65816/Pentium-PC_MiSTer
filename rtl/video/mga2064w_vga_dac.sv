@@ -1065,10 +1065,20 @@ module mga2064w_vga_dac
     assign vmem_win_mode     = gr06_q[3:2];
     assign vga_mgamode       = crtcext3_q[3];
     assign vga_io_color_sel  = misc_q[0];
-    assign vga_a0000_flat_ok = misc_q[1] && (crtcext3_q[3] ||
-                               (sr04_q[1] && gr06_q[0] && (gr06_q[3:2] == 2'b01) &&
-                                (sr02_q == 4'hF) && (gr05_q[1:0] == 2'd0) &&
-                                (gr03_q == 5'd0) && (gr01_q == 4'h0) && (gr08_q == 8'hFF)));
+    // Register static VGA Mode-13h/flat-A0000 WC eligibility (updated by slow I/O writes)
+    // to break the 27-bit CRTC/GC/SEQ -> mga2064w_top WC slot_len_q 11-LUT critical path.
+    logic vga_a0000_flat_ok_q;
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            vga_a0000_flat_ok_q <= 1'b0;
+        end else begin
+            vga_a0000_flat_ok_q <= misc_q[1] && (crtcext3_q[3] ||
+                                   (sr04_q[1] && gr06_q[0] && (gr06_q[3:2] == 2'b01) &&
+                                    (sr02_q == 4'hF) && (gr05_q[1:0] == 2'd0) &&
+                                    (gr03_q == 5'd0) && (gr01_q == 4'h0) && (gr08_q == 8'hFF)));
+        end
+    end
+    assign vga_a0000_flat_ok = vga_a0000_flat_ok_q;
     assign vga_a0000_bank    = crtcext3_q[3] ? crtcext4_q : 7'd0;
 
     always_comb begin

@@ -185,13 +185,13 @@ module pentium_pc_top
 
     // Replicate synchronous resets per physical block so combinational HPS download
     // nets never fan out across 6,000+ sclr pins in a single clk_cpu cycle.
-    (* dont_merge *) logic core_rst_cpu_q;
-    (* dont_merge *) logic core_rst_fpu_q;
-    (* dont_merge *) logic core_rst_l2_q;
-    (* dont_merge *) logic dev_rst_chip_q;
-    (* dont_merge *) logic sub_rst_other_q;
-    (* dont_merge *) logic sub_rst_aud_q;
-    (* dont_merge *) logic sub_rst_arb_q;
+    (* preserve, dont_merge, maxfan = 64 *) logic core_rst_cpu_q;
+    (* preserve, dont_merge *)              logic core_rst_fpu_q;
+    (* preserve, dont_merge *)              logic core_rst_l2_q;
+    (* preserve, dont_merge, maxfan = 64 *) logic dev_rst_chip_q;
+    (* preserve, dont_merge, maxfan = 64 *) logic sub_rst_other_q;
+    (* preserve, dont_merge *)              logic sub_rst_aud_q;
+    (* preserve, dont_merge *)              logic sub_rst_arb_q;
 
     always_ff @(posedge clk_cpu) begin
         core_rst_cpu_q  <= rst | pc_rst | dl_busy | (post_dl_rst_q != 4'd0);

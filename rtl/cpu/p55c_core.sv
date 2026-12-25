@@ -140,7 +140,7 @@ module p55c_core
     (* keep = 1 *) logic    stall_from_m1;
     (* keep = 1 *) logic    d2_adv_early;
     (* keep = 1 *) logic    d2_hold;
-    (* keep = 1 *) logic    d2_early_all;
+    logic                   d2_early_all;
     (* keep = 1 *) logic    d2_stall;
 
     // =========================================================================
@@ -992,6 +992,9 @@ module p55c_core
         logic        dst_keep_mid8;
         logic        dst_mid8_lo8;
         logic        dst_keep_lo8;
+        logic        is_str_step;
+        logic        fpu_keep_hi64;
+        logic        fpu_keep_hi80;
         logic        alu_is_sub;
         logic        alu_is_inc_dec;
         logic        alu_is_neg;
@@ -1237,9 +1240,10 @@ module p55c_core
     // =========================================================================
     wire wb_async_pend;
     (* keep = 1 *) wire d1_mode_hold = urom_active_q || fstr_active_q || serial_wait_q || halted_q || shutdown_q || wb_async_pend;
+    (* keep = 1 *) wire d1_nonex_hold_c = wb_stall || m2_stall_early || m1_stall_early || a1_ld_hazard || d2_ret_stall || d1_mode_hold;
     wire d1_early_all = d2_early_all || d1_mode_hold;
 
-    assign d1_stall_early_c = d2_early_all || d1_mode_hold || (m1_need_tlb_hit && !m1_dtlb_hit);
+    assign d1_stall_early_c = ex_stall || d1_nonex_hold_c || (m1_need_tlb_hit && !m1_dtlb_hit);
     assign d1_stall         = d1_stall_early_c || (m2_need_hit && !l1d_m1_hit);
 
     wire        urom_cur_serial_c = is_serial_uop(urom_q);
@@ -2881,6 +2885,9 @@ module p55c_core
                         m2_ex_q.dst_mid8_lo8  <= dst_is_gpr_m2 && (merge_sz_m2 == OSZ_8) &&  m1_m2_q.dst_hi8;
                         m2_ex_q.dst_keep_lo8  <= dst_is_gpr_m2 && (merge_sz_m2 == OSZ_8) &&  m1_m2_q.dst_hi8;
                     end
+                    m2_ex_q.is_str_step   <= (m1_m2_q.eff_alu == ALU_STR_STEP);
+                    m2_ex_q.fpu_keep_hi64 <= (m1_m2_q.mem_bytes >= 4'd8);
+                    m2_ex_q.fpu_keep_hi80 <= (m1_m2_q.mem_bytes > 4'd8);
                     m2_ex_q.alu_is_sub    <= (m1_m2_q.eff_alu == ALU_SUB || m1_m2_q.eff_alu == ALU_SBB ||
                                               m1_m2_q.eff_alu == ALU_CMP || m1_m2_q.eff_alu == ALU_DEC ||
                                               m1_m2_q.eff_alu == ALU_NEG);
@@ -3288,15 +3295,8 @@ module p55c_core
             default: rot_hi = r4_hi[24 +: 48];
         endcase
 
-        case (m2_ex_q.mem_bytes)
-            4'd1, 4'd2, 4'd4: keep_hi = 6'b00_0000;
-            4'd8:             keep_hi = 6'b00_1111;
-            default:          keep_hi = 6'b11_1111;
-        endcase
-
-        for (int b = 0; b < 6; b = b + 1) begin
-            ex_fpu_mem_hi_c[32 + b*8 +: 8] = keep_hi[b] ? rot_hi[b*8 +: 8] : 8'h00;
-        end
+        ex_fpu_mem_hi_c[63:32] = m2_ex_q.fpu_keep_hi64 ? rot_hi[31:0]  : 32'd0;
+        ex_fpu_mem_hi_c[79:64] = m2_ex_q.fpu_keep_hi80 ? rot_hi[47:32] : 16'd0;
     end
 
     always_comb begin
@@ -3309,8 +3309,9 @@ module p55c_core
         fpu_cmd.mmx_op        = ex_fpu_mmx_op_q;
         fpu_cmd.has_mem       = ex_fpu_has_mem_q;
         fpu_cmd.mem_sz        = ex_fpu_mem_sz_q;
-        fpu_cmd.mem_rdata     = {ex_fpu_ld80_q ? ex_s1_am_q[15:0] :
-                                 (ex_fpu_fast_s1_q ? ex_fpu_mem_hi_c[79:64] : ex_fpu_mem_hi_q[79:64]),
+        // ex_fpu_fast_s1_q only fires on u_imm==0 (<=64-bit loads, never 80-bit FLD tbyte),
+        // keeping m2_ex_q.mem_bytes / rot_hi[47:32] completely off the m_op_b_q[79:64] path.
+        fpu_cmd.mem_rdata     = {ex_fpu_ld80_q ? ex_s1_am_q[15:0] : ex_fpu_mem_hi_q[79:64],
                                  (ex_fpu_fast_s1_q ? ex_fpu_mem_hi_c[63:32] : ex_fpu_mem_hi_q[63:32]),
                                  m2_ex_q.mem_rdata[31:0]};
         fpu_cmd.gpr_rdata     = ex_s1_bm_q;
@@ -3742,7 +3743,6 @@ module p55c_core
 
                     ALU_STR_STEP: begin
                         dst_do            = 1'b0;
-                        ex_slow_r_early_c = nsi_arch;
 
                         case (m2_ex_q.uop.aux_op)
                             4'd0: slow_uz = (m2_ex_q.meta.rep != 2'd0) && cx_is_zero;
@@ -3852,19 +3852,20 @@ module p55c_core
         // through a single final LUT instead of 4 serial LUTs (fast_r -> res_v -> merge -> fstr).
         begin
             automatic logic [31:0] nonfast_res;
-            automatic logic        use_alu_fast;
+            automatic logic        use_alu_fast, use_nsi_dst;
             nonfast_res  = ex_s1_done_q ? slow_r :
                            m2_ex_q.fast_r_is_mul_hi ? md_hi_save_q : ex_flags_in;
+            use_nsi_dst  = m2_ex_q.meta.fstr_step || (ex_s1_done_q && m2_ex_q.is_str_step);
             use_alu_fast = !m2_ex_q.meta.fstr_step && !ex_s1_done_q &&
                            !m2_ex_q.fast_r_is_mul_hi && !m2_ex_q.fast_r_is_efl;
 
-            ex_dst_nonfast_c[31:16] = m2_ex_q.meta.fstr_step ? nsi_arch[31:16] :
-                                      m2_ex_q.dst_keep_hi16  ? ex_dst_old_raw[31:16] : nonfast_res[31:16];
-            ex_dst_nonfast_c[15:8]  = m2_ex_q.meta.fstr_step ? nsi_arch[15:8]  :
-                                      m2_ex_q.dst_keep_mid8  ? ex_dst_old_raw[15:8]  :
-                                      m2_ex_q.dst_mid8_lo8   ? nonfast_res[7:0]      : nonfast_res[15:8];
-            ex_dst_nonfast_c[7:0]   = m2_ex_q.meta.fstr_step ? nsi_arch[7:0]   :
-                                      m2_ex_q.dst_keep_lo8   ? ex_dst_old_raw[7:0]   : nonfast_res[7:0];
+            ex_dst_nonfast_c[31:16] = use_nsi_dst           ? nsi_arch[31:16] :
+                                      m2_ex_q.dst_keep_hi16 ? ex_dst_old_raw[31:16] : nonfast_res[31:16];
+            ex_dst_nonfast_c[15:8]  = use_nsi_dst           ? nsi_arch[15:8]  :
+                                      m2_ex_q.dst_keep_mid8 ? ex_dst_old_raw[15:8]  :
+                                      m2_ex_q.dst_mid8_lo8  ? nonfast_res[7:0]      : nonfast_res[15:8];
+            ex_dst_nonfast_c[7:0]   = use_nsi_dst           ? nsi_arch[7:0]   :
+                                      m2_ex_q.dst_keep_lo8  ? ex_dst_old_raw[7:0]   : nonfast_res[7:0];
 
             ex_use_fast_hi16_c    = use_alu_fast && !m2_ex_q.dst_keep_hi16;
             ex_use_fast_mid8_lo_c = use_alu_fast &&  m2_ex_q.dst_mid8_lo8;

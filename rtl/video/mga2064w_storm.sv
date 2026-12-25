@@ -584,19 +584,19 @@ module mga2064w_storm
     assign cur_y_step    = sgn_q[2] ? (cur_y_q - 13'sd1) : (cur_y_q + 13'sd1);
     assign rem_lines_dec = rem_lines_q - 13'd1;
 
-    // Single shared 13-bit AUTOLINE subtractor/abs (reused in ST_SETUP_RD cycles 3, 4, and 5)
+    // Separate cycle 3/4 endpoint diff+abs from cycle 5 (auto_dmin - auto_dmaj) so auto_steep
+    // never chains into auto_abs -> auto_ady_q (eliminates 3-serial-carry-chain false path).
     wire               auto_steep = (auto_ady_q > auto_adx_q);
     wire [12:0]        auto_dmaj  = auto_steep ? auto_ady_q : auto_adx_q;
     wire [12:0]        auto_dmin  = auto_steep ? auto_adx_q : auto_ady_q;
+    wire signed [13:0] auto_diff5 = $signed({1'b0, auto_dmin}) - $signed({1'b0, auto_dmaj});
     logic signed [13:0] auto_diff;
     logic [12:0]        auto_abs;
     always_comb begin
         if (sub_cnt_q[2:0] == 3'd3)
             auto_diff = $signed({dda_rd_q[12], dda_rd_q[12:0]}) - $signed({tmp32_q[12], tmp32_q[12:0]});
-        else if (sub_cnt_q[2:0] == 3'd4)
-            auto_diff = $signed({dda_rd_q[28], dda_rd_q[28:16]}) - $signed({tmp32_q[28], tmp32_q[28:16]});
         else
-            auto_diff = $signed({1'b0, auto_dmin}) - $signed({1'b0, auto_dmaj});
+            auto_diff = $signed({dda_rd_q[28], dda_rd_q[28:16]}) - $signed({tmp32_q[28], tmp32_q[28:16]});
         auto_abs = auto_diff[13] ? (-auto_diff[12:0]) : auto_diff[12:0];
     end
 
@@ -1048,11 +1048,11 @@ module mga2064w_storm
                         3'd5: begin
                             if (is_autoline) begin
                                 logic signed [14:0] e_init;
-                                e_init      = $signed({auto_diff[13], auto_diff}) + $signed({2'd0, auto_dmin});
+                                e_init      = $signed({auto_diff5[13], auto_diff5}) + $signed({2'd0, auto_dmin});
                                 sgn_q[0]    <= auto_steep;
                                 ar0_q       <= $signed({4'd0, auto_dmin, 1'b0});
                                 ar1_q       <= {{9{e_init[14]}}, e_init};
-                                ar2_q       <= {{3{auto_diff[13]}}, auto_diff, 1'b0};
+                                ar2_q       <= {{3{auto_diff5[13]}}, auto_diff5, 1'b0};
                                 rem_lines_q <= (dwg_opcode_q == OP_AUTOLINE_CLOSE) ? (auto_dmaj + 13'd1) : auto_dmaj;
                                 if (is_gouraud) begin
                                     dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0;

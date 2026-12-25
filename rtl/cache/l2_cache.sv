@@ -102,6 +102,9 @@ module l2_cache
     logic                   data_we;
     logic [7:0]             data_be;
     (* preserve, maxfan = 8 *) logic [7:0] data_we_b_q;
+    // Per-byte-bank way registers so each 32-M10K bank builds its own local way decoder
+    // instead of a single shared rden_decode fanning out across 64+ M10Ks die-wide.
+    (* preserve, dont_merge *) logic [1:0] data_way_q [0:7];
     logic [63:0]            data_wdata;
 
     logic [SET_BITS-1:0]    tag_addr;
@@ -116,15 +119,17 @@ module l2_cache
     logic                   plru_we;
     logic [23:0]            plru_wdata;
 
+    wire [DATA_ADDR_W-3:0] data_addr_lo = data_addr[DATA_ADDR_W-3:0];
+
     always_ff @(posedge clk_cpu) begin
-        if (data_we_b_q[0]) begin data_b0[data_addr] <= data_wdata[7:0];   data_r0_q <= data_wdata[7:0];   end else data_r0_q <= data_b0[data_addr];
-        if (data_we_b_q[1]) begin data_b1[data_addr] <= data_wdata[15:8];  data_r1_q <= data_wdata[15:8];  end else data_r1_q <= data_b1[data_addr];
-        if (data_we_b_q[2]) begin data_b2[data_addr] <= data_wdata[23:16]; data_r2_q <= data_wdata[23:16]; end else data_r2_q <= data_b2[data_addr];
-        if (data_we_b_q[3]) begin data_b3[data_addr] <= data_wdata[31:24]; data_r3_q <= data_wdata[31:24]; end else data_r3_q <= data_b3[data_addr];
-        if (data_we_b_q[4]) begin data_b4[data_addr] <= data_wdata[39:32]; data_r4_q <= data_wdata[39:32]; end else data_r4_q <= data_b4[data_addr];
-        if (data_we_b_q[5]) begin data_b5[data_addr] <= data_wdata[47:40]; data_r5_q <= data_wdata[47:40]; end else data_r5_q <= data_b5[data_addr];
-        if (data_we_b_q[6]) begin data_b6[data_addr] <= data_wdata[55:48]; data_r6_q <= data_wdata[55:48]; end else data_r6_q <= data_b6[data_addr];
-        if (data_we_b_q[7]) begin data_b7[data_addr] <= data_wdata[63:56]; data_r7_q <= data_wdata[63:56]; end else data_r7_q <= data_b7[data_addr];
+        if (data_we_b_q[0]) begin data_b0[{data_way_q[0], data_addr_lo}] <= data_wdata[7:0];   data_r0_q <= data_wdata[7:0];   end else data_r0_q <= data_b0[{data_way_q[0], data_addr_lo}];
+        if (data_we_b_q[1]) begin data_b1[{data_way_q[1], data_addr_lo}] <= data_wdata[15:8];  data_r1_q <= data_wdata[15:8];  end else data_r1_q <= data_b1[{data_way_q[1], data_addr_lo}];
+        if (data_we_b_q[2]) begin data_b2[{data_way_q[2], data_addr_lo}] <= data_wdata[23:16]; data_r2_q <= data_wdata[23:16]; end else data_r2_q <= data_b2[{data_way_q[2], data_addr_lo}];
+        if (data_we_b_q[3]) begin data_b3[{data_way_q[3], data_addr_lo}] <= data_wdata[31:24]; data_r3_q <= data_wdata[31:24]; end else data_r3_q <= data_b3[{data_way_q[3], data_addr_lo}];
+        if (data_we_b_q[4]) begin data_b4[{data_way_q[4], data_addr_lo}] <= data_wdata[39:32]; data_r4_q <= data_wdata[39:32]; end else data_r4_q <= data_b4[{data_way_q[4], data_addr_lo}];
+        if (data_we_b_q[5]) begin data_b5[{data_way_q[5], data_addr_lo}] <= data_wdata[47:40]; data_r5_q <= data_wdata[47:40]; end else data_r5_q <= data_b5[{data_way_q[5], data_addr_lo}];
+        if (data_we_b_q[6]) begin data_b6[{data_way_q[6], data_addr_lo}] <= data_wdata[55:48]; data_r6_q <= data_wdata[55:48]; end else data_r6_q <= data_b6[{data_way_q[6], data_addr_lo}];
+        if (data_we_b_q[7]) begin data_b7[{data_way_q[7], data_addr_lo}] <= data_wdata[63:56]; data_r7_q <= data_wdata[63:56]; end else data_r7_q <= data_b7[{data_way_q[7], data_addr_lo}];
     end
 
     assign data_rdata_q = {data_r7_q, data_r6_q, data_r5_q, data_r4_q,
@@ -611,6 +616,7 @@ module l2_cache
             mem_req_q          <= host_req_idle();
             beat_q             <= 3'd0;
             active_way_q       <= 2'd0;
+            for (int b = 0; b < 8; b = b + 1) data_way_q[b] <= 2'd0;
             evict_tag_q        <= '0;
             evict_set_q        <= '0;
             fill_ken_n_q       <= 1'b1;
@@ -764,6 +770,7 @@ module l2_cache
                     meta_plru_q  <= plru_r_q;
                     if (is_hit) begin
                         active_way_q <= hit_way;
+                        for (int b = 0; b < 8; b = b + 1) data_way_q[b] <= hit_way;
                         beat_q       <= 3'd0;
                         if (!req_q.we) state_q <= ST_HIT_RD_PRE;
                         else begin
@@ -774,6 +781,7 @@ module l2_cache
                         logic vic_dirty;
                         vic_dirty    = cur_valid[victim_way] && cur_dirty[victim_way];
                         active_way_q <= victim_way;
+                        for (int b = 0; b < 8; b = b + 1) data_way_q[b] <= victim_way;
                         evict_set_q  <= req_set;
                         evict_tag_q  <= sel_tag(victim_way, tag_r0_q, tag_r1_q, tag_r2_q, tag_r3_q);
                         beat_q       <= 3'd0;
@@ -964,12 +972,14 @@ module l2_cache
                     meta_dirty_q <= dirty_r_q;
                     if (is_hit && cur_dirty[hit_way]) begin
                         active_way_q <= hit_way;
+                        for (int b = 0; b < 8; b = b + 1) data_way_q[b] <= hit_way;
                         evict_set_q  <= snp_set;
                         evict_tag_q  <= snp_tag;
                         beat_q       <= 3'd0;
                         state_q      <= ST_SNP_RD_PRE;
                     end else if (is_hit && snp_inv_q) begin
                         active_way_q <= hit_way;
+                        for (int b = 0; b < 8; b = b + 1) data_way_q[b] <= hit_way;
                         state_q      <= ST_SNP_INV;
                     end else begin
                         snp_done_q      <= 1'b1;
@@ -1065,6 +1075,7 @@ module l2_cache
                         wb_mask_q    <= wb_mask_q & ~(32'd1 << wb_first_bit);
                         wb_sub_q     <= wb_first_bit[4:2];
                         active_way_q <= wb_first_bit[1:0];
+                        for (int b = 0; b < 8; b = b + 1) data_way_q[b] <= wb_first_bit[1:0];
                         evict_set_q  <= {sweep_cnt_q, wb_first_bit[4:2]};
                         state_q      <= ST_WB_TAG_WT;
                     end

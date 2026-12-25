@@ -66,7 +66,7 @@ module l2_cache
         ST_FILL_PRE    = 5'd31
     } l2_state_e;
 
-    (* syn_encoding = "one-hot" *) l2_state_e state_q;
+    (* syn_encoding = "user", maxfan = 64 *) l2_state_e state_q;
 
     // 8 independent 1-D byte-lane M10Ks (32K x 8 = 32 M10Ks each -> 256 M10Ks total).
     (* ramstyle = "M10K" *) logic [7:0] data_b0 [0:DATA_DEPTH-1];

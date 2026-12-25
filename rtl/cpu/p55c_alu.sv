@@ -129,16 +129,22 @@ module p55c_alu
     wire        raw_cout  = (sz == OSZ_8) ? sum33[8] : (sz == OSZ_16) ? sum33[16] : sum33[32];
     wire        add_cf    = is_sub_op ? ~raw_cout : raw_cout;
     wire        add_af    = is_sub_op ? ~sum5[4]  : sum5[4];
+    function automatic logic [31:0] bitrev32(input logic [31:0] v);
+        logic [31:0] r;
+        for (int i = 0; i < 32; i = i + 1) r[i] = v[31 - i];
+        return r;
+    endfunction
+
     wire [31:0] r_logic = (logic_sel_i == 2'd0) ? (am & bm) :
                           (logic_sel_i == 2'd1) ? (am | bm) : (am ^ bm);
     wire               sh_msb_a = (sz == OSZ_8) ? am[7] : (sz == OSZ_16) ? am[15] : am[31];
     wire               sh_sfill = (op == ALU_SAR) && sh_msb_a;
-    wire        [31:0] sh_rin32 = (op == ALU_SAR) ?
+    wire        [31:0] sh_rin32 = (op == ALU_SHL) ? bitrev32(am) :
+                                  (op == ALU_SAR) ?
                                   ((sz == OSZ_8)  ? {{24{am[7]}},  am[7:0]}  :
                                    (sz == OSZ_16) ? {{16{am[15]}}, am[15:0]} : am) : am;
-    wire        [32:0] shl33    = {1'b0, am} << sh_cnt_i;
     wire signed [33:0] shr34    = $signed({sh_sfill, sh_rin32, 1'b0}) >>> sh_cnt_i;
-    wire        [31:0] r_shift  = ((op == ALU_SHL) ? shl33[31:0] : shr34[32:1]) & wmask;
+    wire        [31:0] r_shift  = ((op == ALU_SHL) ? bitrev32(shr34[32:1]) : shr34[32:1]) & wmask;
     (* keep = 1 *) wire add_zf_lo8  = (sum33[7:0]   == 8'd0);
     (* keep = 1 *) wire add_zf_mid8 = (sum33[15:8]  == 8'd0);
     (* keep = 1 *) wire add_zf_h0   = (sum33[20:16] == 5'd0);
@@ -202,7 +208,7 @@ module p55c_alu
                 if (sh_cnt_i != 5'd0) begin
                     r       = r_shift;
                     msb_r   = (sz == OSZ_8) ? r[7] : (sz == OSZ_16) ? r[15] : r[31];
-                    cf      = (sz == OSZ_8) ? shl33[8] : (sz == OSZ_16) ? shl33[16] : shl33[32];
+                    cf      = (sz == OSZ_8) ? shr34[24] : (sz == OSZ_16) ? shr34[16] : shr34[0];
                     of      = msb_r ^ cf;
                     upd_zsp = 1'b1;
                 end

@@ -406,8 +406,9 @@ module p55c_decode
         end
     end
 
-    // 2-stage logarithmic byte shifters for push (0..10B left) and pop (1..11B right).
-    logic [207:0] push_shifted_c;
+    // 2-stage logarithmic byte shifters: push shifts purely by registered iq_cnt_q,
+    // and pop shifts the pre-merged vector right by pop_amt_c (decoupling cur_len from push_shifted).
+    logic [207:0] merged_push_c;
     logic [207:0] pop_shifted_c;
     logic         do_iq_push;
     logic         pd_ready;
@@ -415,17 +416,13 @@ module p55c_decode
     logic         simul_pop_ok_c;
     logic         do_peel_c;
     logic         do_emit_pop_c;
-    logic [3:0]   eff_pop_amt_c;
-    logic [4:0]   iq_dst_off_c;
+    logic [3:0]   pop_amt_c;
 
     always_comb begin
         logic [127:0] r4, r1, pmask, pchunk;
-        logic [207:0] l4, p4;
-        logic [3:0]   pop_amt;
+        logic [207:0] l4, push_at_cnt, pre_pop, p4;
 
-        pop_amt       = peel_one_pfx ? peel_amt_c : cur_len;
-        eff_pop_amt_c = (do_peel_c || do_emit_pop_c) ? pop_amt : 4'd0;
-        iq_dst_off_c  = iq_cnt_q - {1'b0, eff_pop_amt_c};
+        pop_amt_c = peel_one_pfx ? peel_amt_c : cur_len;
 
         case (iq_push_off[3:2])
             2'd0:    r4 = iq_push_data;
@@ -444,24 +441,27 @@ module p55c_decode
         end
         pchunk = r1 & pmask;
 
-        case (iq_dst_off_c[3:2])
+        case (iq_cnt_q[3:2])
             2'd0:    l4 = {80'd0, pchunk};
             2'd1:    l4 = {48'd0, pchunk, 32'd0};
             default: l4 = {16'd0, pchunk, 64'd0};
         endcase
-        case (iq_dst_off_c[1:0])
-            2'd0:    push_shifted_c = l4;
-            2'd1:    push_shifted_c = {l4[199:0], 8'd0};
-            2'd2:    push_shifted_c = {l4[191:0], 16'd0};
-            default: push_shifted_c = {l4[183:0], 24'd0};
+        case (iq_cnt_q[1:0])
+            2'd0:    push_at_cnt = l4;
+            2'd1:    push_at_cnt = {l4[199:0], 8'd0};
+            2'd2:    push_at_cnt = {l4[191:0], 16'd0};
+            default: push_at_cnt = {l4[183:0], 24'd0};
         endcase
 
-        case (pop_amt[3:2])
-            2'd0:    p4 = iq_vec_q;
-            2'd1:    p4 = {32'd0, iq_vec_q[207:32]};
-            default: p4 = {64'd0, iq_vec_q[207:64]};
+        merged_push_c = (iq_zero_q ? 208'd0 : iq_vec_q) | push_at_cnt;
+        pre_pop       = (do_iq_push && simul_pop_ok_c) ? merged_push_c : iq_vec_q;
+
+        case (pop_amt_c[3:2])
+            2'd0:    p4 = pre_pop;
+            2'd1:    p4 = {32'd0, pre_pop[207:32]};
+            default: p4 = {64'd0, pre_pop[207:64]};
         endcase
-        case (pop_amt[1:0])
+        case (pop_amt_c[1:0])
             2'd0:    pop_shifted_c = p4;
             2'd1:    pop_shifted_c = {8'd0,  p4[207:8]};
             2'd2:    pop_shifted_c = {16'd0, p4[207:16]};
@@ -643,10 +643,10 @@ module p55c_decode
                     iq_pred_len_q <= {1'b0, iq_push_br_len};
                     iq_pred_tgt_q <= iq_push_pred_target;
                 end
-                iq_vec_q  <= pop_shifted_c | push_shifted_c;
+                iq_vec_q  <= pop_shifted_c;
                 iq_zero_q <= 1'b0;
-                iq_cnt_q  <= iq_dst_off_c + iq_push_len;
-                iq_eip_q  <= iq_eip_q + {28'd0, eff_pop_amt_c};
+                iq_cnt_q  <= (iq_cnt_q + iq_push_len) - {1'b0, pop_amt_c};
+                iq_eip_q  <= iq_eip_q + {28'd0, pop_amt_c};
             end else if (do_iq_push) begin
                 if (iq_push_fault_pf) begin
                     iq_pf_q       <= 1'b1;
@@ -663,17 +663,17 @@ module p55c_decode
                         iq_pred_len_q <= {1'b0, iq_push_br_len};
                         iq_pred_tgt_q <= iq_push_pred_target;
                     end
-                    iq_vec_q  <= (iq_zero_q ? 208'd0 : iq_vec_q) | push_shifted_c;
+                    iq_vec_q  <= merged_push_c;
                     iq_zero_q <= 1'b0;
                     iq_cnt_q  <= iq_cnt_q + iq_push_len;
                 end
             end else if (do_peel_c) begin
                 iq_vec_q <= pop_shifted_c;
-                iq_cnt_q <= iq_dst_off_c;
+                iq_cnt_q <= iq_cnt_q - {1'b0, peel_amt_c};
                 iq_eip_q <= iq_eip_q + {28'd0, peel_amt_c};
             end else if (do_emit_pop_c) begin
                 iq_vec_q <= pop_shifted_c;
-                iq_cnt_q <= iq_dst_off_c;
+                iq_cnt_q <= iq_cnt_q - {1'b0, cur_len};
                 if (iq_pred_t_q && btb_exact_c) begin
                     iq_pred_t_q <= 1'b0;
                     iq_eip_q    <= iq_pred_tgt_q;
@@ -1570,7 +1570,9 @@ module p55c_decode
         is_mmx_c   = rom_w_c[1];
         is_fwait_c = rom_w_c[0];
 
-        urom_ent_c           = use_urom_c ? u_pay : UROM_NOP;
+        // Drive urom_ent_c directly from rom_w_c[62:52] (only consumed when dec_use_urom=1)
+        // to eliminate M10K->LUT->M10K gating between decode ROMs and u_urom.
+        urom_ent_c           = u_pay;
         fast_uop_c           = '0;
         fast_uop_c.u_end     = 1'b1;
         fast_uop_c.alu_op    = alu_op_e'(rom_w_c[51:46]);
@@ -1590,7 +1592,6 @@ module p55c_decode
         // Fast-path 1-uop UROM_FPU_OP (x87/MMX/FWAIT) & UROM_IMUL23 (0F AF, 69, 6B) on dec_fast_uop.
         if (use_urom_c && (u_pay == UROM_FPU_OP)) begin
             use_urom_c          = 1'b0;
-            urom_ent_c          = UROM_NOP;
             fast_uop_c.alu_op   = ALU_FPU_MMX;
             fast_uop_c.dst      = R_NONE;
             fast_uop_c.src_a    = R_EA;
@@ -1601,7 +1602,6 @@ module p55c_decode
             fast_uop_c.u_imm    = 11'd0;
         end else if (use_urom_c && (u_pay == UROM_IMUL23)) begin
             use_urom_c           = 1'b0;
-            urom_ent_c           = UROM_NOP;
             fast_uop_c.alu_op    = ALU_MUL_S;
             fast_uop_c.dst       = R_INST_REG;
             fast_uop_c.src_a     = is_0f ? R_INST_REG : R_INST_IMM;

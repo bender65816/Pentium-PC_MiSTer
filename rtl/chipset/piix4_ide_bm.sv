@@ -147,6 +147,68 @@ module piix4_ide_bm
         id_rom[9'h1C2] = 16'h1401; id_rom[9'h1C3] = 16'h0101;
     end
 
+    (* romstyle = "M10K" *) logic [15:0] cmd_dec_rom [0:511];
+    logic [15:0] ata_dec_q, scsi_dec_q;
+
+    localparam logic [2:0]
+        ATA_ERR  = 3'd0, ATA_ID   = 3'd1, ATA_XFER = 3'd2, ATA_MULT = 3'd3,
+        ATA_INIT = 3'd4, ATA_DIAG = 3'd5, ATA_NOP  = 3'd6;
+    localparam logic [2:0]
+        AP_ERR   = 3'd0, AP_SRST  = 3'd1, AP_ID    = 3'd2, AP_PKT   = 3'd3, AP_NOP = 3'd4;
+    localparam logic [2:0]
+        SC_ERR   = 3'd0, SC_NOP   = 3'd1, SC_TBL   = 3'd2, SC_RD10  = 3'd3, SC_RD12 = 3'd4;
+
+    initial begin
+        for (int i = 0; i < 256; i = i + 1) begin
+            logic [7:0] b;
+            logic [2:0] aa, pa, sa, tbl;
+            logic       wr, dma, l48, is_inq, is_toc;
+            logic [4:0] lim;
+            b = i[7:0];
+            aa = ATA_ERR; wr = 1'b0; dma = 1'b0; l48 = 1'b0; pa = AP_ERR;
+            case (b)
+                8'hEC: aa = ATA_ID;
+                8'h20, 8'h21, 8'hC4: begin aa = ATA_XFER; end
+                8'hC8, 8'hC9:        begin aa = ATA_XFER; dma = 1'b1; end
+                8'h24:               begin aa = ATA_XFER; l48 = 1'b1; end
+                8'h25:               begin aa = ATA_XFER; dma = 1'b1; l48 = 1'b1; end
+                8'h30, 8'h31, 8'hC5: begin aa = ATA_XFER; wr = 1'b1; end
+                8'hCA, 8'hCB:        begin aa = ATA_XFER; wr = 1'b1; dma = 1'b1; end
+                8'h34:               begin aa = ATA_XFER; wr = 1'b1; l48 = 1'b1; end
+                8'h35:               begin aa = ATA_XFER; wr = 1'b1; dma = 1'b1; l48 = 1'b1; end
+                8'hC6: aa = ATA_MULT;
+                8'h91: aa = ATA_INIT;
+                8'h90: aa = ATA_DIAG;
+                8'h10, 8'h40, 8'h41, 8'h70, 8'hE7, 8'hEA, 8'hEF, 8'hE0, 8'hE1, 8'hE5: aa = ATA_NOP;
+                default: ;
+            endcase
+            case (b)
+                8'h08: pa = AP_SRST;
+                8'hA1: pa = AP_ID;
+                8'hA0: pa = AP_PKT;
+                8'hEF, 8'hE7: pa = AP_NOP;
+                default: ;
+            endcase
+            cmd_dec_rom[{1'b0, b}] = {7'd0, pa, l48, dma, wr, aa};
+
+            sa = SC_ERR; tbl = 3'd0; lim = 5'd0; is_inq = 1'b0; is_toc = 1'b0;
+            case (b)
+                8'h00, 8'h1B, 8'h1E, 8'h45, 8'h47, 8'h4B: sa = SC_NOP;
+                8'h12: begin sa = SC_TBL; tbl = 3'd0; lim = 5'd18; is_inq = 1'b1; end
+                8'h25: begin sa = SC_TBL; tbl = 3'd1; lim = 5'd4;  end
+                8'h43: begin sa = SC_TBL; tbl = 3'd2; lim = 5'd10; is_toc = 1'b1; end
+                8'h03: begin sa = SC_TBL; tbl = 3'd3; lim = 5'd9;  end
+                8'h1A: begin sa = SC_TBL; tbl = 3'd4; lim = 5'd8;  end
+                8'h5A: begin sa = SC_TBL; tbl = 3'd5; lim = 5'd12; end
+                8'h42: begin sa = SC_TBL; tbl = 3'd6; lim = 5'd8;  end
+                8'h28: sa = SC_RD10;
+                8'hA8: sa = SC_RD12;
+                default: ;
+            endcase
+            cmd_dec_rom[{1'b1, b}] = {3'd0, is_toc, is_inq, lim, tbl, sa};
+        end
+    end
+
     (* ramstyle = "M10K" *) logic [31:0] ctx_ram [0:31];
     logic [4:0]  ctx_addr;
     logic        ctx_we;
@@ -293,10 +355,27 @@ module piix4_ide_bm
     wire [3:0] tf_be    = io_be;
     wire [31:0] tf_wdata = io_wdata;
     wire [7:0] tf_wbyte  = io_byte_w;
-    wire bm_we      = io_we;
-    wire [2:0] bm_off   = io_addr[2:0];
-    wire [3:0] bm_be    = io_be;
+    wire       bm_we     = io_we;
+    wire [2:0] bm_off    = io_addr[2:0];
+    wire [3:0] bm_be     = io_be;
     wire [31:0] bm_wdata = io_wdata;
+
+    wire [7:0] ata_dec_addr = (tf_valid && tf_we && !tf_is_ctl && (tf_reg == 3'd7)) ? tf_wbyte : cmd_byte_q;
+    always_ff @(posedge clk_cpu) begin
+        ata_dec_q  <= cmd_dec_rom[{1'b0, ata_dec_addr}];
+        scsi_dec_q <= cmd_dec_rom[{1'b1, cdb_sr_q[7:0]}];
+    end
+
+    wire [2:0] dec_ata_act = ata_dec_q[2:0];
+    wire       dec_ata_wr  = ata_dec_q[3];
+    wire       dec_ata_dma = ata_dec_q[4];
+    wire       dec_ata_l48 = ata_dec_q[5];
+    wire [2:0] dec_ap_act  = ata_dec_q[8:6];
+    wire [2:0] dec_sc_act  = scsi_dec_q[2:0];
+    wire [2:0] dec_sc_tbl  = scsi_dec_q[5:3];
+    wire [4:0] dec_sc_lim  = scsi_dec_q[10:6];
+    wire       dec_sc_inq  = scsi_dec_q[11];
+    wire       dec_sc_toc  = scsi_dec_q[12];
 
     // Swap arbitration
     wire other_need_svc  = ch_saved_busy_q[~act_ch_q] || hps_done_q[~act_ch_q] ||
@@ -913,24 +992,24 @@ module piix4_ide_bm
                         if (cmd_pend_q) begin
                             cmd_pend_q <= 1'b0;
                             if (sel_is_atapi) begin
-                                case (cmd_byte_q)
-                                    8'h08: begin
+                                case (dec_ap_act)
+                                    AP_SRST: begin
                                         bsy_q <= 1'b0; drdy_q <= 1'b0; drq_q <= 1'b0;
                                         err_reg_q <= 8'h01; scnt_q <= 8'h01; lba0_q <= 8'h01;
                                         lba1_q <= 8'h14; lba2_q <= 8'hEB; fsm_q <= ST_IDLE;
                                     end
-                                    8'hA1: begin
+                                    AP_ID: begin
                                         bsy_q <= 1'b1; op_is_wr_q <= 1'b0; op_is_dma_q <= 1'b0;
                                         rem_blks_q <= 17'd0; fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd256;
                                         fill_phase_q <= 1'b0; fsm_q <= ST_ID_FILL;
                                     end
-                                    8'hA0: begin
+                                    AP_PKT: begin
                                         bsy_q <= 1'b0; drq_q <= 1'b1; scnt_q <= 8'h01;
                                         cdb_cnt_q <= 3'd0; atapi_cdb_phase_q <= 1'b1;
                                         op_is_atapi_q <= 1'b1; op_is_dma_q <= feat_q[0];
                                         op_is_wr_q <= 1'b1; fsm_q <= ST_PIO_WAIT;
                                     end
-                                    8'hEF, 8'hE7: begin bsy_q <= 1'b0; irq_ch_q[act_ch_q] <= 1'b1; end
+                                    AP_NOP: begin bsy_q <= 1'b0; irq_ch_q[act_ch_q] <= 1'b1; end
                                     default: begin
                                         bsy_q <= 1'b0; drdy_q <= 1'b1; err_bit_q <= 1'b1; err_reg_q <= 8'h04;
                                         scnt_q <= 8'h01; lba0_q <= 8'h01; lba1_q <= 8'h14; lba2_q <= 8'hEB;
@@ -938,57 +1017,32 @@ module piix4_ide_bm
                                     end
                                 endcase
                             end else begin
-                                case (cmd_byte_q)
-                                    8'hEC: begin
+                                case (dec_ata_act)
+                                    ATA_ID: begin
                                         bsy_q <= 1'b1; op_is_wr_q <= 1'b0; op_is_dma_q <= 1'b0;
                                         rem_blks_q <= 17'd0; fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd256;
                                         fill_phase_q <= 1'b0; fsm_q <= ST_ID_FILL;
                                     end
-                                    8'h20, 8'h21, 8'hC4, 8'hC8, 8'hC9: begin
-                                        bsy_q        <= 1'b1;
-                                        op_is_wr_q   <= 1'b0;
-                                        op_is_dma_q  <= (cmd_byte_q == 8'hC8) || (cmd_byte_q == 8'hC9);
+                                    ATA_XFER: begin
+                                        op_is_wr_q   <= dec_ata_wr;
+                                        op_is_dma_q  <= dec_ata_dma;
                                         prd_loaded_q <= 1'b0;
                                         prd_ptr_q    <= bm_prdt_q;
-                                        rem_blks_q   <= (scnt_q == 8'd0) ? 17'd256 : {9'd0, scnt_q};
+                                        rem_blks_q   <= dec_ata_l48
+                                                        ? (({scnt_prev_q, scnt_q} == 16'd0) ? 17'd65536 : {1'b0, scnt_prev_q, scnt_q})
+                                                        : ((scnt_q == 8'd0) ? 17'd256 : {9'd0, scnt_q});
                                         hps_sub_q    <= 3'd0;
                                         hps_tgt4_q   <= 1'b0;
                                         fifo_lim_q   <= 11'd256;
-                                        if (drv_head_q[6]) begin
-                                            cur_lba_q <= {4'd0, drv_head_q[3:0], lba2_q, lba1_q, lba0_q};
-                                            fsm_q     <= ((cmd_byte_q == 8'hC8) || (cmd_byte_q == 8'hC9))
-                                                         ? (bm_can_run ? ST_HPS_RD : ST_DMA_WAIT_EN) : ST_HPS_RD;
-                                        end else begin
-                                            fsm_q     <= ST_CHS_MUL1;
-                                        end
-                                    end
-                                    8'h24, 8'h25: begin
-                                        bsy_q        <= 1'b1;
-                                        op_is_wr_q   <= 1'b0;
-                                        op_is_dma_q  <= (cmd_byte_q == 8'h25);
-                                        prd_loaded_q <= 1'b0;
-                                        prd_ptr_q    <= bm_prdt_q;
-                                        rem_blks_q   <= ({scnt_prev_q, scnt_q} == 16'd0) ? 17'd65536 : {1'b0, scnt_prev_q, scnt_q};
-                                        cur_lba_q    <= {lba0_prev_q, lba2_q, lba1_q, lba0_q};
-                                        hps_sub_q    <= 3'd0;
-                                        hps_tgt4_q   <= 1'b0;
-                                        fifo_lim_q   <= 11'd256;
-                                        fsm_q        <= (cmd_byte_q == 8'h25)
-                                                        ? (bm_can_run ? ST_HPS_RD : ST_DMA_WAIT_EN) : ST_HPS_RD;
-                                    end
-                                    8'h30, 8'h31, 8'hC5, 8'hCA, 8'hCB: begin
-                                        op_is_wr_q   <= 1'b1;
-                                        op_is_dma_q  <= (cmd_byte_q == 8'hCA) || (cmd_byte_q == 8'hCB);
-                                        prd_loaded_q <= 1'b0;
-                                        prd_ptr_q    <= bm_prdt_q;
-                                        rem_blks_q   <= (scnt_q == 8'd0) ? 17'd256 : {9'd0, scnt_q};
-                                        hps_sub_q    <= 3'd0;
-                                        hps_tgt4_q   <= 1'b0;
-                                        fifo_idx_q   <= 11'd0;
-                                        fifo_lim_q   <= 11'd256;
-                                        if (drv_head_q[6]) begin
-                                            cur_lba_q <= {4'd0, drv_head_q[3:0], lba2_q, lba1_q, lba0_q};
-                                            if ((cmd_byte_q == 8'hCA) || (cmd_byte_q == 8'hCB)) begin
+                                        if (dec_ata_wr) fifo_idx_q <= 11'd0;
+                                        if (dec_ata_l48 || drv_head_q[6]) begin
+                                            cur_lba_q <= dec_ata_l48
+                                                         ? {lba0_prev_q, lba2_q, lba1_q, lba0_q}
+                                                         : {4'd0, drv_head_q[3:0], lba2_q, lba1_q, lba0_q};
+                                            if (!dec_ata_wr) begin
+                                                bsy_q <= 1'b1;
+                                                fsm_q <= dec_ata_dma ? (bm_can_run ? ST_HPS_RD : ST_DMA_WAIT_EN) : ST_HPS_RD;
+                                            end else if (dec_ata_dma) begin
                                                 bsy_q <= 1'b1;
                                                 fsm_q <= bm_can_run ? ST_BM_PRD0 : ST_DMA_WAIT_EN;
                                             end else begin
@@ -999,24 +1053,7 @@ module piix4_ide_bm
                                             fsm_q <= ST_CHS_MUL1;
                                         end
                                     end
-                                    8'h34, 8'h35: begin
-                                        op_is_wr_q   <= 1'b1;
-                                        op_is_dma_q  <= (cmd_byte_q == 8'h35);
-                                        prd_loaded_q <= 1'b0;
-                                        prd_ptr_q    <= bm_prdt_q;
-                                        rem_blks_q   <= ({scnt_prev_q, scnt_q} == 16'd0) ? 17'd65536 : {1'b0, scnt_prev_q, scnt_q};
-                                        cur_lba_q    <= {lba0_prev_q, lba2_q, lba1_q, lba0_q};
-                                        hps_sub_q    <= 3'd0;
-                                        hps_tgt4_q   <= 1'b0;
-                                        fifo_idx_q   <= 11'd0;
-                                        fifo_lim_q   <= 11'd256;
-                                        if (cmd_byte_q == 8'h35) begin
-                                            bsy_q <= 1'b1; fsm_q <= bm_can_run ? ST_BM_PRD0 : ST_DMA_WAIT_EN;
-                                        end else begin
-                                            bsy_q <= 1'b0; drq_q <= 1'b1; fsm_q <= ST_PIO_WAIT;
-                                        end
-                                    end
-                                    8'hC6: begin
+                                    ATA_MULT: begin
                                         if (scnt_q <= 8'd1) begin
                                             drv_multi_q[sel_drv] <= scnt_q;
                                             bsy_q <= 1'b0; drdy_q <= 1'b1; irq_ch_q[act_ch_q] <= 1'b1;
@@ -1024,17 +1061,17 @@ module piix4_ide_bm
                                             bsy_q <= 1'b0; drdy_q <= 1'b1; err_bit_q <= 1'b1; err_reg_q <= 8'h04; irq_ch_q[act_ch_q] <= 1'b1;
                                         end
                                     end
-                                    8'h91: begin
+                                    ATA_INIT: begin
                                         drv_heads_q[sel_drv] <= {4'd0, drv_head_q[3:0]} + 8'd1;
                                         drv_spt_q[sel_drv]   <= (scnt_q == 8'd0) ? 8'd63 : scnt_q;
                                         bsy_q <= 1'b0; drdy_q <= 1'b1; irq_ch_q[act_ch_q] <= 1'b1;
                                     end
-                                    8'h90: begin
+                                    ATA_DIAG: begin
                                         err_reg_q <= 8'h01; scnt_q <= 8'h01; lba0_q <= 8'h01;
                                         lba1_q <= 8'h00; lba2_q <= 8'h00;
                                         bsy_q <= 1'b0; drdy_q <= 1'b1; irq_ch_q[act_ch_q] <= 1'b1;
                                     end
-                                    8'h10, 8'h40, 8'h41, 8'h70, 8'hE7, 8'hEA, 8'hEF, 8'hE0, 8'hE1, 8'hE5: begin
+                                    ATA_NOP: begin
                                         bsy_q <= 1'b0; drdy_q <= 1'b1; dsc_q <= 1'b1; irq_ch_q[act_ch_q] <= 1'b1;
                                     end
                                     default: begin
@@ -1224,41 +1261,26 @@ module piix4_ide_bm
                                     end
                                 end else if (act_ch_q && op_is_atapi_q && bsy_q && !atapi_cdb_phase_q) begin
                                     op_is_wr_q <= 1'b0;
-                                    if ((cdb_sr_q[7:0] == 8'h03) || (cdb_sr_q[7:0] == 8'h12) ||
-                                        (cdb_sr_q[7:0] == 8'h1A) || (cdb_sr_q[7:0] == 8'h25) ||
-                                        (cdb_sr_q[7:0] == 8'h42) || (cdb_sr_q[7:0] == 8'h43) ||
-                                        (cdb_sr_q[7:0] == 8'h5A)) begin
-                                        atapi_tbl_q <= (cdb_sr_q[7:0] == 8'h12) ? 3'd0 :
-                                                       (cdb_sr_q[7:0] == 8'h25) ? 3'd1 :
-                                                       (cdb_sr_q[7:0] == 8'h43) ? 3'd2 :
-                                                       (cdb_sr_q[7:0] == 8'h03) ? 3'd3 :
-                                                       (cdb_sr_q[7:0] == 8'h1A) ? 3'd4 :
-                                                       (cdb_sr_q[7:0] == 8'h5A) ? 3'd5 : 3'd6;
-                                    end
-                                    case (cdb_sr_q[7:0])
-                                        8'h00, 8'h1B, 8'h1E, 8'h45, 8'h47, 8'h4B: begin
+                                    case (dec_sc_act)
+                                        SC_NOP: begin
                                             bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1; scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
                                         end
-                                        8'h03: begin fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd9;  rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0; fsm_q <= ST_ATAPI_FILL; end
-                                        8'h12: begin
-                                            fifo_idx_q <= 11'd0; rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0;
-                                            fifo_lim_q <= ((cdb_sr_q[39:32] == 8'd0) || (cdb_sr_q[39:32] >= 8'd36)) ? 11'd18 : {4'd0, cdb_sr_q[39:33]};
-                                            fsm_q      <= ST_ATAPI_FILL;
-                                        end
-                                        8'h25: begin fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd4;  rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0; fsm_q <= ST_ATAPI_FILL; end
-                                        8'h43: begin
-                                            toc_msf_q <= cdb_sr_q[9]; fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd10;
-                                            rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0;
-                                            if (cdb_sr_q[9]) begin
+                                        SC_TBL: begin
+                                            atapi_tbl_q  <= dec_sc_tbl;
+                                            fifo_idx_q   <= 11'd0;
+                                            rem_blks_q   <= 17'd0;
+                                            op_is_dma_q  <= 1'b0;
+                                            fill_phase_q <= 1'b0;
+                                            fifo_lim_q   <= (dec_sc_inq && (cdb_sr_q[39:32] != 8'd0) && (cdb_sr_q[39:32] < 8'd36))
+                                                            ? {4'd0, cdb_sr_q[39:33]} : {6'd0, dec_sc_lim};
+                                            if (dec_sc_toc) toc_msf_q <= cdb_sr_q[9];
+                                            if (dec_sc_toc && cdb_sr_q[9]) begin
                                                 mul_a_q <= cd_total_blks[23:0] + 24'd150; msf_min_q <= 8'd0; msf_sec_q <= 8'd0; fsm_q <= ST_TOC_MSF;
                                             end else fsm_q <= ST_ATAPI_FILL;
                                         end
-                                        8'h1A: begin fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd8;  rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0; fsm_q <= ST_ATAPI_FILL; end
-                                        8'h5A: begin fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd12; rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0; fsm_q <= ST_ATAPI_FILL; end
-                                        8'h42: begin fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd8;  rem_blks_q <= 17'd0; op_is_dma_q <= 1'b0; fill_phase_q <= 1'b0; fsm_q <= ST_ATAPI_FILL; end
-                                        8'h28, 8'hA8: begin
-                                            automatic logic [15:0] cd_cnt = (cdb_sr_q[7:0] == 8'h28) ? {cdb_sr_q[63:56], cdb_sr_q[71:64]}
-                                                                                                     : {cdb_sr_q[71:64], cdb_sr_q[79:72]};
+                                        SC_RD10, SC_RD12: begin
+                                            automatic logic [15:0] cd_cnt = (dec_sc_act == SC_RD10) ? {cdb_sr_q[63:56], cdb_sr_q[71:64]}
+                                                                                                    : {cdb_sr_q[71:64], cdb_sr_q[79:72]};
                                             cur_lba_q    <= {cdb_sr_q[21:16], cdb_sr_q[31:24], cdb_sr_q[39:32], cdb_sr_q[47:40], 2'b00};
                                             rem_blks_q   <= {1'b0, cd_cnt};
                                             hps_sub_q    <= 3'd0;

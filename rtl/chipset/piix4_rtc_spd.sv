@@ -80,14 +80,14 @@ module piix4_rtc_spd (
 
     initial begin
         for (int i = 0; i < 512; i = i + 1) def_rom[i] = 8'h00;
-        // Checksum-valid Award 4.51PG <TX97-X> & SeaBIOS CMOS Setup Defaults:
-        // Boot Sequence=A,C (0x3C[3:0]=0), Quick POST=Enabled, L1/L2 Cache=Enabled,
-        // Halt On=No Errors, PnP OS=No, IDE Pri/Sec=Auto, CMOS[0x7A:0x7B]=0x03E8.
+        // Checksum-valid Award 4.51PG <TX97-X> & SeaBIOS CMOS Setup Defaults + binary RTC defaults:
+        def_rom[9'h004] = 8'd12; def_rom[9'h006] = 8'd1;  def_rom[9'h007] = 8'd15;
+        def_rom[9'h008] = 8'd6;  def_rom[9'h009] = 8'd97;
         def_rom[9'h00D] = 8'h80;
         def_rom[9'h010] = 8'h00; def_rom[9'h011] = 8'hC1; def_rom[9'h012] = 8'hF0;
         def_rom[9'h013] = 8'h02; def_rom[9'h014] = 8'h0C; def_rom[9'h015] = 8'h80;
         def_rom[9'h016] = 8'h02; def_rom[9'h019] = 8'h2F; def_rom[9'h01A] = 8'h2F;
-        def_rom[9'h032] = 8'h19; def_rom[9'h033] = 8'h80; def_rom[9'h039] = 8'h55;
+        def_rom[9'h032] = 8'd19; def_rom[9'h033] = 8'h80; def_rom[9'h039] = 8'h55;
         def_rom[9'h03B] = 8'h03; def_rom[9'h03C] = 8'h90; def_rom[9'h03D] = 8'h9B;
         def_rom[9'h03E] = 8'h81; def_rom[9'h03F] = 8'h18;
         def_rom[9'h040] = 8'h88; def_rom[9'h041] = 8'h03; def_rom[9'h042] = 8'h0D;
@@ -131,7 +131,7 @@ module piix4_rtc_spd (
             default:        cold_val = def_rom_q;
         endcase
 
-        if (sweep_cold_q || sweep_idx_q[8]) begin
+        if (sweep_cold_q || sweep_idx_q[8] || (sweep_idx_q <= 9'h009) || (sweep_idx_q == 9'h032)) begin
             sweep_do_wr = 1'b1;
             sweep_wdata = cold_val;
         end else begin
@@ -160,45 +160,46 @@ module piix4_rtc_spd (
         end
     end
 
-    // MC146818A RTC timekeeping registers (binary internally)
+    // MC146818A RTC control/status FFs (time/alarm bytes 0x00..0x09, 0x32 live in mem_512)
     logic [6:0] idx_lo_q, idx_hi_q;
     logic       nmi_mask_q;
-    logic [7:0] reg_sec_q, reg_sec_alm_q;
-    logic [7:0] reg_min_q, reg_min_alm_q;
-    logic [7:0] reg_hr_q,  reg_hr_alm_q;
-    logic [7:0] reg_dow_q, reg_dom_q, reg_mon_q, reg_yr_q, reg_cent_q;
     logic [7:0] reg_sta_q, reg_stb_q;
     logic       flg_pf_q, flg_af_q, flg_uf_q;
     logic       hps_rtc_tog_q;
     logic       hps_seeded_q;
     logic       hps_seed_act_q;
     logic [2:0] hps_seed_step_q;
+    logic       hps_cent20_q;
 
     logic [20:0] sec_div_q;
     logic [15:0] per_div_q;
     logic [2:0]  inc_step_q;
+    logic [1:0]  inc_ph_q;
     logic        inc_act_q;
+    logic        inc_carry_q;
+    logic        alm_match_q;
+    logic [7:0]  inc_old_q;
 
     assign nmi_mask_70 = nmi_mask_q;
     assign rtc_irq     = (flg_pf_q && reg_stb_q[6]) ||
                          (flg_af_q && reg_stb_q[5]) ||
                          (flg_uf_q && reg_stb_q[4]);
 
-    // Single shared bcd2bin & bin2bcd instances (avoids area blowup with Auto Resource Sharing = Off)
+    // Single shared bcd2bin & bin2bcd instances
     logic [7:0] bcd_in_mux, bcd2bin_out;
-    logic [7:0] bin_in_mux, bin2bcd_out;
+    logic [7:0] bin2bcd_out;
 
     always_comb begin
         logic [7:0] hps_byte;
         case (hps_seed_step_q)
-            3'd0: hps_byte = hps_rtc[7:0];
-            3'd1: hps_byte = hps_rtc[15:8];
-            3'd2: hps_byte = hps_rtc[23:16];
-            3'd3: hps_byte = hps_rtc[31:24];
-            3'd4: hps_byte = hps_rtc[39:32];
+            3'd0:    hps_byte = hps_rtc[7:0];
+            3'd1:    hps_byte = hps_rtc[15:8];
+            3'd2:    hps_byte = hps_rtc[23:16];
+            3'd3:    hps_byte = hps_rtc[31:24];
+            3'd4:    hps_byte = hps_rtc[39:32];
             default: hps_byte = hps_rtc[47:40];
         endcase
-        bcd_in_mux = hps_seed_act_q ? hps_byte : io_wdata;
+        bcd_in_mux  = hps_seed_act_q ? hps_byte : io_wdata;
         bcd2bin_out = ({4'd0, bcd_in_mux[7:4]} << 3) + ({4'd0, bcd_in_mux[7:4]} << 1) + {4'd0, bcd_in_mux[3:0]};
     end
 
@@ -206,7 +207,7 @@ module piix4_rtc_spd (
         logic [3:0] tens;
         logic [7:0] rem;
         tens = 4'd0;
-        rem  = bin_in_mux;
+        rem  = mem_rdata_q;
         if (rem >= 8'd80) begin tens = tens + 4'd8; rem = rem - 8'd80; end
         if (rem >= 8'd40) begin tens = tens + 4'd4; rem = rem - 8'd40; end
         if (rem >= 8'd20) begin tens = tens + 4'd2; rem = rem - 8'd20; end
@@ -218,20 +219,57 @@ module piix4_rtc_spd (
     assign wr_val_conv = reg_stb_q[2] ? io_wdata : bcd2bin_out;
 
     // I/O decode (0x70..0x73)
-    assign io_claim = (io_addr >= 16'h0070) && (io_addr <= 16'h0073);
+    assign io_claim = (io_addr[15:2] == 14'h001C);
 
     logic       is_data_port;
     logic [7:0] cur_cmos_idx;
-    logic       is_rtc_ff_reg;
-    assign is_data_port  = (io_addr == 16'h0071) || (io_addr == 16'h0073);
-    assign cur_cmos_idx  = (io_addr == 16'h0073) ? {1'b1, idx_hi_q} : {1'b0, idx_lo_q};
-    assign is_rtc_ff_reg = (cur_cmos_idx <= 8'h0D) || (cur_cmos_idx == 8'h32);
+    logic       is_rtc_ff_reg, is_rtc_time_reg;
+    assign is_data_port    = io_addr[0];
+    assign cur_cmos_idx    = io_addr[1] ? {1'b1, idx_hi_q} : {1'b0, idx_lo_q};
+    assign is_rtc_ff_reg   = (cur_cmos_idx >= 8'h0A) && (cur_cmos_idx <= 8'h0D);
+    assign is_rtc_time_reg = (cur_cmos_idx <= 8'h09) || (cur_cmos_idx == 8'h32);
 
     logic cmos_rd_wait_q;
     logic spd_rd_d1_q;
 
     assign spd_rd_valid = spd_rd_d1_q;
     assign spd_rd_data  = mem_rdata_q;
+
+    // Shared M10K address/data mux for hps_seed & 1-Hz inc FSM
+    logic [7:0] hps_seed_addr, hps_seed_wdata;
+    always_comb begin
+        case (hps_seed_step_q)
+            3'd0: begin hps_seed_addr = 8'h00; hps_seed_wdata = bcd2bin_out; end
+            3'd1: begin hps_seed_addr = 8'h02; hps_seed_wdata = bcd2bin_out; end
+            3'd2: begin hps_seed_addr = 8'h04; hps_seed_wdata = bcd2bin_out; end
+            3'd3: begin hps_seed_addr = 8'h07; hps_seed_wdata = (hps_rtc[31:24] == 8'h00) ? 8'd1 : bcd2bin_out; end
+            3'd4: begin hps_seed_addr = 8'h08; hps_seed_wdata = (hps_rtc[39:32] == 8'h00) ? 8'd1 : bcd2bin_out; end
+            3'd5: begin hps_seed_addr = 8'h09; hps_seed_wdata = bcd2bin_out; end
+            3'd6: begin hps_seed_addr = 8'h06; hps_seed_wdata = {5'd0, hps_rtc[50:48]} + 8'd1; end
+            default: begin hps_seed_addr = 8'h32; hps_seed_wdata = hps_cent20_q ? 8'd20 : 8'd19; end
+        endcase
+    end
+
+    logic [7:0] inc_addr, inc_lim, inc_next;
+    logic       inc_wrap;
+    always_comb begin
+        case (inc_step_q)
+            3'd0:    begin inc_addr = 8'h00; inc_lim = 8'd59; end
+            3'd1:    begin inc_addr = 8'h02; inc_lim = 8'd59; end
+            3'd2:    begin inc_addr = 8'h04; inc_lim = 8'd23; end
+            3'd3:    begin inc_addr = 8'h06; inc_lim = 8'd7;  end
+            3'd4:    begin inc_addr = 8'h07; inc_lim = 8'd31; end
+            3'd5:    begin inc_addr = 8'h08; inc_lim = 8'd12; end
+            3'd6:    begin inc_addr = 8'h09; inc_lim = 8'd99; end
+            default: begin inc_addr = 8'h32; inc_lim = 8'd99; end
+        endcase
+        inc_wrap = (mem_rdata_q >= inc_lim);
+        inc_next = inc_wrap ? ((inc_step_q >= 3'd3 && inc_step_q <= 3'd5) ? 8'd1 : 8'd0) : (mem_rdata_q + 8'd1);
+    end
+
+    wire bg_mem_busy = sweep_act_q || hps_seed_act_q || inc_act_q;
+    wire host_mem_op = !bg_mem_busy && io_valid && io_claim && is_data_port && !is_rtc_ff_reg;
+    wire spd_mem_op  = !sweep_act_q && spd_rd_req && !host_mem_op;
 
     always_comb begin
         mem_addr  = 9'd0;
@@ -244,74 +282,61 @@ module piix4_rtc_spd (
             mem_we    = sweep_wr_ph_q && sweep_do_wr;
             mem_wdata = sweep_wdata;
             io_ready  = 1'b0;
-        end else if (io_valid && io_claim && is_data_port && !is_rtc_ff_reg) begin
-            mem_addr  = {1'b0, cur_cmos_idx};
-            mem_we    = io_we;
-            mem_wdata = io_wdata;
-            io_ready  = io_we ? 1'b1 : cmos_rd_wait_q;
-        end else if (spd_rd_req) begin
+        end else if (spd_mem_op) begin
             mem_addr  = {2'b10, spd_rd_addr};
             mem_we    = 1'b0;
+            if (io_valid && io_claim && is_data_port && !is_rtc_ff_reg) io_ready = 1'b0;
+        end else if (hps_seed_act_q) begin
+            mem_addr  = {1'b0, hps_seed_addr};
+            mem_we    = 1'b1;
+            mem_wdata = hps_seed_wdata;
+            io_ready  = 1'b0;
+        end else if (inc_act_q) begin
+            mem_addr  = (inc_ph_q == 2'd2) ? {1'b0, inc_addr[7:1], 1'b1} : {1'b0, inc_addr};
+            mem_we    = (inc_ph_q == 2'd1) && inc_carry_q;
+            mem_wdata = inc_next;
+            io_ready  = 1'b0;
+        end else if (host_mem_op) begin
+            mem_addr  = {1'b0, cur_cmos_idx};
+            mem_we    = io_we;
+            mem_wdata = is_rtc_time_reg ? wr_val_conv : io_wdata;
+            io_ready  = io_we ? 1'b1 : cmos_rd_wait_q;
         end
     end
 
-    // Single shared read mux -> single bin2bcd instance
-    logic rtc_rd_is_time;
-    always_comb begin
-        bin_in_mux     = 8'h00;
-        rtc_rd_is_time = 1'b1;
-        case (cur_cmos_idx)
-            8'h00: bin_in_mux = reg_sec_q;
-            8'h01: bin_in_mux = reg_sec_alm_q;
-            8'h02: bin_in_mux = reg_min_q;
-            8'h03: bin_in_mux = reg_min_alm_q;
-            8'h04: bin_in_mux = reg_hr_q;
-            8'h05: bin_in_mux = reg_hr_alm_q;
-            8'h06: bin_in_mux = reg_dow_q;
-            8'h07: bin_in_mux = reg_dom_q;
-            8'h08: bin_in_mux = reg_mon_q;
-            8'h09: bin_in_mux = reg_yr_q;
-            8'h32: bin_in_mux = reg_cent_q;
-            default: rtc_rd_is_time = 1'b0;
-        endcase
-    end
-
-    logic       is_data_port_q, is_rtc_ff_reg_q;
+    logic       is_data_port_q, is_rtc_ff_reg_q, is_rtc_time_q;
     logic [7:0] rtc_ff_rdata_comb, rtc_ff_rdata_q;
     logic       rtc_uip;
 
-    // MC146818A Update-In-Progress (UIP): asserts ~2.228 ms (244 us + 1984 us = 2658 pit_ticks)
-    // prior to the 1-Hz rollover when the 32.768 kHz divider is active (DV=010) and SET=0.
+    // MC146818A Update-In-Progress (UIP): asserts ~2.228 ms prior to 1-Hz rollover.
     assign rtc_uip = !reg_stb_q[7] && (reg_sta_q[6:4] == 3'b010) && (sec_div_q >= 21'd1190523);
 
     always_comb begin
-        rtc_ff_rdata_comb = 8'h00;
-        if (rtc_rd_is_time) begin
-            rtc_ff_rdata_comb = reg_stb_q[2] ? bin_in_mux : bin2bcd_out;
-        end else begin
-            case (cur_cmos_idx)
-                8'h0A: rtc_ff_rdata_comb = {rtc_uip, reg_sta_q[6:0]};
-                8'h0B: rtc_ff_rdata_comb = reg_stb_q;
-                8'h0C: rtc_ff_rdata_comb = {rtc_irq, flg_pf_q, flg_af_q, flg_uf_q, 4'h0};
-                8'h0D: rtc_ff_rdata_comb = 8'h80;
-                default: rtc_ff_rdata_comb = 8'h00;
-            endcase
-        end
+        case (cur_cmos_idx[1:0])
+            2'd2:    rtc_ff_rdata_comb = {rtc_uip, reg_sta_q[6:0]};                     // 0x0A
+            2'd3:    rtc_ff_rdata_comb = reg_stb_q;                                      // 0x0B
+            2'd0:    rtc_ff_rdata_comb = {rtc_irq, flg_pf_q, flg_af_q, flg_uf_q, 4'h0}; // 0x0C
+            default: rtc_ff_rdata_comb = 8'h80;                                          // 0x0D
+        endcase
     end
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
             is_data_port_q  <= 1'b0;
             is_rtc_ff_reg_q <= 1'b0;
+            is_rtc_time_q   <= 1'b0;
             rtc_ff_rdata_q  <= 8'hFF;
         end else if (!io_valid) begin
             is_data_port_q  <= is_data_port;
             is_rtc_ff_reg_q <= is_rtc_ff_reg;
+            is_rtc_time_q   <= is_rtc_time_reg;
             rtc_ff_rdata_q  <= rtc_ff_rdata_comb;
         end
     end
 
-    assign io_rdata = !is_data_port_q ? 8'hFF : (is_rtc_ff_reg_q ? rtc_ff_rdata_q : mem_rdata_q);
+    assign io_rdata = !is_data_port_q  ? 8'hFF :
+                      is_rtc_ff_reg_q  ? rtc_ff_rdata_q :
+                      (is_rtc_time_q && !reg_stb_q[2]) ? bin2bcd_out : mem_rdata_q;
 
     // Power-of-2 bit-tap periodic interrupt from Status A RS[3:0] (~1024 Hz at RS=6)
     logic per_tap, per_tap_prev_q, per_pulse;
@@ -331,24 +356,6 @@ module piix4_rtc_spd (
     end
     assign per_pulse = per_tap && !per_tap_prev_q;
 
-    // Single shared 8-bit 1-Hz carry-chain adder/comparator (replaces 8 parallel adders)
-    logic [7:0] inc_cur, inc_lim, inc_next;
-    logic       inc_wrap;
-    always_comb begin
-        case (inc_step_q)
-            3'd0: begin inc_cur = reg_sec_q;  inc_lim = 8'd59; end
-            3'd1: begin inc_cur = reg_min_q;  inc_lim = 8'd59; end
-            3'd2: begin inc_cur = reg_hr_q;   inc_lim = 8'd23; end
-            3'd3: begin inc_cur = reg_dow_q;  inc_lim = 8'd7;  end
-            3'd4: begin inc_cur = reg_dom_q;  inc_lim = 8'd31; end
-            3'd5: begin inc_cur = reg_mon_q;  inc_lim = 8'd12; end
-            3'd6: begin inc_cur = reg_yr_q;   inc_lim = 8'd99; end
-            default: begin inc_cur = reg_cent_q; inc_lim = 8'd99; end
-        endcase
-        inc_wrap = (inc_cur >= inc_lim);
-        inc_next = inc_wrap ? ((inc_step_q >= 3'd3 && inc_step_q <= 3'd5) ? 8'd1 : 8'd0) : (inc_cur + 8'd1);
-    end
-
     always_ff @(posedge clk_cpu) begin
         if (por_rst) begin
             por_swept_q    <= 1'b0;
@@ -367,18 +374,6 @@ module piix4_rtc_spd (
             idx_hi_q        <= 7'd0;
             nmi_mask_q      <= 1'b1;
 
-            reg_sec_q       <= 8'd0;
-            reg_sec_alm_q   <= 8'd0;
-            reg_min_q       <= 8'd0;
-            reg_min_alm_q   <= 8'd0;
-            reg_hr_q        <= 8'd12;
-            reg_hr_alm_q    <= 8'd0;
-            reg_dow_q       <= 8'd1;
-            reg_dom_q       <= 8'd15;
-            reg_mon_q       <= 8'd6;
-            reg_yr_q        <= 8'd97;
-            reg_cent_q      <= 8'd19;
-
             reg_sta_q       <= 8'h26;
             reg_stb_q       <= 8'h02;
             flg_pf_q        <= 1'b0;
@@ -389,11 +384,16 @@ module piix4_rtc_spd (
             hps_seeded_q    <= 1'b0;
             hps_seed_act_q  <= 1'b0;
             hps_seed_step_q <= 3'd0;
+            hps_cent20_q    <= 1'b0;
             sec_div_q       <= 21'd0;
             per_div_q       <= 16'd0;
             per_tap_prev_q  <= 1'b0;
             inc_step_q      <= 3'd0;
+            inc_ph_q        <= 2'd0;
             inc_act_q       <= 1'b0;
+            inc_carry_q     <= 1'b0;
+            alm_match_q     <= 1'b0;
+            inc_old_q       <= 8'd0;
             cmos_rd_wait_q  <= 1'b0;
             spd_rd_d1_q     <= 1'b0;
         end else begin
@@ -419,59 +419,62 @@ module piix4_rtc_spd (
                 end
             end
 
-            spd_rd_d1_q <= !sweep_act_q && spd_rd_req && !(io_valid && io_claim && is_data_port && !is_rtc_ff_reg);
-            if (!sweep_act_q && io_valid && io_claim && is_data_port && !is_rtc_ff_reg && !io_we) begin
+            spd_rd_d1_q <= spd_mem_op;
+            if (host_mem_op && !io_we) begin
                 cmos_rd_wait_q <= ~cmos_rd_wait_q;
             end else begin
                 cmos_rd_wait_q <= 1'b0;
             end
 
-            // Sequential 6-cycle hps_rtc seeding sharing the single bcd2bin converter
-            if (hps_seed_act_q) begin
-                case (hps_seed_step_q)
-                    3'd0: reg_sec_q <= bcd2bin_out;
-                    3'd1: reg_min_q <= bcd2bin_out;
-                    3'd2: reg_hr_q  <= bcd2bin_out;
-                    3'd3: reg_dom_q <= (hps_rtc[31:24] == 8'h00) ? 8'd1 : bcd2bin_out;
-                    3'd4: reg_mon_q <= (hps_rtc[39:32] == 8'h00) ? 8'd1 : bcd2bin_out;
-                    3'd5: begin
-                        reg_yr_q   <= bcd2bin_out;
-                        reg_dow_q  <= {5'd0, hps_rtc[50:48]} + 8'd1;
-                        reg_cent_q <= (bcd2bin_out >= 8'd90) ? 8'd19 : 8'd20;
-                    end
-                    default: ;
-                endcase
-                if (hps_seed_step_q == 3'd5) begin
-                    hps_seed_act_q <= 1'b0;
-                end else begin
-                    hps_seed_step_q <= hps_seed_step_q + 3'd1;
+            // Sequential 8-cycle hps_rtc seeding directly into mem_512
+            if (!sweep_act_q && !spd_mem_op) begin
+                if (hps_seed_act_q) begin
+                    if (hps_seed_step_q == 3'd5) hps_cent20_q <= (bcd2bin_out < 8'd90);
+                    if (hps_seed_step_q == 3'd7) hps_seed_act_q <= 1'b0;
+                    else                         hps_seed_step_q <= hps_seed_step_q + 3'd1;
+                end else if (!inc_act_q && ((hps_rtc[64] != hps_rtc_tog_q) || (!hps_seeded_q && (hps_rtc[47:0] != 48'd0)))) begin
+                    hps_rtc_tog_q   <= hps_rtc[64];
+                    hps_seeded_q    <= 1'b1;
+                    hps_seed_act_q  <= 1'b1;
+                    hps_seed_step_q <= 3'd0;
                 end
-            end else if ((hps_rtc[64] != hps_rtc_tog_q) || (!hps_seeded_q && (hps_rtc[47:0] != 48'd0))) begin
-                hps_rtc_tog_q   <= hps_rtc[64];
-                hps_seeded_q    <= 1'b1;
-                hps_seed_act_q  <= 1'b1;
-                hps_seed_step_q <= 3'd0;
             end
 
-            // Sequential 1-Hz carry chain (runs at most 8 cycles per second)
-            if (inc_act_q) begin
-                case (inc_step_q)
-                    3'd0: reg_sec_q  <= inc_next;
-                    3'd1: reg_min_q  <= inc_next;
-                    3'd2: reg_hr_q   <= inc_next;
-                    3'd3: reg_dow_q  <= inc_next;
-                    3'd4: reg_dom_q  <= inc_next;
-                    3'd5: reg_mon_q  <= inc_next;
-                    3'd6: reg_yr_q   <= inc_next;
-                    default: reg_cent_q <= inc_next;
+            // Sequential 1-Hz carry chain & alarm check directly in mem_512
+            if (!sweep_act_q && !spd_mem_op && !hps_seed_act_q && inc_act_q) begin
+                case (inc_ph_q)
+                    2'd0: inc_ph_q <= 2'd1;
+                    2'd1: begin
+                        if (inc_step_q <= 3'd2) begin
+                            inc_old_q   <= mem_rdata_q;
+                            inc_carry_q <= inc_carry_q && inc_wrap;
+                            inc_ph_q    <= 2'd2;
+                        end else begin
+                            inc_ph_q <= 2'd0;
+                            if (inc_step_q == 3'd3) begin
+                                inc_step_q <= 3'd4;
+                            end else if (inc_wrap && (inc_step_q < 3'd7)) begin
+                                inc_step_q <= inc_step_q + 3'd1;
+                            end else begin
+                                inc_act_q <= 1'b0;
+                            end
+                        end
+                    end
+                    2'd2: inc_ph_q <= 2'd3;
+                    default: begin
+                        logic eq_now;
+                        eq_now   = alm_match_q && (inc_old_q == mem_rdata_q);
+                        inc_ph_q <= 2'd0;
+                        alm_match_q <= eq_now;
+                        if (inc_step_q == 3'd2) begin
+                            if (eq_now) flg_af_q <= 1'b1;
+                            if (inc_carry_q) inc_step_q <= 3'd3;
+                            else             inc_act_q  <= 1'b0;
+                        end else begin
+                            inc_step_q <= inc_step_q + 3'd1;
+                        end
+                    end
                 endcase
-                if (inc_step_q == 3'd3) begin
-                    inc_step_q <= 3'd4;
-                end else if (inc_wrap && (inc_step_q < 3'd7)) begin
-                    inc_step_q <= inc_step_q + 3'd1;
-                end else begin
-                    inc_act_q <= 1'b0;
-                end
             end
 
             // 1 Hz & periodic ticks
@@ -483,12 +486,12 @@ module piix4_rtc_spd (
                 if (sec_div_q == 21'd1193181) begin
                     sec_div_q <= 21'd0;
                     if (!reg_stb_q[7]) begin
-                        flg_uf_q   <= 1'b1;
-                        inc_act_q  <= 1'b1;
-                        inc_step_q <= 3'd0;
-                        if ((reg_sec_q == reg_sec_alm_q) && (reg_min_q == reg_min_alm_q) && (reg_hr_q == reg_hr_alm_q)) begin
-                            flg_af_q <= 1'b1;
-                        end
+                        flg_uf_q    <= 1'b1;
+                        inc_act_q   <= 1'b1;
+                        inc_step_q  <= 3'd0;
+                        inc_ph_q    <= 2'd0;
+                        inc_carry_q <= 1'b1;
+                        alm_match_q <= 1'b1;
                     end
                 end else begin
                     sec_div_q <= sec_div_q + 21'd1;
@@ -496,7 +499,7 @@ module piix4_rtc_spd (
             end
 
             // Host I/O register updates
-            if (!sweep_act_q && io_valid && io_claim) begin
+            if (!bg_mem_busy && io_valid && io_claim) begin
                 if (io_we) begin
                     if (io_addr == 16'h0070) begin
                         idx_lo_q   <= io_wdata[6:0];
@@ -504,22 +507,8 @@ module piix4_rtc_spd (
                     end else if (io_addr == 16'h0072) begin
                         idx_hi_q   <= io_wdata[6:0];
                     end else if (is_data_port && is_rtc_ff_reg) begin
-                        case (cur_cmos_idx)
-                            8'h00: reg_sec_q     <= wr_val_conv;
-                            8'h01: reg_sec_alm_q <= wr_val_conv;
-                            8'h02: reg_min_q     <= wr_val_conv;
-                            8'h03: reg_min_alm_q <= wr_val_conv;
-                            8'h04: reg_hr_q      <= wr_val_conv;
-                            8'h05: reg_hr_alm_q  <= wr_val_conv;
-                            8'h06: reg_dow_q     <= wr_val_conv;
-                            8'h07: reg_dom_q     <= wr_val_conv;
-                            8'h08: reg_mon_q     <= wr_val_conv;
-                            8'h09: reg_yr_q      <= wr_val_conv;
-                            8'h0A: reg_sta_q     <= {1'b0, io_wdata[6:0]};
-                            8'h0B: reg_stb_q     <= io_wdata;
-                            8'h32: reg_cent_q    <= wr_val_conv;
-                            default: ;
-                        endcase
+                        if (cur_cmos_idx == 8'h0A)      reg_sta_q <= {1'b0, io_wdata[6:0]};
+                        else if (cur_cmos_idx == 8'h0B) reg_stb_q <= io_wdata;
                     end
                 end else if (is_data_port && (cur_cmos_idx == 8'h0C)) begin
                     flg_pf_q <= 1'b0;

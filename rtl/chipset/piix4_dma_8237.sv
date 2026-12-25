@@ -39,12 +39,13 @@ module piix4_dma_8237
     input  logic [31:0] mem_rdata
 );
 
-    // Single-port synchronous MLAB (64 x 16):
+    // Single-port synchronous M10K (64 x 16):
     //   [0..7]   cur_addr[ch]
     //   [8..15]  base_addr[ch]
     //   [16..23] cur_cnt[ch]
     //   [24..31] base_cnt[ch]
     //   [32..39] {hi_page[ch], page[ch]}
+    //   [40..47] {12'd0, mode[ch][5:2]}
     (* ramstyle = "M10K" *) logic [15:0] reg_ram [0:63];
     logic [5:0]  ram_addr;
     logic        ram_we;
@@ -60,7 +61,7 @@ module piix4_dma_8237
     logic [5:0]  sweep_idx_q;
 
     // Compact control FFs
-    logic [7:0]  mode_q      [0:7];
+    logic [3:0]  act_mode_q;
     logic [1:0]  ctl_dis_q;
     logic [3:0]  mask_q      [0:1];
     logic [3:0]  sw_req_q    [0:1];
@@ -81,24 +82,24 @@ module piix4_dma_8237
     endfunction
 
     logic sel_dma1, sel_dma2, sel_page, sel_hipage;
-    assign sel_dma1   = (io_addr <= 16'h000F);
-    assign sel_dma2   = (io_addr >= 16'h00C0) && (io_addr <= 16'h00DF);
-    assign sel_page   = (io_addr >= 16'h0081) && (io_addr <= 16'h008F);
-    assign sel_hipage = (io_addr >= 16'h0480) && (io_addr <= 16'h048F);
+    assign sel_dma1   = (io_addr[15:4] == 12'h000);
+    assign sel_dma2   = (io_addr[15:5] == 11'h006);
+    assign sel_page   = (io_addr[15:4] == 12'h008) && (|io_addr[3:0]);
+    assign sel_hipage = (io_addr[15:4] == 12'h048);
     assign io_claim   = sel_dma1 | sel_dma2 | sel_page | sel_hipage;
 
     logic [3:0] dma_reg;
     logic       dma_ctl;
     logic [2:0] pg_ch, io_ch;
-    logic       io_needs_ram;
+    logic       io_needs_ram, is_mode_wr;
     assign dma_ctl      = sel_dma2;
     assign dma_reg      = sel_dma2 ? io_addr[4:1] : io_addr[3:0];
     assign pg_ch        = page_port_to_ch(io_addr[3:0]);
     assign io_ch        = (sel_page || sel_hipage) ? pg_ch : {dma_ctl, dma_reg[2:1]};
+    assign is_mode_wr   = (sel_dma1 || sel_dma2) && (dma_reg == 4'hB) && io_we;
     assign io_needs_ram = ((sel_dma1 || sel_dma2) && !dma_reg[3]) || sel_page || sel_hipage;
 
-    // Unified DMA + MLAB RMW FSM
-    (* syn_encoding = "user" *)
+    // Unified DMA + M10K RMW FSM
     typedef enum logic [4:0] {
         D_IDLE      = 5'd0,
         D_IO_RD     = 5'd1,
@@ -189,7 +190,7 @@ module piix4_dma_8237
             io_ready = 1'b0;
         end else if (io_valid && io_claim && io_needs_ram) begin
             if (fsm_q == D_IDLE) begin
-                io_ready = 1'b0; // Initiate MLAB read/RMW
+                io_ready = 1'b0; // Initiate M10K read/RMW
             end else if (fsm_q == D_IO_RD) begin
                 io_ready = !io_we;
             end else if (fsm_q == D_IO_WR1) begin
@@ -208,8 +209,9 @@ module piix4_dma_8237
         end
     end
 
-    // Single-port MLAB port mux (strictly read OR write per cycle)
-    logic [5:0] io_ram_cur_addr, io_ram_base_addr;
+    // Single-port M10K port mux (strictly read OR write per cycle)
+    logic [5:0]  io_ram_cur_addr, io_ram_base_addr;
+    logic [15:0] st_step_val;
     always_comb begin
         if (sel_page || sel_hipage) begin
             io_ram_cur_addr  = {3'd4, io_ch};
@@ -221,6 +223,9 @@ module piix4_dma_8237
             io_ram_cur_addr  = {3'd2, io_ch}; // cur_cnt
             io_ram_base_addr = {3'd3, io_ch}; // base_cnt
         end
+        st_step_val = (fsm_q == D_ST_WR_CA)
+            ? (act_addr_q + (act_mode_q[3] ? 16'hFFFF : 16'h0001))
+            : (act_cnt_q  + 16'hFFFF);
     end
 
     always_comb begin
@@ -235,8 +240,15 @@ module piix4_dma_8237
         end else begin
             case (fsm_q)
                 D_IDLE: begin
-                    if (io_valid && io_claim && io_needs_ram) ram_addr = io_ram_cur_addr;
-                    else if (any_req)                         ram_addr = {3'd0, pick_ch}; // cur_addr
+                    if (io_valid && io_claim && io_needs_ram) begin
+                        ram_addr = io_ram_cur_addr;
+                    end else if (io_valid && io_claim && is_mode_wr) begin
+                        ram_addr  = {3'd5, dma_ctl, io_wdata[1:0]};
+                        ram_we    = 1'b1;
+                        ram_wdata = {12'd0, io_wdata[5:2]};
+                    end else if (any_req) begin
+                        ram_addr = {3'd0, pick_ch}; // cur_addr
+                    end
                 end
                 D_IO_WR1: begin
                     ram_addr  = io_ram_cur_addr;
@@ -250,21 +262,20 @@ module piix4_dma_8237
                 end
                 D_LD_ADDR: ram_addr = {3'd2, act_ch_q}; // read cur_cnt
                 D_LD_CNT:  ram_addr = {3'd4, act_ch_q}; // read {hi_page, page}
+                D_LD_PAGE: ram_addr = {3'd5, act_ch_q}; // read mode[5:2]
                 D_MEM_WR,
                 D_MEM_RD:  if (io_valid && io_claim && io_needs_ram) ram_addr = io_ram_cur_addr;
                 D_ST_RD_BA: ram_addr = {3'd1, act_ch_q}; // read base_addr for auto-init
                 D_ST_WR_CA: begin
                     ram_addr  = {3'd0, act_ch_q};
                     ram_we    = 1'b1;
-                    ram_wdata = act_tc_q ? (mode_q[act_ch_q][4] ? ram_rdata_q : act_addr_q)
-                                         : (act_addr_q + (mode_q[act_ch_q][5] ? 16'hFFFF : 16'h0001));
+                    ram_wdata = act_tc_q ? (act_mode_q[2] ? ram_rdata_q : act_addr_q) : st_step_val;
                 end
                 D_ST_RD_BC: ram_addr = {3'd3, act_ch_q}; // read base_cnt for auto-init
                 D_ST_WR_CC: begin
                     ram_addr  = {3'd2, act_ch_q};
                     ram_we    = 1'b1;
-                    ram_wdata = act_tc_q ? (mode_q[act_ch_q][4] ? ram_rdata_q : 16'hFFFF)
-                                         : (act_cnt_q - 16'd1);
+                    ram_wdata = act_tc_q ? (act_mode_q[2] ? ram_rdata_q : 16'hFFFF) : st_step_val;
                 end
                 default: ;
             endcase
@@ -314,7 +325,7 @@ module piix4_dma_8237
         if (rst) begin
             sweep_q     <= 1'b1;
             sweep_idx_q <= 6'd0;
-            for (int c = 0; c < 8; c = c + 1) mode_q[c] <= (c == 4) ? 8'hC0 : 8'h00;
+            act_mode_q  <= 4'd0;
             ctl_dis_q   <= 2'b00;
             mask_q[0]   <= 4'hF;
             mask_q[1]   <= 4'hE;
@@ -365,7 +376,6 @@ module piix4_dma_8237
                                 4'h8: ctl_dis_q[dma_ctl] <= io_wdata[2];
                                 4'h9: sw_req_q[dma_ctl][io_wdata[1:0]] <= io_wdata[2];
                                 4'hA: mask_q[dma_ctl][io_wdata[1:0]] <= io_wdata[2];
-                                4'hB: mode_q[{dma_ctl, io_wdata[1:0]}] <= io_wdata;
                                 4'hC: ff_q[dma_ctl] <= 1'b0;
                                 4'hD: begin
                                     ctl_dis_q[dma_ctl] <= 1'b0; tc_sts_q[dma_ctl] <= 4'h0;
@@ -428,7 +438,8 @@ module piix4_dma_8237
                 end
 
                 D_LD_DONE: begin
-                    case (mode_q[act_ch_q][3:2])
+                    act_mode_q <= ram_rdata_q[3:0];
+                    case (ram_rdata_q[1:0])
                         2'b01: fsm_q <= D_IOR;
                         2'b10: fsm_q <= D_MEM_RD;
                         default: fsm_q <= D_ST_RD_BA;
@@ -463,7 +474,7 @@ module piix4_dma_8237
                     if (act_tc_q) begin
                         tc_sts_q[act_ch_q[2]][act_ch_q[1:0]] <= 1'b1;
                         sw_req_q[act_ch_q[2]][act_ch_q[1:0]] <= 1'b0;
-                        if (!mode_q[act_ch_q][4]) mask_q[act_ch_q[2]][act_ch_q[1:0]] <= 1'b1;
+                        if (!act_mode_q[2]) mask_q[act_ch_q[2]][act_ch_q[1:0]] <= 1'b1;
                     end
                     fsm_q <= D_IDLE;
                 end

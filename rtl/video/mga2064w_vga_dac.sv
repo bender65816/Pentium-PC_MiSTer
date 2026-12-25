@@ -173,10 +173,12 @@ module mga2064w_vga_dac
     logic [1:0] gr04_q;
     logic [3:0] gr05_q; // {bit4: host_oe, bit3: rmode, bit1:0: wmode}
     logic [7:0] gr08_q;
-    logic [3:0] ar10_q; // {bit7: p54s, bit6: 8bit, bit3: blink, bit2: line_gfx}
+    logic [4:0] ar10_q; // {bit7: p54s, bit6: 8bit, bit5: ppm, bit3: blink, bit2: line_gfx}
+    logic [3:0] ar13_q;
     logic [3:0] ar14_q;
 
     logic [7:0] cr00_q, cr01_q, cr04_q, cr06_q, cr07_q;
+    logic [6:0] cr08_q;
     logic [4:0] cr05_q, cr0b_q;
     logic [5:0] cr0a_q;
     logic [7:0] cr09_q, cr0c_q, cr0d_q, cr0e_q, cr0f_q;
@@ -434,7 +436,8 @@ module mga2064w_vga_dac
             gr06_q         <= 4'hE;
             gr07_q         <= 4'hF;
             gr08_q         <= 8'hFF;
-            ar10_q         <= 4'b0011;
+            ar10_q         <= 5'b00011;
+            ar13_q         <= 4'h8;
             ar14_q         <= 4'h0;
 
             cr00_q         <= 8'd95;
@@ -443,6 +446,7 @@ module mga2064w_vga_dac
             cr05_q         <= 5'h12;
             cr06_q         <= 8'hBF;
             cr07_q         <= 8'h1F;
+            cr08_q         <= 7'h00;
             cr09_q         <= 8'h4F;
             cr0a_q         <= 6'h0D;
             cr0b_q         <= 5'h0E;
@@ -731,7 +735,8 @@ module mga2064w_vga_dac
                                     attr_ff_q  <= 1'b1;
                                 end else begin
                                     attr_ff_q <= 1'b0;
-                                    if (attr_idx_q == 5'h10)      ar10_q <= {vga_io_wdata[7:6], vga_io_wdata[3:2]};
+                                    if (attr_idx_q == 5'h10)      ar10_q <= {vga_io_wdata[7:5], vga_io_wdata[3:2]};
+                                    else if (attr_idx_q == 5'h13) ar13_q <= vga_io_wdata[3:0];
                                     else if (attr_idx_q == 5'h14) ar14_q <= vga_io_wdata[3:0];
                                 end
                             end
@@ -771,6 +776,7 @@ module mga2064w_vga_dac
                                         5'h05: cr05_q <= vga_io_wdata[4:0];
                                         5'h06: cr06_q <= vga_io_wdata;
                                         5'h07: cr07_q <= cr11_q[4] ? {cr07_q[7:5], vga_io_wdata[4], cr07_q[3:0]} : vga_io_wdata;
+                                        5'h08: cr08_q <= vga_io_wdata[6:0];
                                         5'h09: cr09_q <= vga_io_wdata;
                                         5'h0A: cr0a_q <= vga_io_wdata[5:0];
                                         5'h0B: cr0b_q <= vga_io_wdata[4:0];
@@ -1094,15 +1100,19 @@ module mga2064w_vga_dac
         scan_cfg.direct_color  = ~xtruecolor_q[5];
         scan_cfg.screen_off    = sr01_q[1];
         scan_cfg.dot8_mode     = sr01_q[0];
-        scan_cfg.line_gfx_en   = ar10_q[0];
-        scan_cfg.blink_en      = ar10_q[1];
-        scan_cfg.char_max_scan = cr09_q[4:0];
+        scan_cfg.line_gfx_en     = ar10_q[0];
+        scan_cfg.blink_en        = ar10_q[1];
+        scan_cfg.ppm_en          = ar10_q[2];
+        scan_cfg.char_max_scan   = cr09_q[4:0];
+        scan_cfg.preset_row_scan = cr08_q[4:0];
+        scan_cfg.byte_pan        = cr08_q[6:5];
+        scan_cfg.pel_pan         = ar13_q;
 
         is_24bpp = (xtruecolor_q[3:0] == 4'h7) || xmux_is24_q ||
                    (crtcext3_q[2:0] == 3'd2)   || (crtcext3_q[2:0] == 3'd5);
         if (!crtcext3_q[3]) begin
             if (!gr06_q[0])      scan_cfg.scan_fmt = SCAN_VGA_TEXT;
-            else if (ar10_q[2])  scan_cfg.scan_fmt = SCAN_VGA_256;
+            else if (ar10_q[3])  scan_cfg.scan_fmt = SCAN_VGA_256;
             else                 scan_cfg.scan_fmt = SCAN_VGA_PLANAR;
         end else if (xtruecolor_q[6]) begin
             scan_cfg.scan_fmt = SCAN_MGA_8;
@@ -1125,8 +1135,11 @@ module mga2064w_vga_dac
         if (hse_delta == 5'd0) hse_delta = 5'd8;
         hse_c     = hss_c + {4'd0, hse_delta};
 
-        scan_cfg.double_horiz = (!crtcext3_q[3]) && gr06_q[0] && ar10_q[2] && (cr01_q >= 8'd64);
-        scan_cfg.double_scan  = (!crtcext3_q[3]) && (cr09_q[7] || (gr06_q[0] && (cr09_q[4:0] == 5'd1)));
+        scan_cfg.h_chars       = hdisp_c;
+        scan_cfg.vga_wrap_mode = (crtcext3_q[3] || (crtcext0_q[3:0] != 4'd0)) ? 2'b00
+                                 : ((vm_is_chain4 || vm_is_text_oe) ? 2'b11 : 2'b01);
+        scan_cfg.double_horiz  = (!crtcext3_q[3]) && gr06_q[0] && ar10_q[3] && (cr01_q >= 8'd64);
+        scan_cfg.double_scan   = (!crtcext3_q[3]) && cr09_q[7];
 
         scan_cfg.h_total      = {htot_c,  3'b000} + (is_9dot ? {3'd0, htot_c}  : 12'd0);
         scan_cfg.h_disp       = {hdisp_c, 3'b000} + (is_9dot ? {3'd0, hdisp_c} : 12'd0);
@@ -1170,7 +1183,7 @@ module mga2064w_vga_dac
         scan_cfg.cur_x     = cur_x_q;
         scan_cfg.cur_y     = cur_y_q;
         scan_cfg.color_sel = ar14_q;
-        scan_cfg.pal_p54s  = ar10_q[3];
+        scan_cfg.pal_p54s  = ar10_q[4];
     end
 
 endmodule

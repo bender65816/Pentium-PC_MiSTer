@@ -469,7 +469,8 @@ public:
     // Capture one complete clean video frame (waits for VSync start, then full frame)
     void capture_frame(FrameBuf& fb, int w, int h, bool vs_active_low = true) {
         fb.clear(w, h);
-        bool done = false, in_frame = false, prev_vs = false, prev_de = false;
+        bool init_vs = vs_active_low ? (dut.vga_vs == 0) : (dut.vga_vs != 0);
+        bool done = false, in_frame = false, prev_vs = init_vs, prev_de = false;
         int cx = 0, cy = 0;
         // First wait until one VSync finishes so fetcher resets cleanly for the new mode
         bool seen_first_vs = false;
@@ -1582,6 +1583,294 @@ public:
 
         check(scan_burst_cnt > 0, "Dual-line DDR3 burst scanout emitted burstcnt>=8 bursts");
     }
+
+    // -------------------------------------------------------------------------
+    // Test 9: VGA Mode-X 1-Pixel Smooth Scroll (AR13 + start_addr[0]),
+    //         Line Compare + AR10[5] PPM Split-Screen, CR09/CR08 Multi-Scan &
+    //         Preset Row Scan, 16-Bit MA[15:0] Wraparound, Planar & 9-Dot Text Pan
+    // -------------------------------------------------------------------------
+    void test_vga_scroll_split_preset_wrap() {
+        printf("--- Test 9: VGA Mode-X 1px Scroll, Line Compare/PPM, CR08/CR09 & 16b MA Wrap ---\n");
+        std::fill(wram.begin(), wram.begin() + 65536, 0);
+
+        // 8-bit identity R=idx, G=255-idx, B=(idx*5)&0xFF DAC LUT
+        vga_ext_w(0x00, 0x00);
+        vga_ext_w(0x01, 0x00);
+        vga_ext_w(0x02, 0x00);
+        vga_ext_w(0x03, 0x00); // Legacy VGA mode
+        dac_xw(0x06, 0x00);    // HW cursor off
+        dac_xw(0x1E, 0x08);    // 8-bit DAC
+        dac_w(0x02, 0xFF);
+        dac_w(0x00, 0);
+        for (int i = 0; i < 256; ++i) {
+            dac_w(0x01, static_cast<uint8_t>(i));
+            dac_w(0x01, static_cast<uint8_t>(255 - i));
+            dac_w(0x01, static_cast<uint8_t>((i * 5) & 0xFF));
+        }
+
+        // 108 MHz pixel clock for fast Verilator frame capture
+        isa_out8(0x3C2, 0x6B);
+        dac_xw(0x2C, 0x00); dac_xw(0x2D, 55); dac_xw(0x2D, 46); dac_xw(0x2D, 1);
+        for (int i = 0; i < 40; ++i) step_cpu();
+
+        // ---------------------------------------------------------------------
+        // A) 320x24 Mode-X (h_disp=640 with double_horiz=1, virtual width 704 = 176 dwords/row)
+        //    1-pixel smooth scrolling across 10 consecutive steps (page-flipping +88 dwords!)
+        // ---------------------------------------------------------------------
+        vga_seq_w(0x01, 0x01); // 8-dot, screen ON
+        vga_seq_w(0x04, 0x06); // Unchained Mode-X
+        vga_gc_w(0x05, 0x40);
+        vga_gc_w(0x06, 0x05);  // Graphics, A0000 64 KB
+        vga_gc_w(0x08, 0xFF);
+        vga_attr_w(0x10, 0x41);// 256-color graphics, PPM=0
+        vga_attr_w(0x13, 0x00);// AR13 = 0
+        vga_attr_w(0x14, 0x00);
+
+        vga_crtc_w(0x11, 0x00);
+        vga_crtc_w(0x00, 83);  // HTotal = 88*8 = 704 dot clocks
+        vga_crtc_w(0x01, 79);  // HDisp  = 80*8 = 640 dot clocks (320 Mode-X logical pixels, double_horiz=1)
+        vga_crtc_w(0x04, 81);
+        vga_crtc_w(0x05, 84 & 0x1F);
+        vga_crtc_w(0x06, 34 - 2); // VTotal = 34
+        vga_crtc_w(0x07, 0x10);   // LC[8] = 1 -> Line Compare = 0x1FF (disabled)
+        vga_crtc_w(0x08, 0x00);   // Preset Row Scan = 0, Byte Pan = 0
+        vga_crtc_w(0x09, 0x00);   // 1 scanline/row
+        vga_crtc_w(0x0C, 0x00);
+        vga_crtc_w(0x0D, 0x00);
+        vga_crtc_w(0x10, 26);     // VSync start = 26
+        vga_crtc_w(0x11, 28 & 0x0F); // VSync end = 28
+        vga_crtc_w(0x12, 23);     // VDisp = 24
+        vga_crtc_w(0x13, 88);     // Pitch = 88 words = 176 planar bytes = 704 Mode-X pixels!
+        vga_crtc_w(0x14, 0x00);   // DWord off
+        vga_crtc_w(0x17, 0xE3);   // Byte mode on
+        vga_crtc_w(0x18, 0xFF);
+
+        auto modex_pixel_fn = [](int vx, int vy) -> uint8_t {
+            return static_cast<uint8_t>(((vx * 3 + vy * 17 + 0x29) & 0xFE) | 1);
+        };
+        auto put_modex_px = [&](uint32_t base_ma, int pitch_ma, int vx, int vy, uint8_t col) {
+            uint32_t pln = (base_ma + static_cast<uint32_t>(vy * pitch_ma + (vx >> 2))) & 0xFFFFu;
+            int plane = vx & 3;
+            uint64_t& qw = wram[pln >> 1];
+            int sh = ((pln & 1u) ? 32 : 0) + plane * 8;
+            qw = (qw & ~(0xFFull << sh)) | (static_cast<uint64_t>(col) << sh);
+        };
+
+        // Populate both dual-page halves (page 0 at +0, page 1 at +88 dwords = +352 px) for rows 2..25
+        for (int vy = 0; vy < 24; ++vy) {
+            for (int vx = 0; vx < 352; ++vx) {
+                uint8_t c = modex_pixel_fn(vx, vy);
+                put_modex_px(2 * 176,     176, vx, vy, c);
+                put_modex_px(2 * 176 + 88, 176, vx, vy, c);
+            }
+        }
+        // Populate split-screen stationary HUD at MA = 0x0000 (rows 0..1)
+        for (int vy = 0; vy < 8; ++vy) {
+            for (int vx = 0; vx < 352; ++vx) {
+                uint8_t hud = static_cast<uint8_t>((0x80 + ((vx * 7 + vy * 13) & 0x7E)) & 0xFF);
+                if (vy < 2 || vy >= 2) {
+                    // Only rows 0..1 are unused by top window (top starts at row 2 = MA 352)
+                    if (vy < 2) put_modex_px(0, 176, vx, vy, hud);
+                }
+            }
+        }
+
+        FrameBuf fb;
+        bool all_scroll_ok = true;
+        for (int scrl = 0; scrl < 10; ++scrl) {
+            int page = scrl & 1;
+            uint16_t start_ma = static_cast<uint16_t>(2 * 176 + (scrl >> 2) + page * 88);
+            uint8_t  ar13_val = static_cast<uint8_t>((scrl & 3) * 2);
+            vga_crtc_w(0x0D, static_cast<uint8_t>(start_ma & 0xFF));
+            vga_crtc_w(0x0C, static_cast<uint8_t>((start_ma >> 8) & 0xFF));
+            vga_attr_w(0x13, ar13_val);
+
+            capture_frame(fb, 640, 24, false); // MISC=0x6B: VSync polarity bit7=0 -> active-high vs
+            // Check left edge (lx=0), middle (lx=157), and rightmost panned edge (lx=319 -> +1 extra qword!)
+            const int test_lx[4] = {0, 1, 157, 319};
+            for (int lx : test_lx) {
+                uint8_t r0, g0, b0, r1, g1, b1;
+                fb.get(lx * 2,     5, r0, g0, b0);
+                fb.get(lx * 2 + 1, 5, r1, g1, b1);
+                uint8_t exp = modex_pixel_fn(lx + scrl, 5);
+                if (r0 != exp || r1 != exp || g0 != static_cast<uint8_t>(255 - exp)) {
+                    all_scroll_ok = false;
+                }
+            }
+        }
+        check(all_scroll_ok, "Mode-X 1-pixel smooth scroll (AR13=0,2,4,6 + start_addr[0] + extra qword) exact across 0..9 px");
+
+        // ---------------------------------------------------------------------
+        // B) Line Compare Split-Screen + AR10[5] PPM=1 vs PPM=0 + CR08[6:5] Byte Panning
+        // ---------------------------------------------------------------------
+        // Top window starts at row 2 + scrl=7 (start_addr[0]=1, AR13=6) + CR08 byte_pan=1 (+4 px) -> total +11 px pan!
+        // Split at scanline 15 (scanlines 0..15 = top scrolled +11 px; scanlines 16..23 = MA 0x0000!)
+        for (int vy = 0; vy < 8; ++vy) {
+            for (int vx = 0; vx < 352; ++vx) {
+                uint8_t hud = static_cast<uint8_t>(0x80 | ((vx * 5 + vy * 11) & 0x7F));
+                put_modex_px(0, 176, vx, vy, hud);
+            }
+        }
+        for (int vy = 0; vy < 24; ++vy) {
+            for (int vx = 0; vx < 352; ++vx) {
+                put_modex_px(10 * 176, 176, vx, vy, modex_pixel_fn(vx, vy));
+            }
+        }
+        uint16_t split_top_ma = static_cast<uint16_t>(10 * 176 + 1); // start_addr[0] = 1 (+4 px)
+        vga_crtc_w(0x0C, static_cast<uint8_t>(split_top_ma >> 8));
+        vga_crtc_w(0x0D, static_cast<uint8_t>(split_top_ma & 0xFF));
+        vga_crtc_w(0x08, 0x20); // CR08[6:5] = 1 (+1 MA byte pan = +4 px), PRS = 0
+        vga_attr_w(0x13, 0x06); // AR13 = 6 (+3 px) -> total top pan = 4 + 4 + 3 = 11 px!
+        vga_crtc_w(0x07, 0x00); // LC[8] = 0
+        vga_crtc_w(0x18, 15);   // Line Compare = 15 (scanlines 0..15 top, 16..23 split!)
+        vga_attr_w(0x10, 0x61); // AR10[5] PPM = 1 (suppress byte pan & pel pan after Line Compare!)
+
+        capture_frame(fb, 640, 24, false);
+        uint8_t tr, tg, tb, sr0, sg0, sb0, sr1, sg1, sb1;
+        fb.get(10 * 2, 15, tr, tg, tb); // Last line before split (y=15): pan = +11 px
+        uint8_t exp_top = modex_pixel_fn(10 + 11, 15);
+        check(tr == exp_top, "Line Compare scanline 15 (top window) panned +11 px (start_addr[0] + CR08 byte_pan + AR13)");
+
+        fb.get(0,       16, sr0, sg0, sb0); // First line after split (y=16): MA=0, pan=0 (PPM=1)
+        fb.get(319 * 2, 23, sr1, sg1, sb1); // Bottom-right of split (y=23, lx=319)
+        uint8_t exp_s0 = static_cast<uint8_t>(0x80 | ((0 * 5 + 0 * 11) & 0x7F));
+        uint8_t exp_s1 = static_cast<uint8_t>(0x80 | ((319 * 5 + 7 * 11) & 0x7F));
+        check(sr0 == exp_s0 && sr1 == exp_s1,
+              "Line Compare + AR10[5] PPM=1 split-screen resets MA=0 and forces zero byte/pel pan");
+
+        // Now test PPM = 0 (AR10 = 0x41): start_addr resets to 0, while CR08 byte_pan (+4 px) & AR13 (+3 px) = +7 px remain
+        vga_attr_w(0x10, 0x41);
+        capture_frame(fb, 640, 24, false);
+        fb.get(0, 16, sr0, sg0, sb0);
+        uint8_t exp_ppm0 = static_cast<uint8_t>(0x80 | ((7 * 5 + 0 * 11) & 0x7F));
+        check(sr0 == exp_ppm0, "Line Compare with AR10[5] PPM=0 resets start_addr=0 while retaining CR08+AR13 (+7 px)");
+
+        // ---------------------------------------------------------------------
+        // C) CR09[4:0] Graphics Multi-Scan Repeat (MSL=3 -> 4x) + CR08[4:0] Preset Row Scan (=2)
+        // ---------------------------------------------------------------------
+        vga_crtc_w(0x0C, static_cast<uint8_t>((10 * 176) >> 8));
+        vga_crtc_w(0x0D, static_cast<uint8_t>((10 * 176) & 0xFF));
+        vga_crtc_w(0x08, 0x02); // Preset Row Scan = 2 (first logical row repeats 4-2 = 2 scanlines: y=0,1!)
+        vga_crtc_w(0x09, 0x03); // Maximum Scan Line = 3 (4 scanlines per logical row in graphics mode!)
+        vga_crtc_w(0x07, 0x10);
+        vga_crtc_w(0x18, 0xFF); // Disable split
+        vga_attr_w(0x13, 0x00);
+
+        capture_frame(fb, 640, 24, false);
+        bool prs_msl_ok = true;
+        for (int sy = 0; sy < 14; ++sy) {
+            int exp_ly = (sy < 2) ? 0 : (1 + (sy - 2) / 4);
+            uint8_t pr, pg, pb;
+            fb.get(24 * 2, sy, pr, pg, pb);
+            if (pr != modex_pixel_fn(24, exp_ly)) prs_msl_ok = false;
+        }
+        check(prs_msl_ok, "VGA Graphics CR09[4:0]=3 (4x scan repeat) + CR08[4:0]=2 (Preset Row Scan) exact");
+
+        // ---------------------------------------------------------------------
+        // D) 16-Bit VGA CRTC MA[15:0] (256 KB Planar / 32,768 Qword) Wraparound
+        //    Dirty sentinel garbage placed at wram[0x8000..0x80FF] (>= 256 KB) must NEVER be read!
+        // ---------------------------------------------------------------------
+        for (uint32_t q = 0x8000u; q < 0x8100u; ++q) {
+            wram[q] = 0xDEADDEADDEADDEADull;
+        }
+        for (int i = 0; i < 640; ++i) {
+            uint32_t ma = (0xFFF5u + static_cast<uint32_t>(i)) & 0xFFFFu;
+            uint8_t c0 = static_cast<uint8_t>((0x10 + (i & 0x7F)) & 0xFF);
+            uint64_t& qw = wram[ma >> 1];
+            uint64_t dw = uint64_t(c0) | (uint64_t(c0 + 1) << 8) |
+                          (uint64_t(c0 + 2) << 16) | (uint64_t(c0 + 3) << 24);
+            if (ma & 1u) qw = (qw & 0x00000000FFFFFFFFull) | (dw << 32);
+            else         qw = (qw & 0xFFFFFFFF00000000ull) | dw;
+        }
+        vga_crtc_w(0x08, 0x00);
+        vga_crtc_w(0x09, 0x00);
+        vga_crtc_w(0x0C, 0xFF);
+        vga_crtc_w(0x0D, 0xF5); // Odd MA = 0xFFF5 -> wraps across 0xFFFF -> 0x0000 mid-scanline on row 0!
+        vga_attr_w(0x13, 0x02); // +1 px pan across the 0xFFFF -> 0x0000 seam!
+
+        capture_frame(fb, 640, 24, false);
+        bool wrap_ok = true;
+        for (int lx = 0; lx < 120; ++lx) {
+            int tot_px = lx + 1; // +1 px from AR13=2
+            int ma_idx = tot_px >> 2;
+            int plane  = tot_px & 3;
+            uint8_t exp_c = static_cast<uint8_t>(((0x10 + (ma_idx & 0x7F)) & 0xFF) + plane);
+            uint8_t wr, wg, wb;
+            fb.get(lx * 2, 0, wr, wg, wb);
+            if (wr != exp_c || wr == 0xAD || wr == 0xDE) wrap_ok = false;
+        }
+        // Also verify row 1 (starts at (0xFFF5 + 176) & 0xFFFF = 0x00A5, wrapped cleanly into low VRAM)
+        uint8_t r_row1, g_row1, b_row1;
+        fb.get(4 * 2, 1, r_row1, g_row1, b_row1);
+        uint8_t exp_row1 = static_cast<uint8_t>(((0x10 + ((176 + 1) & 0x7F)) & 0xFF) + 1);
+        check(wrap_ok && (r_row1 == exp_row1),
+              "16-bit VGA CRTC MA[15:0] wraps cleanly across 0xFFFF->0x0000 mid-scanline & inter-row (0 WRAM>=256KB noise)");
+
+        // ---------------------------------------------------------------------
+        // E) 16-Color Planar (SCAN_VGA_PLANAR) 1-Pixel Pan (start_addr[0]=1 + AR13=5 -> +13 px)
+        //    & 9-Dot Text Mode (SR01[0]=0) AR13=8 (0 px) vs AR13=0 (+1 px)
+        // ---------------------------------------------------------------------
+        std::fill(wram.begin(), wram.begin() + 4096, 0);
+        for (int i = 0; i < 16; ++i) vga_attr_w(static_cast<uint8_t>(i), static_cast<uint8_t>(i));
+        vga_attr_w(0x10, 0x01); // 16-color planar graphics
+        vga_crtc_w(0x13, 45);   // 90 bytes/row = 720 planar pixels virtual width
+        auto pln16_col = [](int x) -> uint8_t { return static_cast<uint8_t>((x * 3 + 5) & 0x0F); };
+        for (int x = 0; x < 720; ++x) {
+            uint8_t c = pln16_col(x);
+            uint32_t byte_off = static_cast<uint32_t>(x >> 3);
+            uint8_t bit = static_cast<uint8_t>(1u << (7 - (x & 7)));
+            uint64_t& qw = wram[byte_off >> 1];
+            int base_sh = (byte_off & 1u) ? 32 : 0;
+            for (int p = 0; p < 4; ++p) {
+                if (c & (1u << p)) qw |= (static_cast<uint64_t>(bit) << (base_sh + p * 8));
+            }
+        }
+        vga_crtc_w(0x0C, 0x00);
+        vga_crtc_w(0x0D, 0x01); // start_addr = 1 (+8 planar pixels)
+        vga_attr_w(0x13, 0x05); // AR13 = 5 (+5 planar pixels) -> total +13 pixels!
+        capture_frame(fb, 640, 24, false);
+        bool pln_pan_ok = true;
+        const int pln_xs[4] = {0, 7, 311, 639};
+        for (int px : pln_xs) {
+            uint8_t pr, pg, pb;
+            fb.get(px, 0, pr, pg, pb);
+            if (pr != pln16_col(px + 13)) pln_pan_ok = false;
+        }
+        check(pln_pan_ok, "16-color Planar (SCAN_VGA_PLANAR) start_addr[0]=1 + AR13=5 (+13 px) exact to x=639");
+
+        // 9-dot VGA Text Mode (720 px = 80x9): AR13=8 -> 0 px pan, AR13=0 -> +1 px pan!
+        std::fill(wram.begin(), wram.begin() + 4096, 0);
+        vga_seq_w(0x02, 0x04);
+        vga_seq_w(0x04, 0x06);
+        vga_gc_w(0x05, 0x00);
+        vga_gc_w(0x06, 0x04);
+        // Glyph 0x01: vertical 1-pixel bar at column 1 (0x40 -> bit 6: x=1 is FG=15, x=0,2..8 are BG=0)
+        for (int r = 0; r < 16; r += 4) isa_mem_w(0xA0000u + 1u * 32u + r, 0x40404040u, 0xF);
+        vga_seq_w(0x01, 0x00); // 9-dot mode (SR01[0]=0)!
+        vga_seq_w(0x02, 0x03);
+        vga_seq_w(0x04, 0x02);
+        vga_gc_w(0x05, 0x10);
+        vga_gc_w(0x06, 0x0E);
+        vga_attr_w(0x10, 0x04); // Text mode, line_gfx=1
+        vga_crtc_w(0x09, 0x0F);
+        vga_crtc_w(0x0C, 0x00);
+        vga_crtc_w(0x0D, 0x00);
+        vga_crtc_w(0x13, 40);
+        for (int c = 0; c < 82; c += 2) isa_mem_w(0xB8000u + c * 2, 0x0F010F01u, 0xF);
+
+        vga_attr_w(0x13, 0x08); // IBM VGA 9-dot text default: AR13=8 -> 0 px pan (bar sits at x=1)
+        capture_frame(fb, 720, 24, false);
+        uint8_t tx0_r, tx0_g, tx0_b, tx1_r, tx1_g, tx1_b;
+        fb.get(0, 2, tx0_r, tx0_g, tx0_b);
+        fb.get(1, 2, tx1_r, tx1_g, tx1_b);
+        check(tx0_r == 0 && tx1_r == 0x0F, "9-dot VGA Text AR13=8 produces 0-pixel pan (BIOS Mode 03h compatible)");
+
+        vga_attr_w(0x13, 0x00); // IBM VGA 9-dot text: AR13=0 -> +1 px pan (bar shifts left to x=0!)
+        capture_frame(fb, 720, 24, false);
+        fb.get(0, 2, tx0_r, tx0_g, tx0_b);
+        fb.get(1, 2, tx1_r, tx1_g, tx1_b);
+        check(tx0_r == 0x0F && tx1_r == 0, "9-dot VGA Text AR13=0 shifts left by +1 pixel");
+    }
 };
 
 } // namespace
@@ -1598,6 +1887,7 @@ int main(int argc, char** argv) {
     tb.test_mga_pw8_pw16_misc();
     tb.test_storm_2d_pw24();
     tb.test_storm_3d_zbuf_cursor();
+    tb.test_vga_scroll_split_preset_wrap();
 
     printf("\n=== Track P1E Verification Summary ===\n");
     printf("Checks PASSED: %d, FAILED: %d\n", tb.tests_pass, tb.tests_fail);

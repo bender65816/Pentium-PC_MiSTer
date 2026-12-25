@@ -986,6 +986,12 @@ module p55c_core
         logic        src_b_zero_hi24;
         logic        src_b_zero_hi16;
         logic        src_b_pick_hi8;
+        logic        fast_r_is_mul_hi;
+        logic        fast_r_is_efl;
+        logic        dst_keep_hi16;
+        logic        dst_keep_mid8;
+        logic        dst_mid8_lo8;
+        logic        dst_keep_lo8;
         logic        alu_is_sub;
         logic        alu_is_inc_dec;
         logic        alu_is_neg;
@@ -2860,6 +2866,21 @@ module p55c_core
                     m2_ex_q.src_b_pick_hi8  <= (m2_src_b_sel_c == 2'd1) && m1_m2_q.src_b_hi8 &&
                                                ((m1_m2_q.eff_alu == ALU_MOVZX8 || m1_m2_q.eff_alu == ALU_MOVSX8) ||
                                                 (m1_m2_q.eff_sz == OSZ_8));
+                    m2_ex_q.fast_r_is_mul_hi <= (m1_m2_q.eff_alu == ALU_MUL_HI);
+                    m2_ex_q.fast_r_is_efl    <= ((m1_m2_q.eff_alu == ALU_PASS_A) && (m2_src_a_sel_c == 2'd3)) ||
+                                                ((m1_m2_q.eff_alu == ALU_PASS_B) && (m2_src_b_sel_c == 2'd3));
+                    begin
+                        automatic logic   dst_is_gpr_m2;
+                        automatic op_sz_e merge_sz_m2;
+                        dst_is_gpr_m2 = (m1_m2_q.dst_id < 5'd8);
+                        merge_sz_m2   = ((m1_m2_q.eff_sz == OSZ_8) &&
+                                         (m1_m2_q.eff_alu == ALU_MUL_U || m1_m2_q.eff_alu == ALU_MUL_S ||
+                                          m1_m2_q.eff_alu == ALU_DIV_U || m1_m2_q.eff_alu == ALU_DIV_S)) ? OSZ_16 : m1_m2_q.eff_sz;
+                        m2_ex_q.dst_keep_hi16 <= dst_is_gpr_m2 && (merge_sz_m2 != OSZ_32);
+                        m2_ex_q.dst_keep_mid8 <= dst_is_gpr_m2 && (merge_sz_m2 == OSZ_8) && !m1_m2_q.dst_hi8;
+                        m2_ex_q.dst_mid8_lo8  <= dst_is_gpr_m2 && (merge_sz_m2 == OSZ_8) &&  m1_m2_q.dst_hi8;
+                        m2_ex_q.dst_keep_lo8  <= dst_is_gpr_m2 && (merge_sz_m2 == OSZ_8) &&  m1_m2_q.dst_hi8;
+                    end
                     m2_ex_q.alu_is_sub    <= (m1_m2_q.eff_alu == ALU_SUB || m1_m2_q.eff_alu == ALU_SBB ||
                                               m1_m2_q.eff_alu == ALU_CMP || m1_m2_q.eff_alu == ALU_DEC ||
                                               m1_m2_q.eff_alu == ALU_NEG);
@@ -2962,7 +2983,7 @@ module p55c_core
     // Stage EX: 1-Cycle Fast ALU + 2-Cycle Pipelined Shifter/Sys/MulDiv/FPU
     // =========================================================================
     wire  is_multi_ex = m2_ex_q.valid && !m2_ex_q.fault_valid && m2_ex_q.is_multi_op;
-    logic ex_s1_done_q;
+    (* maxfan = 64 *) logic ex_s1_done_q;
     wire  ex_s1_latch = !ex_s1_done_q;
 
     logic [31:0] ex_op_a_raw, ex_sys_op_a, ex_op_b_raw, ex_dst_old_raw, ex_shd_s1;
@@ -3321,6 +3342,8 @@ module p55c_core
     (* keep = 1 *) logic        ex_flt_other_c;
     (* keep = 1 *) logic        ex_ret_tgt_ok_c;
     (* keep = 1 *) logic [31:0] ex_slow_r_early_c;
+    (* keep = 1 *) logic [31:0] ex_dst_nonfast_c;
+    (* keep = 1 *) logic        ex_use_fast_hi16_c, ex_use_fast_mid8_c, ex_use_fast_mid8_lo_c, ex_use_fast_lo8_c;
     (* keep = 1 *) logic        ex_br_use_fast_c;
     (* keep = 1 *) logic        ex_br_tkn_base_c;
     (* keep = 1 *) logic        ex_br_misp_base_c;
@@ -3825,13 +3848,34 @@ module p55c_core
         ex_out_c.esp_we = m2_ex_q.valid && m2_ex_q.esp_upd && !ex_flt_other_c;
         ex_out_c.mem_wr = m2_ex_q.valid && raw_mem_wr && !ex_flt_other_c;
         ex_out_c.dst_id = m2_ex_q.dst_id;
-        wb_merge_sz = ((m2_ex_q.eff_sz == OSZ_8) &&
-                       (m2_ex_q.eff_alu == ALU_MUL_U || m2_ex_q.eff_alu == ALU_MUL_S ||
-                        m2_ex_q.eff_alu == ALU_DIV_U || m2_ex_q.eff_alu == ALU_DIV_S)) ? OSZ_16 : m2_ex_q.eff_sz;
-        ex_out_c.dst_val = m2_ex_q.meta.fstr_step ? nsi_arch :
-                           (ex_out_c.dst_id < 5'd8) ?
-                           merge_reg_val(ex_dst_old_raw, res_v, wb_merge_sz, m2_ex_q.dst_hi8) :
-                           res_v;
+        // Pre-merge all non-alu_fast_res sources in parallel so alu_fast_res enters ex_wb_q.dst_val
+        // through a single final LUT instead of 4 serial LUTs (fast_r -> res_v -> merge -> fstr).
+        begin
+            automatic logic [31:0] nonfast_res;
+            automatic logic        use_alu_fast;
+            nonfast_res  = ex_s1_done_q ? slow_r :
+                           m2_ex_q.fast_r_is_mul_hi ? md_hi_save_q : ex_flags_in;
+            use_alu_fast = !m2_ex_q.meta.fstr_step && !ex_s1_done_q &&
+                           !m2_ex_q.fast_r_is_mul_hi && !m2_ex_q.fast_r_is_efl;
+
+            ex_dst_nonfast_c[31:16] = m2_ex_q.meta.fstr_step ? nsi_arch[31:16] :
+                                      m2_ex_q.dst_keep_hi16  ? ex_dst_old_raw[31:16] : nonfast_res[31:16];
+            ex_dst_nonfast_c[15:8]  = m2_ex_q.meta.fstr_step ? nsi_arch[15:8]  :
+                                      m2_ex_q.dst_keep_mid8  ? ex_dst_old_raw[15:8]  :
+                                      m2_ex_q.dst_mid8_lo8   ? nonfast_res[7:0]      : nonfast_res[15:8];
+            ex_dst_nonfast_c[7:0]   = m2_ex_q.meta.fstr_step ? nsi_arch[7:0]   :
+                                      m2_ex_q.dst_keep_lo8   ? ex_dst_old_raw[7:0]   : nonfast_res[7:0];
+
+            ex_use_fast_hi16_c    = use_alu_fast && !m2_ex_q.dst_keep_hi16;
+            ex_use_fast_mid8_lo_c = use_alu_fast &&  m2_ex_q.dst_mid8_lo8;
+            ex_use_fast_mid8_c    = use_alu_fast && !m2_ex_q.dst_keep_mid8 && !m2_ex_q.dst_mid8_lo8;
+            ex_use_fast_lo8_c     = use_alu_fast && !m2_ex_q.dst_keep_lo8;
+
+            ex_out_c.dst_val[31:16] = ex_use_fast_hi16_c ? alu_fast_res[31:16] : ex_dst_nonfast_c[31:16];
+            ex_out_c.dst_val[15:8]  = ex_use_fast_mid8_lo_c ? alu_fast_res[7:0] :
+                                      ex_use_fast_mid8_c    ? alu_fast_res[15:8] : ex_dst_nonfast_c[15:8];
+            ex_out_c.dst_val[7:0]   = ex_use_fast_lo8_c  ? alu_fast_res[7:0]   : ex_dst_nonfast_c[7:0];
+        end
         ex_out_c.esp_val       = m2_ex_q.meta.fstr_step ? next_cx  : esp_v;
         ex_out_c.aux_val       = m2_ex_q.meta.fstr_step ? ndi_arch : aux_v;
         if (m2_ex_q.valid && !flt_v && m2_ex_q.meta.fstr_step) begin
@@ -3970,7 +4014,14 @@ module p55c_core
         end
     end
 
+    // Load ex_wb_q payload gated only by !wb_stall so ~660 payload FFs never sit on a
+    // high-fanout !(hard_rst || pipe_flush_wb) && !ex_stall clock-enable tree; only the
+    // small control subset is cleared on hard_rst / pipe_flush_wb / ex_stall.
     always_ff @(posedge clk_cpu) begin
+        if (!wb_stall) begin
+            ex_wb_q         <= ex_out_c;
+            ex_wb_esp_alu_q <= ex_out_c.esp_val;
+        end
         if (hard_rst || pipe_flush_wb) begin
             ex_wb_q.valid        <= 1'b0;
             ex_wb_q.dst_we       <= 1'b0;
@@ -4101,9 +4152,9 @@ module p55c_core
                     ex_wb_q.mem_wr       <= 1'b0;
                     ex_wb_q.tlb_flush    <= 1'b0;
                     ex_wb_q.serial_flush <= 1'b0;
+                    ex_wb_q.br_flush     <= 1'b0;
+                    ex_wb_q.fault_valid  <= 1'b0;
                 end else begin
-                    ex_wb_q             <= ex_out_c;
-                    ex_wb_esp_alu_q     <= ex_out_c.esp_val;
                     ex_wb_dst_we_fast_q <= ex_out_c.dst_we;
                     ex_wb_esp_we_fast_q <= ex_out_c.esp_we;
                     ex_wb_dst_we_a_q    <= ex_out_c.dst_we;

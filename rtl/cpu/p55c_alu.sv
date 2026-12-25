@@ -119,10 +119,19 @@ module p55c_alu
     // =========================================================================
     wire        cf_in     = flags_in[FL_CF];
     wire        is_sub_op = is_sub_i;
+    wire        rhs_use_b = !is_inc_dec_i && !is_neg_i;
     wire [31:0] add_lhs   = is_neg_i ? 32'd0 : am;
     wire [31:0] add_rhs   = is_inc_dec_i ? 32'd1 :
                             is_neg_i     ? am : bm;
-    wire [31:0] rhs_eff   = is_sub_op ? (~add_rhs & wmask) : add_rhs;
+    // Compute rhs_eff in a single LUT6 per bit directly from {a, b, wmask, is_inc_dec, is_neg, is_sub}
+    // instead of serial bm -> add_rhs -> rhs_eff layers ahead of the 33-bit carry chain.
+    logic [31:0] rhs_eff;
+    always_comb begin
+        rhs_eff[0] = (is_inc_dec_i ? 1'b1 : (is_neg_i ? a[0] : b[0])) ^ is_sub_op;
+        for (int i = 1; i < 32; i = i + 1) begin
+            rhs_eff[i] = wmask[i] & ((rhs_use_b ? b[i] : (is_neg_i ? a[i] : 1'b0)) ^ is_sub_op);
+        end
+    end
     wire        add_cin   = (op == ALU_ADC) ? cf_in :
                             (op == ALU_SBB) ? ~cf_in : is_sub_op;
     wire [32:0] sum33     = {1'b0, add_lhs} + {1'b0, rhs_eff} + {32'd0, add_cin};
@@ -254,8 +263,9 @@ module p55c_alu
     wire               cc_msb_s_c   = (sz == OSZ_32) ? sum33[31] : cc_msb_s16;
     (* keep = 1 *) wire cc_s_term_c  = (cc_k_sp && cc_msb_s_c) || (cc_k_sn && !cc_msb_s_c);
     (* keep = 1 *) wire cc_cf_term_c = cc_k_cf && (is_sub_op ^ ((sz == OSZ_32) ? sum33[32] : cc_cout_s16));
-    (* keep = 1 *) wire cc_zf_term_c = cc_k_zf && (is_logic_i ? logic_zf : add_zf_all);
-    assign fast_cc_tkn = cc[0] ^ (cc_k_const || cc_zf_term_c || cc_cf_term_c || cc_s_term_c);
+    (* keep = 1 *) wire cc_other_c   = cc_k_const || cc_cf_term_c || cc_s_term_c;
+    // Single LUT6 after add_zf_all: {cc[0], cc_other_c, cc_k_zf, is_logic_i, logic_zf, add_zf_all}
+    assign fast_cc_tkn = cc[0] ^ (cc_other_c || (cc_k_zf && (is_logic_i ? logic_zf : add_zf_all)));
 
     always_comb begin
         logic [31:0] r, fl;

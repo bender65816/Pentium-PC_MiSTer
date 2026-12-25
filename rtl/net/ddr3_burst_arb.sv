@@ -80,8 +80,8 @@ module ddr3_burst_arb
 
     // Isolate all four DDR3 master ports via 2-entry registered skid buffers
     wire       skid_rst = rst || soft_rst;
-    ddr3_req_t scan_req_s, chip_req_s, draw_req_s, nic_req_s;
-    logic      scan_in_ready, scan_pop, chip_in_ready, chip_pop;
+    ddr3_req_t scan_req_s, chip_skid_s, chip_req_s, draw_req_s, nic_req_s;
+    logic      scan_in_ready, scan_pop, chip_in_ready, chip_skid_pop, chip_pop;
     logic      draw_in_ready, draw_pop, nic_in_ready, nic_pop;
 
     ddr3_req_skid u_scan_skid (
@@ -98,9 +98,94 @@ module ddr3_burst_arb
         .rst       (skid_rst),
         .in_req    (req_chipset),
         .in_ready  (chip_in_ready),
-        .out_req   (chip_req_s),
-        .out_ready (chip_pop)
+        .out_req   (chip_skid_s),
+        .out_ready (chip_skid_pop)
     );
+
+    // 4-beat (32-byte) sequential chipset cache-line write packer:
+    // Coalesces L2 dirty-victim / burst writebacks (4 x 64-bit full-BE beats at
+    // addr[1:0] == 0..3) into a single burstcnt=4 Avalon-MM DDR3 write while
+    // adding 0 latency to reads/unaligned writes and preserving strict FIFO order.
+    logic [63:0] cw_buf_q [0:3];
+    logic [26:0] cw_base_q;
+    logic [2:0]  cw_cnt_q;
+    logic [1:0]  cw_idx_q;
+    logic [2:0]  cw_wait_q;
+    logic        cw_drain_q;
+
+    wire cw_start_ok = chip_skid_s.valid && chip_skid_s.we &&
+                       (chip_skid_s.burstcnt == 8'd1) && (chip_skid_s.be == 8'hFF) &&
+                       (chip_skid_s.addr[1:0] == 2'b00) &&
+                       !ddr3_addr_is_forbidden(chip_skid_s.addr);
+    wire cw_match_nx = chip_skid_s.valid && chip_skid_s.we &&
+                       (chip_skid_s.burstcnt == 8'd1) && (chip_skid_s.be == 8'hFF) &&
+                       (chip_skid_s.addr == {cw_base_q, cw_cnt_q[1:0]});
+
+    always_comb begin
+        chip_req_s    = chip_skid_s;
+        chip_skid_pop = 1'b0;
+
+        if (cw_drain_q) begin
+            chip_req_s          = DDR3_REQ_IDLE;
+            chip_req_s.valid    = 1'b1;
+            chip_req_s.we       = 1'b1;
+            chip_req_s.addr     = {cw_base_q, 2'b00};
+            chip_req_s.wdata    = cw_buf_q[cw_idx_q];
+            chip_req_s.be       = 8'hFF;
+            chip_req_s.burstcnt = {5'd0, cw_cnt_q};
+        end else if (cw_cnt_q != 3'd0) begin
+            chip_req_s.valid = 1'b0;
+            chip_skid_pop    = cw_match_nx;
+        end else if (cw_start_ok) begin
+            chip_req_s.valid = 1'b0;
+            chip_skid_pop    = 1'b1;
+        end else begin
+            chip_req_s    = chip_skid_s;
+            chip_skid_pop = chip_pop;
+        end
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (skid_rst) begin
+            cw_base_q  <= 27'd0;
+            cw_cnt_q   <= 3'd0;
+            cw_idx_q   <= 2'd0;
+            cw_wait_q  <= 3'd0;
+            cw_drain_q <= 1'b0;
+        end else if (cw_drain_q) begin
+            if (chip_pop) begin
+                if (({1'b0, cw_idx_q} + 3'd1) == cw_cnt_q) begin
+                    cw_drain_q <= 1'b0;
+                    cw_cnt_q   <= 3'd0;
+                    cw_idx_q   <= 2'd0;
+                end else begin
+                    cw_idx_q <= cw_idx_q + 2'd1;
+                end
+            end
+        end else if (cw_cnt_q != 3'd0) begin
+            if (cw_match_nx) begin
+                cw_buf_q[cw_cnt_q[1:0]] <= chip_skid_s.wdata;
+                cw_cnt_q                <= cw_cnt_q + 3'd1;
+                cw_wait_q               <= 3'd0;
+                if (cw_cnt_q == 3'd3) begin
+                    cw_drain_q <= 1'b1;
+                    cw_idx_q   <= 2'd0;
+                end
+            end else if (chip_skid_s.valid || (cw_wait_q == 3'd5)) begin
+                cw_drain_q <= 1'b1;
+                cw_idx_q   <= 2'd0;
+            end else begin
+                cw_wait_q <= cw_wait_q + 3'd1;
+            end
+        end else if (cw_start_ok) begin
+            cw_base_q    <= chip_skid_s.addr[28:2];
+            cw_buf_q[0]  <= chip_skid_s.wdata;
+            cw_cnt_q     <= 3'd1;
+            cw_idx_q     <= 2'd0;
+            cw_wait_q    <= 3'd0;
+            cw_drain_q   <= 1'b0;
+        end
+    end
 
     ddr3_req_skid u_draw_skid (
         .clk_cpu   (clk_cpu),

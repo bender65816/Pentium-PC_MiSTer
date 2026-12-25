@@ -1169,7 +1169,27 @@ module chipset_430tx_piix4
                                 h_pci_space_q <= PCI_IO; h_isa_fallback_q <= 1'b1; h_fsm_q <= H_IO_DEC;
                             end
                         end else begin
-                            h_fsm_q <= H_MEM_DEC;
+                            automatic logic fast_pci_wr = host_req.we && !host_req.burst4 && !pci_m2t_active_q &&
+                                (((host_req.addr[31:30] != 2'b00) &&
+                                  (host_req.addr[31:18] != 14'h3FFF) &&
+                                  (host_req.addr[31:17] != 15'h7F6D)) ||
+                                 ((host_req.addr[31:17] == 15'h0005) && !smram_q[3]));
+                            if (fast_pci_wr) begin
+                                h_pci_space_q    <= PCI_MEM;
+                                h_isa_fallback_q <= (host_req.addr[31:24] == 8'h00);
+                                pci_m2t_q        <= PCI_M2T_IDLE;
+                                pci_m2t_q.valid  <= 1'b1;
+                                pci_m2t_q.space  <= PCI_MEM;
+                                pci_m2t_q.we     <= 1'b1;
+                                pci_m2t_q.bdf    <= cfg_addr_q[23:8];
+                                pci_m2t_q.addr   <= {host_req.addr[31:3], dw_hi, 2'b00};
+                                pci_m2t_q.wdata  <= dw_wd;
+                                pci_m2t_q.be     <= dw_be;
+                                pci_m2t_active_q <= 1'b1;
+                                h_fsm_q          <= H_PCI_WAIT;
+                            end else begin
+                                h_fsm_q <= H_MEM_DEC;
+                            end
                         end
                     end
                 end
@@ -1187,7 +1207,18 @@ module chipset_430tx_piix4
                             h_pci_space_q     <= PCI_MEM;
                             h_isa_fallback_q  <= (h_addr_q[31:24] == 8'h00);
                             h_pci_mem_burst_q <= h_burst4_q && !h_we_q;
-                            h_fsm_q           <= H_PCI_WAIT;
+                            if (!pci_m2t_active_q) begin
+                                pci_m2t_q        <= PCI_M2T_IDLE;
+                                pci_m2t_q.valid  <= 1'b1;
+                                pci_m2t_q.space  <= PCI_MEM;
+                                pci_m2t_q.we     <= h_we_q;
+                                pci_m2t_q.bdf    <= cfg_addr_q[23:8];
+                                pci_m2t_q.addr   <= cur_dw_addr;
+                                pci_m2t_q.wdata  <= cur_dw_wdata_q;
+                                pci_m2t_q.be     <= cur_dw_be_q;
+                                pci_m2t_active_q <= 1'b1;
+                            end
+                            h_fsm_q <= H_PCI_WAIT;
                         end
                     endcase
                 end
@@ -1365,7 +1396,19 @@ module chipset_430tx_piix4
                         cur_dw_wdata_q  <= h_wdata_q[63:32];
                         cur_io_port_q   <= {h_addr_q[15:3], 1'b1, first_be4(h_be_q[7:4])};
                         cur_io_byte_w_q <= first_wbyte(h_be_q[7:4], h_wdata_q[63:32]);
-                        h_fsm_q         <= bus_rd_from_io_int_q ? H_IO_DEC : H_PCI_WAIT;
+                        if (!bus_rd_from_io_int_q && !pci_m2t_active_q) begin
+                            pci_m2t_q        <= PCI_M2T_IDLE;
+                            pci_m2t_q.valid  <= 1'b1;
+                            pci_m2t_q.space  <= h_pci_space_q;
+                            pci_m2t_q.we     <= h_we_q;
+                            pci_m2t_q.bdf    <= cfg_addr_q[23:8];
+                            pci_m2t_q.addr   <= (h_pci_space_q == PCI_CFG) ? {24'd0, cfg_addr_q[7:2], 2'b00}
+                                                                           : {h_addr_q[31:5], pci_mem_qw, 1'b1, 2'b00};
+                            pci_m2t_q.wdata  <= h_wdata_q[63:32];
+                            pci_m2t_q.be     <= h_be_q[7:4];
+                            pci_m2t_active_q <= 1'b1;
+                        end
+                        h_fsm_q <= bus_rd_from_io_int_q ? H_IO_DEC : H_PCI_WAIT;
                     end else begin
                         h_fsm_q <= h_we_q ? H_IDLE : H_RSP_ONE;
                     end

@@ -143,11 +143,12 @@ module tb_matrox_wrap
     end
 
     mga2064w_top u_dut (
-        .clk_cpu       (clk_cpu),
-        .pci_ce        (pci_ce),
-        .clk_vga       (clk_vga),
-        .rst           (rst),
-        .vbe_ioctl     (vbe_ioctl),
+        .clk_cpu          (clk_cpu),
+        .pci_ce           (pci_ce),
+        .clk_vga          (clk_vga),
+        .rst              (rst),
+        .cfg_vga_a0000_wc (1'b0),
+        .vbe_ioctl        (vbe_ioctl),
         .vbe_wait      (vbe_wait),
         .pci_m2t       (pci_m2t),
         .pci_t2m       (pci_t2m),

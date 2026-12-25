@@ -13,6 +13,7 @@ module mga2064w_top
     input  logic       pci_ce,
     input  logic       clk_vga,
     input  logic       rst,
+    input  logic       cfg_vga_a0000_wc, // OSD O[15]: Mode-13h Chain-4 / flat A0000 WC enable
     input  rom_ioctl_t vbe_ioctl,      // boot1.rom (index 8'h40) 64 KB VBE ROM download
     output logic       vbe_wait,
     input  pci_m2t_t   pci_m2t,
@@ -89,10 +90,14 @@ module mga2064w_top
     logic [1:0]  vmem_win_mode;
     logic        vga_mgamode;
     logic        vga_io_color_sel;
+    logic        vga_a0000_flat_ok;
+    logic [6:0]  vga_a0000_bank;
 
     logic        vga_io_valid, vga_io_we, vga_io_ready;
     logic [6:0]  vga_io_port;
     logic [7:0]  vga_io_wdata, vga_io_rdata;
+    logic        fast_3da_clr;
+    logic [7:0]  fast_3da_rdata;
 
     logic        dac_valid, dac_we, dac_ready;
     logic [3:0]  dac_addr;
@@ -111,8 +116,9 @@ module mga2064w_top
     logic [5:0]  bfifo_free;
     logic        bfifo_full, bfifo_empty, dwg_busy;
 
-    ddr3_req_t   vga_ddr_req, storm_ddr_req;
-    ddr3_rsp_t   vga_ddr_rsp, storm_ddr_rsp;
+    ddr3_req_t   vga_ddr_req, lfb_ddr_req, mux_vga_ddr_req, storm_ddr_req;
+    ddr3_rsp_t   vga_ddr_rsp, lfb_ddr_rsp, storm_ddr_rsp;
+    logic        lfb_wc_busy;
 
     function automatic logic addr_in_vga_win(
         input logic [31:0] addr,
@@ -225,13 +231,20 @@ module mga2064w_top
     logic [31:0] bs_rdata_q;
 
     logic        pci_wants_bseq, isa_wants_bseq;
+    logic        pci_fast_3da_hit;
     logic [3:0]  bs_cur_be;
     logic        bs_cur_we;
     logic [31:0] bs_cur_wdata;
     logic [6:0]  bs_cur_base;
 
-    assign pci_wants_bseq = (mgab1_valid && (mgab1_is_vgareg || mgab1_is_dac)) || pci_io_vga_hit;
-    assign isa_wants_bseq = isa_io_hit;
+    assign pci_fast_3da_hit = pci_m2t.valid && (pci_m2t.space == PCI_IO) && !pci_m2t.we &&
+                              opt_vgaen_q && (pci_m2t.be == 4'b0100) && (bs_st_q == BS_IDLE) &&
+                              (vga_io_color_sel ? (pci_m2t.addr[15:2] == 14'h00F6)
+                                                : (pci_m2t.addr[15:2] == 14'h00EE));
+    assign fast_3da_clr   = pci_fast_3da_hit && !lfb_wc_busy;
+    assign pci_wants_bseq = !lfb_wc_busy && ((mgab1_valid && (mgab1_is_vgareg || mgab1_is_dac)) ||
+                                             (pci_io_vga_hit && !pci_fast_3da_hit));
+    assign isa_wants_bseq = !lfb_wc_busy && isa_io_hit;
 
     always_comb begin
         logic       use_isa;
@@ -326,7 +339,187 @@ module mga2064w_top
         end
     end
 
-    // 2-Way Priority-2 DDR3 Draw Arbiter (0 = vbe/host/vga_dac > 1 = storm)
+    // -------------------------------------------------------------------------
+    // Posted 256-Byte (4 x 8-Qword) Prefetchable BAR1 LFB Write-Combining Engine
+    // Coalesces sub-dword/dword stores into 64-bit qwords and bursts up to 8 qwords
+    // per Avalon-MM DDR3 write command; auto-flushes before any read/BAR0/VGA/IO access.
+    // -------------------------------------------------------------------------
+    (* ramstyle = "M10K" *) logic [71:0] lfb_wc_ram [0:31];
+    logic        lfb_ram_we;
+    logic [4:0]  lfb_ram_waddr, lfb_ram_raddr;
+    logic [71:0] lfb_ram_wdata, lfb_ram_rdata_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (lfb_ram_we) lfb_wc_ram[lfb_ram_waddr] <= lfb_ram_wdata;
+        lfb_ram_rdata_q <= lfb_wc_ram[lfb_ram_raddr];
+    end
+
+    typedef enum logic [1:0] {
+        WC_DR_IDLE = 2'd0,
+        WC_DR_PRE  = 2'd1,
+        WC_DR_SEND = 2'd2
+    } wc_dr_st_e;
+
+    wc_dr_st_e   wc_dr_st_q;
+    logic [2:0]  dr_idx_q;
+    logic [1:0]  wr_slot_q, rd_slot_q;
+    logic [3:0]  slot_rdy_q;
+    logic [19:0] slot_base_q [0:3];
+    logic [3:0]  slot_len_q  [0:3];
+    logic [3:0]  cur_cnt_q;
+    logic [19:0] cur_next_qw_q;
+    logic        wc_v_q;
+    logic [19:0] wc_qw_q;
+    logic [63:0] wc_data_q;
+    logic [7:0]  wc_be_q;
+    logic [6:0]  wc_idle_q;
+
+    wire         vga_wc_en      = cfg_vga_a0000_wc && vga_a0000_flat_ok;
+    wire         sel_vga_wc     = sel_vga_pci && pci_m2t.we && !pci_m2t.addr[16] && vga_wc_en;
+    wire         lfb_wr_req     = (sel_bar1 && pci_m2t.we) || sel_vga_wc;
+    wire [19:0]  lfb_in_qw      = sel_vga_wc ? {vga_a0000_bank, pci_m2t.addr[15:3]}
+                                             : pci_m2t.addr[22:3];
+    wire [7:0]   lfb_in_be8     = pci_m2t.addr[2] ? {pci_m2t.be, 4'h0} : {4'h0, pci_m2t.be};
+    wire [63:0]  lfb_in_data64  = {pci_m2t.wdata, pci_m2t.wdata};
+    wire [1:0]   next_wr_slot   = wr_slot_q + 2'd1;
+    wire         wc_can_append  = !slot_rdy_q[wr_slot_q] &&
+                                  ((cur_cnt_q == 4'd0) || ((cur_cnt_q < 4'd8) && (wc_qw_q == cur_next_qw_q)));
+    wire         wc_can_newslot = !slot_rdy_q[wr_slot_q] && (cur_cnt_q != 4'd0) && !slot_rdy_q[next_wr_slot];
+    wire         wc_can_push    = wc_can_append || wc_can_newslot;
+    wire         lfb_same_qw    = wc_v_q && (lfb_in_qw == wc_qw_q);
+    wire         lfb_wr_rdy     = !vbe_pend_q && !isa_mem_hit && !dwg_busy && bfifo_empty &&
+                                  ((lfb_in_be8 == 8'h00) || !wc_v_q || lfb_same_qw || wc_can_push);
+    wire         lfb_wr_fire    = pci_ce && lfb_wr_req && lfb_wr_rdy;
+    wire         other_mga_req  = vbe_pend_q || isa_io_hit || isa_mem_hit ||
+                                  (pci_m2t.valid && (pci_cfg_hit || rom_hit || bar0_hit ||
+                                                     (vga_pci_hit && !(pci_m2t.we && !pci_m2t.addr[16] && vga_wc_en)) ||
+                                                     pci_io_vga_hit || (bar1_hit && !pci_m2t.we)));
+    wire         lfb_flush_trig = other_mga_req || (wc_idle_q == 7'd127);
+    wire         do_push_wc     = wc_v_q && wc_can_push &&
+                                  ((lfb_wr_fire && (lfb_in_be8 != 8'h00) && !lfb_same_qw) ||
+                                   (!lfb_wr_fire && lfb_flush_trig));
+
+    assign lfb_wc_busy = wc_v_q || (cur_cnt_q != 4'd0) || (|slot_rdy_q) || (wc_dr_st_q != WC_DR_IDLE);
+
+    always_comb begin
+        lfb_ram_we    = do_push_wc;
+        lfb_ram_waddr = wc_can_append ? {wr_slot_q, cur_cnt_q[2:0]} : {next_wr_slot, 3'd0};
+        lfb_ram_wdata = {wc_be_q, wc_data_q};
+        lfb_ram_raddr = {rd_slot_q, ((wc_dr_st_q == WC_DR_SEND) && lfb_ddr_rsp.ready) ? (dr_idx_q + 3'd1) :
+                                    ((wc_dr_st_q == WC_DR_SEND) ? dr_idx_q : 3'd0)};
+
+        lfb_ddr_req          = DDR3_REQ_IDLE;
+        lfb_ddr_req.valid    = (wc_dr_st_q == WC_DR_SEND);
+        lfb_ddr_req.we       = 1'b1;
+        lfb_ddr_req.addr     = {DDR3_WRAM_BASE[28:20], slot_base_q[rd_slot_q]};
+        lfb_ddr_req.wdata    = lfb_ram_rdata_q[63:0];
+        lfb_ddr_req.be       = lfb_ram_rdata_q[71:64];
+        lfb_ddr_req.burstcnt = {4'd0, slot_len_q[rd_slot_q]};
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            wc_dr_st_q    <= WC_DR_IDLE;
+            dr_idx_q      <= 3'd0;
+            wr_slot_q     <= 2'd0;
+            rd_slot_q     <= 2'd0;
+            slot_rdy_q    <= 4'b0000;
+            cur_cnt_q     <= 4'd0;
+            cur_next_qw_q <= 20'd0;
+            wc_v_q        <= 1'b0;
+            wc_qw_q       <= 20'd0;
+            wc_data_q     <= 64'd0;
+            wc_be_q       <= 8'h00;
+            wc_idle_q     <= 7'd0;
+            for (int s = 0; s < 4; s = s + 1) begin
+                slot_base_q[s] <= 20'd0;
+                slot_len_q[s]  <= 4'd1;
+            end
+        end else begin
+            if (lfb_wr_fire) begin
+                wc_idle_q <= 7'd0;
+            end else if ((wc_v_q || (cur_cnt_q != 4'd0)) && (wc_idle_q != 7'd127)) begin
+                wc_idle_q <= wc_idle_q + 7'd1;
+            end else if (!wc_v_q && (cur_cnt_q == 4'd0)) begin
+                wc_idle_q <= 7'd0;
+            end
+
+            // Front-end qword coalescer update
+            if (lfb_wr_fire && (lfb_in_be8 != 8'h00)) begin
+                if (lfb_same_qw) begin
+                    for (int b = 0; b < 8; b = b + 1) begin
+                        if (lfb_in_be8[b]) wc_data_q[b*8 +: 8] <= lfb_in_data64[b*8 +: 8];
+                    end
+                    wc_be_q <= wc_be_q | lfb_in_be8;
+                end else begin
+                    wc_v_q    <= 1'b1;
+                    wc_qw_q   <= lfb_in_qw;
+                    wc_data_q <= lfb_in_data64;
+                    wc_be_q   <= lfb_in_be8;
+                end
+            end else if (do_push_wc) begin
+                wc_v_q <= 1'b0;
+            end
+
+            // Burst slot ring push / finalize
+            if (do_push_wc) begin
+                if (wc_can_append) begin
+                    if (cur_cnt_q == 4'd0) slot_base_q[wr_slot_q] <= wc_qw_q;
+                    cur_next_qw_q <= wc_qw_q + 20'd1;
+                    if (cur_cnt_q == 4'd7) begin
+                        slot_len_q[wr_slot_q] <= 4'd8;
+                        slot_rdy_q[wr_slot_q] <= 1'b1;
+                        wr_slot_q             <= next_wr_slot;
+                        cur_cnt_q             <= 4'd0;
+                    end else begin
+                        cur_cnt_q <= cur_cnt_q + 4'd1;
+                    end
+                end else begin
+                    slot_len_q[wr_slot_q]    <= cur_cnt_q;
+                    slot_rdy_q[wr_slot_q]    <= 1'b1;
+                    slot_base_q[next_wr_slot]<= wc_qw_q;
+                    cur_next_qw_q            <= wc_qw_q + 20'd1;
+                    wr_slot_q                <= next_wr_slot;
+                    cur_cnt_q                <= 4'd1;
+                end
+            end else if (!lfb_wr_fire && lfb_flush_trig && !wc_v_q && (cur_cnt_q != 4'd0) && !slot_rdy_q[wr_slot_q]) begin
+                slot_len_q[wr_slot_q] <= cur_cnt_q;
+                slot_rdy_q[wr_slot_q] <= 1'b1;
+                wr_slot_q             <= next_wr_slot;
+                cur_cnt_q             <= 4'd0;
+            end
+
+            // DDR3 burst drain FSM
+            case (wc_dr_st_q)
+                WC_DR_IDLE: begin
+                    if (slot_rdy_q[rd_slot_q]) begin
+                        dr_idx_q   <= 3'd0;
+                        wc_dr_st_q <= WC_DR_PRE;
+                    end
+                end
+                WC_DR_PRE: begin
+                    dr_idx_q   <= 3'd0;
+                    wc_dr_st_q <= WC_DR_SEND;
+                end
+                WC_DR_SEND: begin
+                    if (lfb_ddr_rsp.ready) begin
+                        if (({1'b0, dr_idx_q} + 4'd1) == slot_len_q[rd_slot_q]) begin
+                            automatic logic [1:0] nrd = rd_slot_q + 2'd1;
+                            slot_rdy_q[rd_slot_q] <= 1'b0;
+                            rd_slot_q             <= nrd;
+                            dr_idx_q              <= 3'd0;
+                            wc_dr_st_q            <= slot_rdy_q[nrd] ? WC_DR_PRE : WC_DR_IDLE;
+                        end else begin
+                            dr_idx_q <= dr_idx_q + 3'd1;
+                        end
+                    end
+                end
+                default: wc_dr_st_q <= WC_DR_IDLE;
+            endcase
+        end
+    end
+
+    // 2-Way Priority-2 DDR3 Draw Arbiter (0 = lfb_wc/vbe/host/vga_dac > 1 = storm)
     logic       arb_locked_q;
     logic       arb_is_rd_q;
     logic       arb_owner_q;
@@ -334,8 +527,9 @@ module mga2064w_top
     logic       arb_sel;
 
     always_comb begin
-        arb_sel       = arb_locked_q ? arb_owner_q : !vga_ddr_req.valid;
-        ddr3_draw_req = arb_sel ? storm_ddr_req : vga_ddr_req;
+        mux_vga_ddr_req = lfb_ddr_req.valid ? lfb_ddr_req : vga_ddr_req;
+        arb_sel         = arb_locked_q ? arb_owner_q : !mux_vga_ddr_req.valid;
+        ddr3_draw_req   = arb_sel ? storm_ddr_req : mux_vga_ddr_req;
         if (arb_locked_q && arb_is_rd_q) ddr3_draw_req.valid = 1'b0;
     end
 
@@ -343,9 +537,11 @@ module mga2064w_top
         logic req_rdy;
         req_rdy       = ddr3_draw_rsp.ready && !(arb_locked_q && arb_is_rd_q);
         vga_ddr_rsp   = DDR3_RSP_IDLE; vga_ddr_rsp.rdata   = ddr3_draw_rsp.rdata;
+        lfb_ddr_rsp   = DDR3_RSP_IDLE; lfb_ddr_rsp.rdata   = ddr3_draw_rsp.rdata;
         storm_ddr_rsp = DDR3_RSP_IDLE; storm_ddr_rsp.rdata = ddr3_draw_rsp.rdata;
 
-        vga_ddr_rsp.ready   = req_rdy && !arb_sel;
+        lfb_ddr_rsp.ready   = req_rdy && !arb_sel &&  lfb_ddr_req.valid;
+        vga_ddr_rsp.ready   = req_rdy && !arb_sel && !lfb_ddr_req.valid;
         storm_ddr_rsp.ready = req_rdy &&  arb_sel;
 
         if (ddr3_draw_rsp.rvalid && arb_locked_q && arb_is_rd_q) begin
@@ -483,11 +679,11 @@ module mga2064w_top
                             default: ;
                         endcase
                     end
-                end else if (pci_cfg_std_lo) begin
+                end else if (pci_cfg_std_lo && !lfb_wc_busy) begin
                     cfg_pend_q <= 1'b1;
                 end
 
-                if (mgab1_valid && mgab1_we && mgab1_is_hstreg) begin
+                if (!lfb_wc_busy && mgab1_valid && mgab1_we && mgab1_is_hstreg) begin
                     case (mgab1_off[7:2])
                         6'h06: begin
                             if (mgab1_wdata[4]) vsyncpen_q <= 1'b0;
@@ -511,18 +707,18 @@ module mga2064w_top
 
     assign inta_n = ~((vsyncpen_q && vsyncien_q) || (vlinepen_q && vlineien_q));
 
-    assign storm_wr_valid     = mgab1_valid && mgab1_we && (mgab1_is_dmawin || mgab1_is_dwgreg);
+    assign storm_wr_valid     = !lfb_wc_busy && mgab1_valid && mgab1_we && (mgab1_is_dmawin || mgab1_is_dwgreg);
     assign storm_wr_is_dmawin = mgab1_is_dmawin;
     assign storm_wr_exec      = mgab1_off[8];
     assign storm_wr_reg       = mgab1_off[7:2];
     assign storm_wr_data      = mgab1_wdata;
-    assign idump_rd_valid     = mgab1_valid && !mgab1_we && mgab1_is_dmawin;
+    assign idump_rd_valid     = !lfb_wc_busy && mgab1_valid && !mgab1_we && mgab1_is_dmawin;
 
     logic pci_vmem_hit;
-    assign pci_vmem_hit = sel_rom || sel_bar1 || sel_vga_pci;
+    assign pci_vmem_hit = sel_rom || (sel_bar1 && !pci_m2t.we) || (sel_vga_pci && !sel_vga_wc);
 
     always_comb begin
-        vmem_valid  = vbe_pend_q || pci_vmem_hit || isa_mem_hit;
+        vmem_valid  = !lfb_wc_busy && (vbe_pend_q || pci_vmem_hit || isa_mem_hit);
         vmem_direct = vbe_pend_q || sel_rom || sel_bar1;
         vmem_is_vbe = vbe_pend_q || sel_rom;
         if (vbe_pend_q) begin
@@ -561,15 +757,15 @@ module mga2064w_top
             default: ;
         endcase
 
-        mgab1_ready = 1'b1;
+        mgab1_ready = !lfb_wc_busy;
         if (mgab1_is_dmawin)
-            mgab1_ready = mgab1_we ? storm_wr_ready : (idump_rd_ready || !dwg_busy);
+            mgab1_ready = !lfb_wc_busy && (mgab1_we ? storm_wr_ready : (idump_rd_ready || !dwg_busy));
         else if (mgab1_is_dwgreg)
-            mgab1_ready = mgab1_we ? storm_wr_ready : 1'b1;
+            mgab1_ready = !lfb_wc_busy && (mgab1_we ? storm_wr_ready : 1'b1);
         else if (mgab1_is_vgareg || mgab1_is_dac)
             mgab1_ready = (bs_st_q == BS_DONE) && !bs_src_isa_q;
 
-        rd_sel = 3'd5;
+        rd_sel = 3'd6;
         pci_t2m = PCI_T2M_IDLE;
         if (mgab1_valid) begin
             pci_t2m.devsel = 1'b1;
@@ -579,12 +775,19 @@ module mga2064w_top
             else if (mgab1_is_vgareg || mgab1_is_dac) rd_sel = 3'd2;
         end else if (pci_cfg_hit) begin
             pci_t2m.devsel = 1'b1;
-            pci_t2m.ready  = cfg_init_done_q && (pci_m2t.addr[7] ? 1'b1 : cfg_pend_q);
-            rd_sel         = pci_m2t.addr[7] ? 3'd5 : 3'd0;
+            pci_t2m.ready  = cfg_init_done_q && (pci_m2t.addr[7] ? !lfb_wc_busy : cfg_pend_q);
+            rd_sel         = pci_m2t.addr[7] ? 3'd6 : 3'd0;
+        end else if (lfb_wr_req) begin
+            pci_t2m.devsel = 1'b1;
+            pci_t2m.ready  = lfb_wr_rdy;
         end else if (pci_vmem_hit) begin
             pci_t2m.devsel = 1'b1;
-            pci_t2m.ready  = vmem_ready && !vbe_pend_q;
+            pci_t2m.ready  = vmem_ready && !vbe_pend_q && !lfb_wc_busy;
             rd_sel         = 3'd1;
+        end else if (pci_fast_3da_hit) begin
+            pci_t2m.devsel = 1'b1;
+            pci_t2m.ready  = !lfb_wc_busy;
+            rd_sel         = 3'd5;
         end else if (pci_io_vga_hit) begin
             pci_t2m.devsel = 1'b1;
             pci_t2m.ready  = (bs_st_q == BS_DONE) && !bs_src_isa_q;
@@ -597,13 +800,14 @@ module mga2064w_top
             3'd2:    pci_t2m.rdata = bs_rdata_q;
             3'd3:    pci_t2m.rdata = idump_rd_data;
             3'd4:    pci_t2m.rdata = {15'd0, hstreg_lo};
+            3'd5:    pci_t2m.rdata = {8'd0, fast_3da_rdata, 16'd0};
             default: pci_t2m.rdata = 32'd0;
         endcase
 
         isa_rsp = isa_rsp_idle();
         isa_rsp.claim   = isa_io_hit | isa_mem_hit;
         isa_rsp.iochrdy = isa_io_hit ? ((bs_st_q == BS_DONE) && bs_src_isa_q) :
-                          isa_mem_hit ? (vmem_ready && !vbe_pend_q && !pci_vmem_hit) : 1'b1;
+                          isa_mem_hit ? (vmem_ready && !vbe_pend_q && !pci_vmem_hit && !lfb_wc_busy) : 1'b1;
         isa_rsp.rdata   = isa_io_hit ? bs_rdata_q : vmem_rdata;
     end
 
@@ -614,6 +818,8 @@ module mga2064w_top
         .rst              (rst),
         .disp_de_cpu      (disp_de_cpu),
         .disp_vsync_cpu   (disp_vsync_cpu),
+        .fast_3da_clr     (fast_3da_clr),
+        .fast_3da_rdata   (fast_3da_rdata),
         .vga_io_valid     (vga_io_valid),
         .vga_io_we        (vga_io_we),
         .vga_io_port      (vga_io_port),
@@ -635,10 +841,12 @@ module mga2064w_top
         .vmem_be          (vmem_be),
         .vmem_rdata       (vmem_rdata),
         .vmem_ready       (vmem_ready),
-        .vmem_ram_en      (vmem_ram_en),
-        .vmem_win_mode    (vmem_win_mode),
-        .vga_mgamode      (vga_mgamode),
-        .vga_io_color_sel (vga_io_color_sel),
+        .vmem_ram_en       (vmem_ram_en),
+        .vmem_win_mode     (vmem_win_mode),
+        .vga_mgamode       (vga_mgamode),
+        .vga_io_color_sel  (vga_io_color_sel),
+        .vga_a0000_flat_ok (vga_a0000_flat_ok),
+        .vga_a0000_bank    (vga_a0000_bank),
         .vga_ddr_req      (vga_ddr_req),
         .vga_ddr_rsp      (vga_ddr_rsp),
         .scan_cfg         (scan_cfg),

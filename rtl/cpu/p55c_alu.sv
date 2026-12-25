@@ -200,8 +200,8 @@ module p55c_alu
     always_comb begin
         for (int i = 0; i < 32; i = i + 1) begin
             logic shl_bit, shr_bit;
-            shl_bit    = sh_cnt_i[0] ? ((i == 0) ? 1'b0 : shl_s2[i-1]) : shl_s2[i];
-            shr_bit    = sh_cnt_i[0] ? shr_s2[i+2] : shr_s2[i+1];
+            shl_bit    = sh_cnt_i[0] ? ((i == 0)  ? 1'b0 : shl_s2[i-1]) : shl_s2[i];
+            shr_bit    = sh_cnt_i[0] ? ((i == 31) ? 1'b0 : shr_s2[i+2]) : shr_s2[i+1];
             shl_m_c[i] = wmask[i] & shl_bit;
             shr_m_c[i] = wmask[i] & ((sh_sfill && sar_fill_mask[i]) | shr_bit);
         end

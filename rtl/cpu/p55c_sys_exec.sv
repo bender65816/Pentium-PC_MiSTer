@@ -97,8 +97,7 @@ module p55c_sys_exec
                               uop_seg : eff_seg;
 
     // Cycle-1 shared 32-bit descriptor/TSS linear address mux (32-bit add + 17-bit limit compare in Cycle 2).
-    logic [31:0] lin_base_c, lin_off_c, lim_rhs_c;
-    logic [16:0] lim_lhs17_c;
+    logic [31:0] lin_base_c, lin_off_c;
 
     always_comb begin
         logic       use_ldt, tss32;
@@ -107,50 +106,35 @@ module p55c_sys_exec
         tss32   = segs[SEG_TR].ar[3];
         dpl_c   = op_b[14:13];
 
-        lin_base_c  = segs[SEG_TR].base;
-        lin_off_c   = 32'd102;
-        lim_lhs17_c = 17'd0;
-        lim_rhs_c   = segs[SEG_TR].limit;
+        lin_base_c = segs[SEG_TR].base;
+        lin_off_c  = 32'd102;
 
         if (is_desc_chk_i) begin
             if (u_imm[3:0] == 4'd7) begin
-                lin_base_c  = idtr_base;
-                lin_off_c   = {21'd0, op_a[7:0], 3'b000};
-                lim_lhs17_c = {6'd0,  op_a[7:0], 3'b111};
-                lim_rhs_c   = {16'd0, idtr_lim};
+                lin_base_c = idtr_base;
+                lin_off_c  = {21'd0, op_a[7:0], 3'b000};
             end else if (u_imm[3:0] == 4'd1) begin
-                lin_base_c  = use_ldt ? segs[SEG_LDTR].base  : gdtr_base;
-                lin_off_c   = {16'd0, op_a[15:3], 3'b000};
-                lim_lhs17_c = {1'b0,  op_a[15:3], 3'b111};
-                lim_rhs_c   = use_ldt ? segs[SEG_LDTR].limit : {16'd0, gdtr_lim};
+                lin_base_c = use_ldt ? segs[SEG_LDTR].base  : gdtr_base;
+                lin_off_c  = {16'd0, op_a[15:3], 3'b000};
             end
         end else if (aux_op == SEGLD_DESC_ADDR) begin
-            lin_base_c  = use_ldt ? segs[SEG_LDTR].base  : gdtr_base;
-            lin_off_c   = {16'd0, op_a[15:3], 3'b000};
-            lim_lhs17_c = {1'b0,  op_a[15:3], 3'b111};
-            lim_rhs_c   = use_ldt ? segs[SEG_LDTR].limit : {16'd0, gdtr_lim};
+            lin_base_c = use_ldt ? segs[SEG_LDTR].base  : gdtr_base;
+            lin_off_c  = {16'd0, op_a[15:3], 3'b000};
         end else if (aux_op == SEGLD_RING_CHK) begin
-            lin_base_c  = segs[SEG_TR].base;
-            lin_off_c   = tss32 ? (32'd4 + {27'd0, dpl_c, 3'b000}) : (32'd2 + {28'd0, dpl_c, 2'b00});
-            lim_lhs17_c = lin_off_c[16:0] + 17'd5;
-            lim_rhs_c   = segs[SEG_TR].limit;
+            lin_base_c = segs[SEG_TR].base;
+            lin_off_c  = tss32 ? (32'd4 + {27'd0, dpl_c, 3'b000}) : (32'd2 + {28'd0, dpl_c, 2'b00});
         end else if (aux_op == SEGLD_IOBP_CHK) begin
-            automatic logic [17:0] iobp_p1 = {1'b0, op_a[15:0], 1'b1} + {4'd0, port_addr[15:3], 1'b1};
-            lin_base_c  = segs[SEG_TR].base;
-            lin_off_c   = {15'd0, ({1'b0, op_a[15:0]} + {4'd0, port_addr[15:3]})};
-            lim_lhs17_c = iobp_p1[17:1];
-            lim_rhs_c   = segs[SEG_TR].limit;
+            lin_base_c = segs[SEG_TR].base;
+            lin_off_c  = {15'd0, ({1'b0, op_a[15:0]} + {4'd0, port_addr[15:3]})};
         end else if (aux_op == SEGLD_VME_CHK) begin
-            lin_base_c  = segs[SEG_TR].base;
-            lin_off_c   = {16'd0, op_a[15:0]} + {27'h7FF_FFFF, op_b[7:3]};
-            lim_lhs17_c = lin_off_c[16:0];
-            lim_rhs_c   = segs[SEG_TR].limit;
+            lin_base_c = segs[SEG_TR].base;
+            lin_off_c  = {16'd0, op_a[15:0]} + {27'h7FF_FFFF, op_b[7:3]};
         end
     end
 
     logic [31:0] s1_op_a_q, s1_op_b_q, s1_lin_base_q, s1_lin_off_q;
     wire  [31:0] s1_lin_sum_q = s1_lin_base_q + s1_lin_off_q;
-    logic        s1_lim_gt_q;
+    logic        s1_is_desc_chk_q;
     logic        s1_tr_vme_bad_q;
     logic        s1_bound_fail_q;
     logic        s1_is_ltr_q;
@@ -191,7 +175,7 @@ module p55c_sys_exec
             s1_op_b_q          <= op_b;
             s1_lin_base_q      <= lin_base_c;
             s1_lin_off_q       <= lin_off_c;
-            s1_lim_gt_q        <= (lim_rhs_c[31:17] == 15'd0) && (lim_lhs17_c > lim_rhs_c[16:0]);
+            s1_is_desc_chk_q   <= is_desc_chk_i;
             s1_tr_vme_bad_q    <= !segs[SEG_TR].usable || (segs[SEG_TR].limit < 32'd103);
             s1_bound_fail_q    <= bnd_fail_c;
             s1_is_ltr_q        <= !u_imm[0] && dec_modrm[3];
@@ -210,6 +194,39 @@ module p55c_sys_exec
                                   (dec_opcode == 8'hCE) ? 8'd4 : dec_imm8;
             s1_cur_seg_q       <= segs[seg_mux_idx];
         end
+    end
+
+    // Cycle-2 limit comparison purely from registered s1_*_q and committed arch state.
+    logic s1_lim_gt_q;
+    always_comb begin
+        logic        s2_use_ldt;
+        logic [16:0] s2_lim_lhs17;
+        logic [31:0] s2_lim_rhs;
+        s2_use_ldt   = s1_op_a_q[2];
+        s2_lim_lhs17 = 17'd0;
+        s2_lim_rhs   = segs[SEG_TR].limit;
+        if (s1_is_desc_chk_q) begin
+            if (s1_u_imm4_q == 4'd7) begin
+                s2_lim_lhs17 = {6'd0, s1_op_a_q[7:0], 3'b111};
+                s2_lim_rhs   = {16'd0, idtr_lim};
+            end else if (s1_u_imm4_q == 4'd1) begin
+                s2_lim_lhs17 = {1'b0, s1_op_a_q[15:3], 3'b111};
+                s2_lim_rhs   = s2_use_ldt ? segs[SEG_LDTR].limit : {16'd0, gdtr_lim};
+            end
+        end else if (s1_aux_op_q == SEGLD_DESC_ADDR) begin
+            s2_lim_lhs17 = {1'b0, s1_op_a_q[15:3], 3'b111};
+            s2_lim_rhs   = s2_use_ldt ? segs[SEG_LDTR].limit : {16'd0, gdtr_lim};
+        end else if (s1_aux_op_q == SEGLD_RING_CHK) begin
+            s2_lim_lhs17 = s1_lin_off_q[16:0] + 17'd5;
+            s2_lim_rhs   = segs[SEG_TR].limit;
+        end else if (s1_aux_op_q == SEGLD_IOBP_CHK) begin
+            s2_lim_lhs17 = s1_lin_off_q[16:0] + 17'd1;
+            s2_lim_rhs   = segs[SEG_TR].limit;
+        end else if (s1_aux_op_q == SEGLD_VME_CHK) begin
+            s2_lim_lhs17 = s1_lin_off_q[16:0];
+            s2_lim_rhs   = segs[SEG_TR].limit;
+        end
+        s1_lim_gt_q = (s2_lim_rhs[31:17] == 15'd0) && (s2_lim_lhs17 > s2_lim_rhs[16:0]);
     end
 
     // Cycle-2 evaluation purely from registered s1_*_q and committed arch state.
@@ -898,7 +915,7 @@ module p55c_sys_exec
 
                     4'd8: begin uzf = eflags[FL_NT]; res = segs[SEG_TR].base; end
                     4'd9: begin uzf = (cpl == 2'd0) && s1_op32_q && s1_op_a_q[FL_VM]; end
-                    4'd10: begin res = (s1_op_b_q[1:0] == 2'd2) ? (s1_op_a_q & ~(32'd1 << FL_NT)) : s1_op_a_q; end
+                    4'd10: begin res = (s1_op_b_q[1:0] == 2'd2) ? (eflags & ~(32'd1 << FL_NT)) : eflags; end
                     4'd11: begin
                         fl_new = (s1_op_a_q & 32'h003F_7FD5) | 32'h0000_0002;
                         if (s1_op_b_q[1:0] == 2'd1) fl_new[FL_NT] = 1'b1;

@@ -1306,13 +1306,16 @@ module p55c_core
     (* keep = 1 *) wire d2_ctx_en_3 = d2_force_ctx || (d2_ctx_issue_early && (!m1_need_tlb_hit || m1_dtlb_hit) && (!m2_need_hit || l1d_m1_hit));
     (* keep = 1 *) wire d2_ctx_en_4 = d2_force_ctx || (d2_ctx_issue_early && (!m1_need_tlb_hit || m1_dtlb_hit) && (!m2_need_hit || l1d_m1_hit));
     (* keep = 1 *) wire d2_ctx_en_5 = d2_force_ctx || (d2_ctx_issue_early && (!m1_need_tlb_hit || m1_dtlb_hit) && (!m2_need_hit || l1d_m1_hit));
-    // Drop !front_flush from d2_uop_q clock enables (d2_val_q clears on front_flush), breaking #1 full-chip path.
+    // Drop !front_flush from d2_uop_q clock enables (d2_val_q clears on front_flush) and keep
+    // late l1d_m1_hit at one single final 4-LUT driving |ena directly (hard_rst folded in).
     (* keep = 1 *) wire d2_uop_fast_early = !inject_urom_wb && !d2_early_all && !d1_mode_hold && dec_valid && !dec_use_urom && !fstr_cand_c;
-    (* keep = 1 *) wire d2_uop_urom_early = !inject_urom_wb && urom_active_q && !urom_fetch_q &&
-                                            (urom_latch_q || (urom_stream_q && d2_can_adv_c));
-    (* keep = 1 *) wire d2_uop_fstr_early = !inject_urom_wb && fstr_active_q && fstr_run_q && fstr_can_issue_c && (!d2_val_q || d2_can_adv_c);
-    (* keep = 1 *) wire d2_uop_en_0 = d2_uop_urom_early || d2_uop_fstr_early || (d2_uop_fast_early && (!m1_need_tlb_hit || m1_dtlb_hit) && (!m2_need_hit || l1d_m1_hit));
-    (* keep = 1 *) wire d2_uop_en_1 = d2_uop_urom_early || d2_uop_fstr_early || (d2_uop_fast_early && (!m1_need_tlb_hit || m1_dtlb_hit) && (!m2_need_hit || l1d_m1_hit));
+    wire d2_uop_urom_go_c = !inject_urom_wb && urom_active_q && !urom_fetch_q;
+    wire d2_uop_fstr_go_c = !inject_urom_wb && fstr_active_q && fstr_run_q && fstr_can_issue_c;
+    (* keep = 1 *) wire d2_uop_no_hit_c   = hard_rst || (d2_uop_urom_go_c && urom_latch_q) || (d2_uop_fstr_go_c && !d2_val_q);
+    (* keep = 1 *) wire d2_uop_need_hit_c = (d2_uop_fast_early || (!d2_early_all && ((d2_uop_urom_go_c && urom_stream_q) || d2_uop_fstr_go_c))) &&
+                                            (!m1_need_tlb_hit || m1_dtlb_hit);
+    (* keep = 1 *) wire d2_uop_en_0 = d2_uop_no_hit_c || (d2_uop_need_hit_c && (!m2_need_hit || l1d_m1_hit));
+    (* keep = 1 *) wire d2_uop_en_1 = d2_uop_no_hit_c || (d2_uop_need_hit_c && (!m2_need_hit || l1d_m1_hit));
     wire fstr_init_ld_c    = fstr_active_q && fstr_init_q && pipe_empty;
     wire fstr_step_early_c = fstr_active_q && fstr_run_q && fstr_can_issue_c &&
                              !fstr_zero_q && (!fstr_is_movs_c || fstr_phase_q);
@@ -1437,33 +1440,29 @@ module p55c_core
 
     logic d2_uop_is_serial_q;
 
-    uop_t d2_next_uop_c;
-    assign d2_next_uop_c = fstr_active_q ? fstr_uop_c : (urom_active_q ? urom_q : dec_fast_uop);
+    uop_t d2_next_uop_c, d2_next_uop_rst_c;
+    assign d2_next_uop_c     = fstr_active_q ? fstr_uop_c : (urom_active_q ? urom_q : dec_fast_uop);
+    assign d2_next_uop_rst_c = hard_rst ? '0 : d2_next_uop_c;
 
     always_ff @(posedge clk_cpu) begin
-        if (hard_rst) begin
-            d2_uop_q           <= '0;
-            d2_uop_is_serial_q <= 1'b0;
-        end else begin
-            if (d2_uop_en_0) begin
-                d2_uop_q.u_end     <= d2_next_uop_c.u_end;
-                d2_uop_q.alu_op    <= d2_next_uop_c.alu_op;
-                d2_uop_q.dst       <= d2_next_uop_c.dst;
-                d2_uop_q.src_a     <= d2_next_uop_c.src_a;
-                d2_uop_q.src_b     <= d2_next_uop_c.src_b;
-                d2_uop_q.seg_sel   <= d2_next_uop_c.seg_sel;
-                d2_uop_q.mem_op    <= d2_next_uop_c.mem_op;
-                d2_uop_q.sz_mode   <= d2_next_uop_c.sz_mode;
-                d2_uop_q.flag_mode <= d2_next_uop_c.flag_mode;
-                d2_uop_q.br_op     <= d2_next_uop_c.br_op;
-                d2_uop_q.agu_mode  <= d2_next_uop_c.agu_mode;
-                d2_uop_is_serial_q <= fstr_active_q ? 1'b0 : is_serial_uop(d2_next_uop_c);
-            end
-            if (d2_uop_en_1) begin
-                d2_uop_q.aux_op    <= d2_next_uop_c.aux_op;
-                d2_uop_q.u_target  <= d2_next_uop_c.u_target;
-                d2_uop_q.u_imm     <= d2_next_uop_c.u_imm;
-            end
+        if (d2_uop_en_0) begin
+            d2_uop_q.u_end     <= d2_next_uop_rst_c.u_end;
+            d2_uop_q.alu_op    <= d2_next_uop_rst_c.alu_op;
+            d2_uop_q.dst       <= d2_next_uop_rst_c.dst;
+            d2_uop_q.src_a     <= d2_next_uop_rst_c.src_a;
+            d2_uop_q.src_b     <= d2_next_uop_rst_c.src_b;
+            d2_uop_q.seg_sel   <= d2_next_uop_rst_c.seg_sel;
+            d2_uop_q.mem_op    <= d2_next_uop_rst_c.mem_op;
+            d2_uop_q.sz_mode   <= d2_next_uop_rst_c.sz_mode;
+            d2_uop_q.flag_mode <= d2_next_uop_rst_c.flag_mode;
+            d2_uop_q.br_op     <= d2_next_uop_rst_c.br_op;
+            d2_uop_q.agu_mode  <= d2_next_uop_rst_c.agu_mode;
+            d2_uop_is_serial_q <= hard_rst ? 1'b0 : (fstr_active_q ? 1'b0 : is_serial_uop(d2_next_uop_c));
+        end
+        if (d2_uop_en_1) begin
+            d2_uop_q.aux_op    <= d2_next_uop_rst_c.aux_op;
+            d2_uop_q.u_target  <= d2_next_uop_rst_c.u_target;
+            d2_uop_q.u_imm     <= d2_next_uop_rst_c.u_imm;
         end
     end
 
@@ -2959,7 +2958,7 @@ module p55c_core
     logic ex_s1_done_q;
     wire  ex_s1_latch = !ex_s1_done_q;
 
-    logic [31:0] ex_op_a_raw, ex_op_b_raw, ex_dst_old_raw, ex_shd_s1;
+    logic [31:0] ex_op_a_raw, ex_sys_op_a, ex_op_b_raw, ex_dst_old_raw, ex_shd_s1;
     logic [31:0] ex_op_a, ex_op_b, alu_op_a, alu_op_b, ex_flags_in;
     logic [4:0]  ex_sh_cnt_c;
     logic [31:0] ex_s1_am_q, ex_s1_bm_q;
@@ -2998,6 +2997,10 @@ module p55c_core
         base_a_raw     = m2_ex_q.src_a_is_efl ? ex_flags_in :
                          m2_ex_q.src_a_is_mem ? m2_ex_q.mem_rdata[31:0] : m2_ex_q.val_a;
         ex_op_a_raw    = ex_wb_a_hit ? ex_wb_q.dst_val : ex_esp_a_hit ? ex_wb_esp_alu_q : base_a_raw;
+        // u_sys_exec never consumes forwarded EFLAGS on op_a (imm=10 uses committed .eflags).
+        ex_sys_op_a    = ex_wb_a_hit  ? ex_wb_q.dst_val :
+                         ex_esp_a_hit ? ex_wb_esp_alu_q :
+                         (m2_ex_q.src_a_is_mem ? m2_ex_q.mem_rdata[31:0] : m2_ex_q.val_a);
 
         ex_wb_b_hit    = ex_wb_dst_we_b_q && m2_ex_wb_b_match_q;
         ex_esp_b_hit   = ex_wb_esp_we_b_q && m2_ex_q.src_b_is_esp;
@@ -3119,7 +3122,7 @@ module p55c_core
         .dec_modrm        (m2_ex_q.meta.modrm),
         .dec_op32         (m2_ex_q.meta.op32),
         .dec_imm8         (m2_ex_q.meta.imm8),
-        .op_a             (ex_op_a_raw),
+        .op_a             (ex_sys_op_a),
         .op_b             (ex_op_b_raw),
         .bnd_lo           (ex_wb_a_hit ? ex_wb_q.dst_val : m2_ex_q.val_a),
         .bnd_hi           (ex_wb_b_hit ? ex_wb_q.dst_val : m2_ex_q.val_b),
@@ -3809,7 +3812,8 @@ module p55c_core
         wb_merge_sz = ((m2_ex_q.eff_sz == OSZ_8) &&
                        (m2_ex_q.eff_alu == ALU_MUL_U || m2_ex_q.eff_alu == ALU_MUL_S ||
                         m2_ex_q.eff_alu == ALU_DIV_U || m2_ex_q.eff_alu == ALU_DIV_S)) ? OSZ_16 : m2_ex_q.eff_sz;
-        ex_out_c.dst_val = (ex_out_c.dst_id < 5'd8) ?
+        ex_out_c.dst_val = m2_ex_q.meta.fstr_step ? nsi_arch :
+                           (ex_out_c.dst_id < 5'd8) ?
                            merge_reg_val(ex_dst_old_raw, res_v, wb_merge_sz, m2_ex_q.dst_hi8) :
                            res_v;
         ex_out_c.esp_val       = m2_ex_q.meta.fstr_step ? next_cx  : esp_v;
@@ -3820,7 +3824,6 @@ module p55c_core
             ex_out_c.str_di_we  = 1'b1;
             ex_out_c.str_cx_we  = (m2_ex_q.meta.rep != 2'd0);
             ex_out_c.rep_yield  = m2_ex_q.meta.fstr_yield;
-            ex_out_c.dst_val    = nsi_arch;
         end
         ex_out_c.flags_we      = m2_ex_q.valid && fl_do && !flt_v;
         ex_out_c.flags_val     = fl_v;

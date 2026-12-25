@@ -106,9 +106,10 @@ module mpu401_game_lm78 (
     logic [7:0]  dds_pre_q;
     logic [19:0] dds_acc_q;
     logic        tempo_pend_q;
+    logic [10:0] tempo_x_k_q;
 
     (* multstyle = "dsp" *) wire [11:0] tempo_mul_w = tempo_q * timebase_k_q;
-    wire [10:0] tempo_x_k = tempo_mul_w[10:0];
+    wire [10:0] tempo_x_k = tempo_x_k_q;
 
     wire        dds_pre_hit    = (dds_pre_q >= dds_pre_max);
     wire [20:0] dds_acc_next   = {1'b0, dds_acc_q} + {10'd0, tempo_x_k};
@@ -499,6 +500,7 @@ module mpu401_game_lm78 (
             dds_half_q      <= 1'b0;
             dds_acc_q       <= 20'd0;
             tempo_pend_q    <= 1'b0;
+            tempo_x_k_q     <= 11'd500;
             hexp_q          <= HEXP_NONE;
             send_only_q     <= 1'b0;
             pending_cmd_q   <= 8'h00;
@@ -563,6 +565,7 @@ module mpu401_game_lm78 (
             end
 
             // ---- Tempo DDS ----
+            tempo_x_k_q <= tempo_mul_w[10:0];
             if (dds_pre_hit) begin
                 dds_pre_q  <= 8'd0;
                 dds_half_q <= ~dds_half_q;

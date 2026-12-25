@@ -12,6 +12,7 @@ module superio_w83977tf
     input  logic               clk_cpu,
     input  logic               pci_ce,
     input  logic [1:0]         cfg_cpu_freq,
+    input  logic               cfg_pci_div3,
     input  logic               rst,
     input  logic               por_rst,
     input  isa_req_t           isa_req,
@@ -329,6 +330,7 @@ module superio_w83977tf
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
         .cfg_cpu_freq(cfg_cpu_freq),
+        .cfg_pci_div3(cfg_pci_div3),
         .rst         (sub_rst),
         .io_sel_base (sel_lpt_base),
         .io_sel_ecp  (sel_lpt_ecp),
@@ -354,15 +356,18 @@ module superio_w83977tf
     logic       com1_irq, com2_irq;
     logic       com2_txd_unused, com2_rts_unused, com2_dtr_unused;
 
-    // Shared exact 1.8432 MHz UART clock tick on pci_ce (modulus 15625 across 40/37.5/30/33.33 MHz).
+    // Shared 1.8432 MHz UART clock tick on pci_ce (modulus 15625 across 85/80/90/100 MHz & /2 or /3 PCI).
     logic [13:0] uart_std_dds_q;
     logic [14:0] uart_std_inc;
     always_comb begin
-        case (cfg_cpu_freq)
-            2'd0: uart_std_inc = 15'd720; // 40.00 MHz * 720 / 15625 = 1,843,200.0 Hz
-            2'd1: uart_std_inc = 15'd768; // 37.50 MHz * 768 / 15625 = 1,843,200.0 Hz
-            2'd2: uart_std_inc = 15'd960; // 30.00 MHz * 960 / 15625 = 1,843,200.0 Hz
-            2'd3: uart_std_inc = 15'd864; // 33.33 MHz * 864 / 15625 = 1,843,200.0 Hz
+        case ({cfg_pci_div3, cfg_cpu_freq})
+            3'b0_00: uart_std_inc = 15'd678;  // 42.50 MHz (85/2)
+            3'b1_00: uart_std_inc = 15'd1016; // 28.33 MHz (85/3)
+            3'b0_01: uart_std_inc = 15'd720;  // 40.00 MHz (80/2)
+            3'b1_01: uart_std_inc = 15'd1080; // 26.67 MHz (80/3)
+            3'b0_10,
+            3'b1_10: uart_std_inc = 15'd960;  // 30.00 MHz (90/3)
+            default: uart_std_inc = 15'd864;  // 33.33 MHz (100/3)
         endcase
     end
     wire  [14:0] uart_std_dds_next = {1'b0, uart_std_dds_q} + uart_std_inc;
@@ -385,6 +390,7 @@ module superio_w83977tf
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
         .cfg_cpu_freq   (cfg_cpu_freq),
+        .cfg_pci_div3   (cfg_pci_div3),
         .std_18432_tick (uart_18432_tick),
         .rst            (sub_rst),
         .io_sel     (sel_com1),
@@ -409,6 +415,7 @@ module superio_w83977tf
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
         .cfg_cpu_freq   (cfg_cpu_freq),
+        .cfg_pci_div3   (cfg_pci_div3),
         .std_18432_tick (uart_18432_tick),
         .rst            (sub_rst),
         .io_sel     (sel_com2),
@@ -461,6 +468,7 @@ module superio_w83977tf
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
         .cfg_cpu_freq(cfg_cpu_freq),
+        .cfg_pci_div3(cfg_pci_div3),
         .rst         (sub_rst),
         .io_sel_mpu  (sel_mpu),
         .io_sel_game (sel_game),

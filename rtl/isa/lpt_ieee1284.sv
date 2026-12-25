@@ -8,6 +8,7 @@ module lpt_ieee1284 (
     input  logic               clk_cpu,
     input  logic               pci_ce,
     input  logic [1:0]         cfg_cpu_freq,
+    input  logic               cfg_pci_div3,
     input  logic               rst,
     input  logic               io_sel_base,   // base + 0..7 (default 0x378..0x37F)
     input  logic               io_sel_ecp,    // base + 0x400..0x402 (default 0x778..0x77A)
@@ -47,11 +48,14 @@ module lpt_ieee1284 (
     logic        dss_active_q;
 
     always_comb begin
-        case (cfg_cpu_freq)
-            2'd0: dss_tick_max = 13'd5713; // 40.00 MHz / 7000 Hz - 1
-            2'd1: dss_tick_max = 13'd5356; // 37.50 MHz / 7000 Hz - 1
-            2'd2: dss_tick_max = 13'd4285; // 30.00 MHz / 7000 Hz - 1
-            2'd3: dss_tick_max = 13'd4761; // 33.33 MHz / 7000 Hz - 1
+        case ({cfg_pci_div3, cfg_cpu_freq})
+            3'b0_00: dss_tick_max = 13'd6070; // 42.50 MHz (85/2) / 7000 Hz - 1
+            3'b1_00: dss_tick_max = 13'd4047; // 28.33 MHz (85/3) / 7000 Hz - 1
+            3'b0_01: dss_tick_max = 13'd5713; // 40.00 MHz (80/2) / 7000 Hz - 1
+            3'b1_01: dss_tick_max = 13'd3809; // 26.67 MHz (80/3) / 7000 Hz - 1
+            3'b0_10,
+            3'b1_10: dss_tick_max = 13'd4285; // 30.00 MHz (90/3) / 7000 Hz - 1
+            default: dss_tick_max = 13'd4761; // 33.33 MHz (100/3) / 7000 Hz - 1
         endcase
     end
 

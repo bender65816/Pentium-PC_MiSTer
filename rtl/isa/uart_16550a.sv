@@ -11,6 +11,7 @@ module uart_16550a #(
     input  logic        clk_cpu,
     input  logic        pci_ce,
     input  logic [1:0]  cfg_cpu_freq,
+    input  logic        cfg_pci_div3,
     input  logic        std_18432_tick,
     input  logic        rst,
     input  logic        io_sel,
@@ -57,11 +58,14 @@ module uart_16550a #(
     logic [15:0] dl_cnt_q;
 
     always_comb begin
-        case (cfg_cpu_freq)
-            2'd0: ext_dds_mod = 23'd5000000; // 40.00 MHz / 8
-            2'd1: ext_dds_mod = 23'd4687500; // 37.50 MHz / 8
-            2'd2: ext_dds_mod = 23'd3750000; // 30.00 MHz / 8
-            2'd3: ext_dds_mod = 23'd4166667; // 33.33 MHz / 8
+        case ({cfg_pci_div3, cfg_cpu_freq})
+            3'b0_00: ext_dds_mod = 23'd5312500; // 42.50 MHz (85/2) / 8
+            3'b1_00: ext_dds_mod = 23'd3541667; // 28.33 MHz (85/3) / 8
+            3'b0_01: ext_dds_mod = 23'd5000000; // 40.00 MHz (80/2) / 8
+            3'b1_01: ext_dds_mod = 23'd3333333; // 26.67 MHz (80/3) / 8
+            3'b0_10,
+            3'b1_10: ext_dds_mod = 23'd3750000; // 30.00 MHz (90/3) / 8
+            default: ext_dds_mod = 23'd4166667; // 33.33 MHz (100/3) / 8
         endcase
     end
 

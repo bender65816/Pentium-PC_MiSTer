@@ -244,7 +244,7 @@ module tb_pentium_full_wrap
         .rst           (rst),
         .pc_rst        (pc_rst),
         .por_rst       (por_rst),
-        .cfg_cpu_freq     (2'd0),
+        .cfg_cpu_freq     (2'd1),
         .cfg_pci_div3     (cfg_pci_div3),
         .cfg_vga_a0000_wc (cfg_vga_a0000_wc),
         .cfg_id_440fx     (cfg_id_440fx),

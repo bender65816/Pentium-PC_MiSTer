@@ -50,6 +50,7 @@ module p1d_syn_top
         .clk_cpu       (clk_cpu),
         .pci_ce        (1'b1),
         .cfg_cpu_freq  (cfg_cpu_freq),
+        .cfg_pci_div3  (1'b0),
         .rst           (rst),
         .por_rst       (rst),
         .isa_req       (isa_req),

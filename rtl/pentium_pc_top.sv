@@ -377,6 +377,7 @@ module pentium_pc_top
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .cfg_cpu_freq  (cfg_cpu_freq_q),
+        .cfg_pci_div3  (cfg_pci_div3_q),
         .rst           (sub_rst_other_q),
         .por_rst       (por_rst),
         .isa_req       (isa_req),

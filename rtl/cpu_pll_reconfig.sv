@@ -3,10 +3,10 @@
 //
 // Cyclone V runtime CPU PLL reconfiguration controller (50 MHz CLK_50M domain).
 // Programs integer 50%-duty M and C0 dividers via Altera pll_cfg for OSD presets:
-//   2'd0:  80.000 MHz (M = 16 [8+8],   VCO =  800 MHz, C0 = 10 [5+5])
-//   2'd1:  75.000 MHz (M = 18 [9+9],   VCO =  900 MHz, C0 = 12 [6+6])
-//   2'd2:  90.000 MHz (M = 18 [9+9],   VCO =  900 MHz, C0 = 10 [5+5])
-//   2'd3: 100.000 MHz (M = 20 [10+10], VCO = 1000 MHz, C0 = 10 [5+5])
+//   2'd0:  85.000 MHz (M = 17 [9+8 odd], VCO =  850 MHz, C0 = 10 [5+5])
+//   2'd1:  80.000 MHz (M = 16 [8+8],     VCO =  800 MHz, C0 = 10 [5+5])
+//   2'd2:  90.000 MHz (M = 18 [9+9],     VCO =  900 MHz, C0 = 10 [5+5])
+//   2'd3: 100.000 MHz (M = 20 [10+10],   VCO = 1000 MHz, C0 = 10 [5+5])
 
 module cpu_pll_reconfig (
     input  logic        clk_50m,
@@ -60,13 +60,13 @@ module cpu_pll_reconfig (
     logic [31:0] m_reg_val, c0_reg_val;
     always_comb begin
         case (tgt_freq_q)
-            2'd0: begin // 80 MHz: M = 8+8 = 16 (800 MHz), C0 = 5+5 = 10
-                m_reg_val  = {16'h0000, 8'd8,  8'd8};
+            2'd0: begin // 85 MHz: M = 9+8 = 17 (odd_div=1, 850 MHz), C0 = 5+5 = 10
+                m_reg_val  = {16'h0002, 8'd9,  8'd8};
                 c0_reg_val = {16'h0000, 8'd5,  8'd5};
             end
-            2'd1: begin // 75 MHz: M = 9+9 = 18 (900 MHz), C0 = 6+6 = 12
-                m_reg_val  = {16'h0000, 8'd9,  8'd9};
-                c0_reg_val = {16'h0000, 8'd6,  8'd6};
+            2'd1: begin // 80 MHz: M = 8+8 = 16 (800 MHz), C0 = 5+5 = 10
+                m_reg_val  = {16'h0000, 8'd8,  8'd8};
+                c0_reg_val = {16'h0000, 8'd5,  8'd5};
             end
             2'd2: begin // 90 MHz: M = 9+9 = 18 (900 MHz), C0 = 5+5 = 10
                 m_reg_val  = {16'h0000, 8'd9,  8'd9};

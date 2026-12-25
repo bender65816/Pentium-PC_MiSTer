@@ -113,7 +113,7 @@ module p55c_core
     // =========================================================================
     // Pipeline Control, Flush & Stall Wires
     // =========================================================================
-    logic        pipe_flush_wb;
+    (* maxfan = 64 *) logic pipe_flush_wb;
     logic [31:0] redir_eip_wb;
     wire         front_flush     = pipe_flush_wb;
     wire  [31:0] front_redir_eip = redir_eip_wb;
@@ -124,7 +124,7 @@ module p55c_core
     logic        m2_stall;
     logic        m2_stall_early;
     logic        m2_need_hit;
-    logic        ex_stall;
+    (* maxfan = 64 *) logic ex_stall;
     logic        wb_stall;
     logic        a1_ld_hazard;
     logic        d2_ret_stall;
@@ -133,7 +133,7 @@ module p55c_core
     logic [31:0] invlpg_vaddr_r;
     logic        l1i_inv_all;
 
-    logic                   stall_from_ex;
+    (* maxfan = 64 *) logic stall_from_ex;
     logic                   m2_early_all;
     (* keep = 1 *) logic    stall_from_m2;
     (* keep = 1 *) logic    m1_early_all;
@@ -668,6 +668,7 @@ module p55c_core
     logic        dec_is_fpu, dec_is_mmx, dec_is_fwait, dec_fpu_mem_rd;
     fpu_mem_sz_e dec_fpu_mem_sz;
 
+    (* keep = 1 *) logic d1_stall_early_c;
     (* keep = 1 *) logic d1_stall;
     logic        urom_active_q;
     logic        urom_fetch_q;
@@ -743,7 +744,9 @@ module p55c_core
         .clk_cpu             (clk_cpu),
         .rst                 (hard_rst),
         .flush               (front_flush),
-        .d1_stall            (d1_stall),
+        .d1_stall_early      (d1_stall_early_c),
+        .d1_m2_need_hit      (m2_need_hit),
+        .d1_l1d_m1_hit       (l1d_m1_hit),
         .default_32          (default_32_dec_q),
         .fusion_en_i         (!eflags_q[FL_TF] && (dr7_q[7:0] == 8'd0)),
         .cs_base_lo4_i       (seg_q[SEG_CS].base[3:0]),
@@ -1229,7 +1232,8 @@ module p55c_core
     (* keep = 1 *) wire d1_mode_hold = urom_active_q || fstr_active_q || serial_wait_q || halted_q || shutdown_q || wb_async_pend;
     wire d1_early_all = d2_early_all || d1_mode_hold;
 
-    assign d1_stall    = d2_early_all || d1_mode_hold || (m1_need_tlb_hit && !m1_dtlb_hit) || (m2_need_hit && !l1d_m1_hit);
+    assign d1_stall_early_c = d2_early_all || d1_mode_hold || (m1_need_tlb_hit && !m1_dtlb_hit);
+    assign d1_stall         = d1_stall_early_c || (m2_need_hit && !l1d_m1_hit);
 
     wire        urom_cur_serial_c = is_serial_uop(urom_q);
     wire [10:0] urom_seq_next_c   = (urom_q.br_op == BR_UBR_ALW) ? urom_q.u_target : (urom_pc_q + 11'd1);
@@ -2134,6 +2138,7 @@ module p55c_core
     logic [15:0] a1_fast_lin16;
 
     (* keep = 1 *) logic [2:0]  a1_idx_disp_lo3;
+    (* keep = 1 *) logic        a1_cross_m2_c, a1_cross_m4_c, a1_cross_m8_c;
     (* keep = 1 *) logic [31:0] a1_idx_lin_c, a1_idx_ea_c;
 
     always_comb begin
@@ -2169,8 +2174,13 @@ module p55c_core
                       (a1_snarf_idx_en_q ? a1_snarf_idx_val_q : d2_a1_q.agu_idx_val);
 
         // Pre-add early idx_sh + disp so late base_v traverses only a single 32-bit carry chain.
+        // Evaluate 8-byte boundary crossing directly in three 6-LUTs of {base_v[2:0], a1_idx_disp_lo3[2:0]}
+        // so cross_8b bypasses both the 32-bit lin32_fast carry chain and a trailing 4-bit adder.
         a1_idx_disp_lo3 = idx_sh[2:0] + d2_a1_q.lin_disp32[2:0];
         lin_lo3_fast    = base_v[2:0] + a1_idx_disp_lo3;
+        a1_cross_m2_c   = (lin_lo3_fast == 3'd7);
+        a1_cross_m4_c   = (lin_lo3_fast >= 3'd5);
+        a1_cross_m8_c   = (lin_lo3_fast != 3'd0);
         a1_idx_lin_c    = idx_sh + d2_a1_q.lin_disp32;
         lin32_fast      = base_v + a1_idx_lin_c;
         a1_fast_lin16   = lin32_fast[15:0];
@@ -2222,7 +2232,10 @@ module p55c_core
         a1_out_c.ea            = ea_c;
         a1_out_c.lin_addr      = lin_c;
         a1_out_c.cross_8b      = !is_io_c && (is_rd_c || is_wr_c) &&
-                                 (({1'b0, lin_lo3_fast} + mbytes_c) > 4'd8);
+                                 ((mbytes_c[1] && a1_cross_m2_c) ||
+                                  (mbytes_c[2] && a1_cross_m4_c) ||
+                                  (mbytes_c[3] && a1_cross_m8_c) ||
+                                  (mbytes_c[3] && mbytes_c[1]));
         a1_out_c.seg_chk_lim   = is_seg_c && !flat_ok && !seg_ar_err && !d2_a1_q.fault_valid;
         a1_out_c.seg_exp_dn    = (cr0_q[0] && !eflags_q[17] && !in_smm_q) &&
                                  !d2_a1_q.seg_ar321[2] && d2_a1_q.seg_ar321[1];
@@ -3195,11 +3208,11 @@ module p55c_core
                                     (m2_ex_q.meta.is_mem && !m2_ex_q.meta.opcode[0]) ||
                                     (m2_ex_q.meta.opcode[2:0] == 3'd6)) && (m2_ex_q.meta.modrm[5:4] == 2'b11)) ||
                                   (!m2_ex_q.meta.is_mem && (m2_ex_q.meta.opcode[2:0] == 3'd1) && (m2_ex_q.meta.modrm == 8'hFA)));
+    (* keep = 1 *) wire fpu_fault_any_c = fpu_rsp.fault_ud || fpu_rsp.fault_nm || fpu_rsp.fault_mf;
     wire        fpu_done_c      = is_fpu_uop && ex_s1_done_q && (
                                   fpu_no_cmd ||
                                   (fpu_issued_q && (fpu_rsp.wb_valid || fpu_div_launched_q)) ||
-                                  ((fpu_issued_q || ex_fpu_cmd_val_q) &&
-                                   (fpu_rsp.fault_ud || fpu_rsp.fault_nm || fpu_rsp.fault_mf)));
+                                  ((fpu_issued_q || ex_fpu_cmd_val_q) && fpu_fault_any_c));
 
     wire        ex_hold_fpu_s1_c = m2_ex_q.valid && !m2_ex_q.fault_valid && m2_ex_q.is_fpu_op && !ex_s1_done_q;
     wire [31:0] fpu_fip_eip_c    = ex_hold_fpu_s1_c ? m2_ex_q.meta.eip : m1_m2_q.meta.eip;

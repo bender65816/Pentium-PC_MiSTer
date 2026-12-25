@@ -12,7 +12,9 @@ module p55c_decode
     input  logic         clk_cpu,
     input  logic         rst,
     input  logic         flush,
-    input  logic         d1_stall,
+    input  logic         d1_stall_early,
+    input  logic         d1_m2_need_hit,
+    input  logic         d1_l1d_m1_hit,
 
     // Current mode defaults (from CS.D / CR0.PE / EFLAGS.VM)
     input  logic         default_32,
@@ -87,6 +89,7 @@ module p55c_decode
     logic [207:0] iq_vec_q;
     logic         iq_zero_q;
     logic [4:0]   iq_cnt_q;
+    logic [5:0]   iq_rem_with_pfx_q;
     logic [31:0]  iq_eip_q;
     logic         iq_pred_t_q;
     logic [4:0]   iq_pred_len_q;
@@ -510,7 +513,7 @@ module p55c_decode
     logic    d1a_emit_c;
 
     wire [31:0] s1_start_eip    = (pfx_cnt_q != 4'd0) ? pfx_start_eip_q : iq_eip_q;
-    wire [5:0]  iq_rem_with_pfx = {1'b0, iq_cnt_q} + {2'b00, pfx_cnt_q};
+    wire [5:0]  iq_rem_with_pfx = iq_rem_with_pfx_q;
     wire [5:0]  iq_pre_budget_c = {1'b0, iq_cnt_q} - {1'b0, iq_pred_len_q};
 
     // Fast parallel D1A CMP/TEST (reg/imm) + Jcc rel8 detector (decoupled from ModR/M/SIB cur_len chain;
@@ -583,19 +586,27 @@ module p55c_decode
     assign      pd_ready          = !pd_skid_q.valid;
     (* keep = 1 *) logic [15:0] s1_emit_len_ok_c;
     (* keep = 1 *) logic [15:0] s1_mism_len_c;
+    wire        s1_pred_chk_c = iq_pred_t_q && !iq_pf_q && !iq_gp_q;
+    wire        s1_rem_gt_c   = (iq_rem_with_pfx >  {1'b0, iq_pred_len_q}) && !iq_pre_budget_c[5];
+    wire        s1_rem_eq_c   = (iq_rem_with_pfx == {1'b0, iq_pred_len_q});
     always_comb begin
         for (int k = 0; k < 16; k = k + 1) begin
-            logic k_rdy, k_pre, k_ex, k_mism;
-            k_rdy  = (iq_cnt_q != 5'd0) && (5'(k) <= iq_cnt_q);
-            k_pre  = k_rdy && (iq_rem_with_pfx > {1'b0, iq_pred_len_q}) &&
-                     !iq_pre_budget_c[5] && (iq_pre_budget_c[4:0] >= 5'(k));
-            k_ex   = k_rdy && (iq_rem_with_pfx == {1'b0, iq_pred_len_q}) &&
-                     (iq_cnt_q == 5'(k));
-            k_mism = iq_pred_t_q && !iq_pf_q && !iq_gp_q && !k_pre && !k_ex;
-            s1_emit_len_ok_c[k] = k_rdy && !k_mism;
-            s1_mism_len_c[k]    = k_mism;
+            logic k_rdy, k_pre, k_ex, k_ok_pred;
+            k_rdy     = (iq_cnt_q != 5'd0) && (5'(k) <= iq_cnt_q);
+            k_pre     = k_rdy && s1_rem_gt_c && (iq_pre_budget_c[4:0] >= 5'(k));
+            k_ex      = k_rdy && s1_rem_eq_c && (iq_cnt_q == 5'(k));
+            k_ok_pred = !s1_pred_chk_c || k_pre || k_ex;
+            s1_emit_len_ok_c[k] = k_rdy && k_ok_pred;
+            s1_mism_len_c[k]    = s1_pred_chk_c && !k_pre && !k_ex;
         end
     end
+    // Pre-compute candidate next iq_cnt values in parallel with s1_emit_len_ok_c so late do_emit_pop_c
+    // drives only a 1-LUT final mux into iq_cnt_q instead of entering a 5-bit carry chain.
+    (* keep = 1 *) wire [4:0] iq_cnt_push_c     = iq_cnt_q + iq_push_len;
+    (* keep = 1 *) wire [4:0] iq_cnt_pop_c      = iq_cnt_q - {1'b0, pop_amt_c};
+    (* keep = 1 *) wire [4:0] iq_cnt_push_pop_c = iq_cnt_push_c - {1'b0, pop_amt_c};
+    (* keep = 1 *) wire [5:0] iq_rem_push_c     = iq_rem_with_pfx_q + {1'b0, iq_push_len};
+    wire        d1_stall_c = d1_stall_early || (d1_m2_need_hit && !d1_l1d_m1_hit);
     (* keep = 1 *) wire btb_is_ex_c = (iq_rem_with_pfx == {1'b0, iq_pred_len_q}) && (iq_cnt_q != 5'd0);
     wire        btb_exact_raw_c   = !peel_one_pfx && btb_is_ex_c && (iq_cnt_q == {1'b0, cur_len});
     wire        btb_exact_c       = s1_do_fuse ? (iq_cnt_q == iq_pred_len_q) : btb_exact_raw_c;
@@ -656,6 +667,7 @@ module p55c_decode
         if (rst || flush) begin
             iq_zero_q         <= 1'b1;
             iq_cnt_q          <= 5'd0;
+            iq_rem_with_pfx_q <= 6'd0;
             iq_eip_q          <= 32'd0;
             iq_pred_t_q       <= 1'b0;
             iq_pred_len_q     <= 5'd0;
@@ -681,12 +693,12 @@ module p55c_decode
             if (!pd_skid_q.valid) begin
                 pd_skid_q <= d1a_pkt_c;
             end
-            pd_skid_q.valid <= d1_stall && (pd_skid_q.valid || (pd_q.valid && d1a_emit_c));
+            pd_skid_q.valid <= d1_stall_c && (pd_skid_q.valid || (pd_q.valid && d1a_emit_c));
 
-            if (!d1_stall || !pd_q.valid) begin
+            if (!d1_stall_c || !pd_q.valid) begin
                 pd_q <= pd_skid_q.valid ? pd_skid_q : d1a_pkt_c;
             end
-            pd_q.valid <= d1_stall ? (pd_q.valid || d1a_emit_c) : (pd_skid_q.valid || d1a_emit_c);
+            pd_q.valid <= d1_stall_c ? (pd_q.valid || d1a_emit_c) : (pd_skid_q.valid || d1a_emit_c);
 
             // Prefix / instruction consume (can run simultaneously with non-faulting do_iq_push).
             if (do_peel_c) begin
@@ -733,10 +745,11 @@ module p55c_decode
                     iq_pred_len_q <= {1'b0, iq_push_br_len};
                     iq_pred_tgt_q <= iq_push_pred_target;
                 end
-                iq_vec_q[119:0] <= pop_shifted_c[119:0];
-                iq_zero_q <= 1'b0;
-                iq_cnt_q  <= (iq_cnt_q + iq_push_len) - {1'b0, pop_amt_c};
-                iq_eip_q  <= s1_pop_eip;
+                iq_vec_q[119:0]   <= pop_shifted_c[119:0];
+                iq_zero_q         <= 1'b0;
+                iq_cnt_q          <= iq_cnt_push_pop_c;
+                iq_rem_with_pfx_q <= do_peel_c ? iq_rem_push_c : {1'b0, iq_cnt_push_pop_c};
+                iq_eip_q          <= s1_pop_eip;
             end else if (do_iq_push) begin
                 if (iq_push_fault_pf) begin
                     iq_pf_q       <= 1'b1;
@@ -753,17 +766,19 @@ module p55c_decode
                         iq_pred_len_q <= {1'b0, iq_push_br_len};
                         iq_pred_tgt_q <= iq_push_pred_target;
                     end
-                    iq_vec_q[119:0] <= merged_push_c[119:0];
-                    iq_zero_q <= 1'b0;
-                    iq_cnt_q  <= iq_cnt_q + iq_push_len;
+                    iq_vec_q[119:0]   <= merged_push_c[119:0];
+                    iq_zero_q         <= 1'b0;
+                    iq_cnt_q          <= iq_cnt_push_c;
+                    iq_rem_with_pfx_q <= iq_rem_push_c;
                 end
             end else if (do_peel_c) begin
                 iq_vec_q[119:0] <= pop_shifted_c[119:0];
-                iq_cnt_q <= iq_cnt_q - {1'b0, pop_amt_c};
+                iq_cnt_q <= iq_cnt_pop_c;
                 iq_eip_q <= s1_pop_eip;
             end else if (do_emit_pop_c) begin
-                iq_vec_q[119:0] <= pop_shifted_c[119:0];
-                iq_cnt_q <= iq_cnt_q - {1'b0, pop_amt_c};
+                iq_vec_q[119:0]   <= pop_shifted_c[119:0];
+                iq_cnt_q          <= iq_cnt_pop_c;
+                iq_rem_with_pfx_q <= {1'b0, iq_cnt_pop_c};
                 if (iq_pred_t_q && btb_exact_c) begin
                     iq_pred_t_q <= 1'b0;
                     iq_eip_q    <= iq_pred_tgt_q;
@@ -776,6 +791,7 @@ module p55c_decode
                     dec_btb_redir_eip_q <= s1_start_eip;
                     iq_zero_q           <= 1'b1;
                     iq_cnt_q            <= 5'd0;
+                    iq_rem_with_pfx_q   <= 6'd0;
                     iq_pred_t_q         <= 1'b0;
                     pfx_op_q            <= 1'b0;
                     pfx_ad_q            <= 1'b0;
@@ -785,14 +801,15 @@ module p55c_decode
                     pfx_cnt_q           <= 4'd0;
                     iq_eip_q            <= s1_start_eip;
                 end else if (iq_pf_q || iq_gp_q) begin
-                    iq_pf_q      <= 1'b0;
-                    iq_gp_q      <= 1'b0;
-                    pfx_op_q     <= 1'b0;
-                    pfx_ad_q     <= 1'b0;
-                    pfx_seg_en_q <= 1'b0;
-                    pfx_rep_q    <= 2'd0;
-                    pfx_lock_q   <= 1'b0;
-                    pfx_cnt_q    <= 4'd0;
+                    iq_pf_q           <= 1'b0;
+                    iq_gp_q           <= 1'b0;
+                    pfx_op_q          <= 1'b0;
+                    pfx_ad_q          <= 1'b0;
+                    pfx_seg_en_q      <= 1'b0;
+                    pfx_rep_q         <= 2'd0;
+                    pfx_lock_q        <= 1'b0;
+                    pfx_cnt_q         <= 4'd0;
+                    iq_rem_with_pfx_q <= {1'b0, iq_cnt_q};
                 end
             end
         end
@@ -828,7 +845,8 @@ module p55c_decode
         end
     endfunction
 
-    wire          rom_en_c        = !d1_stall || !pd_q.valid;
+    // Single 6-LUT M10K enable directly from late d1_l1d_m1_hit without cascading through d1_stall.
+    wire          rom_en_c        = !pd_q.valid || (!d1_stall_early && (!d1_m2_need_hit || d1_l1d_m1_hit));
     predec_t      pd_src_c;
     assign        pd_src_c        = pd_skid_q.valid ? pd_skid_q : d1a_pkt_c;
     wire [5:0]    src_grp_c       = classify_grp_op(pd_src_c.is_0f, pd_src_c.op);

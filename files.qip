@@ -6,6 +6,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/ddr3_map_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/p55c_fpu_mmx_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/host_bus_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/pci_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/et6000_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/isa_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/aud_sdram_pkg.sv
 

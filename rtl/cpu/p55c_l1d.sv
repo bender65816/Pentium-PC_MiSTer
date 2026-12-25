@@ -10,7 +10,9 @@
 module p55c_l1d
     import host_bus_pkg::*;
 #(
-    parameter bit ALIGN_IO_BUS = 1'b0
+    parameter bit ALIGN_IO_BUS = 1'b0,
+    parameter int L1D_SIZE_KB  = 16,
+    parameter bit DOS_ULTIMATE = 1'b0
 ) (
     input  logic         clk_cpu,
     input  logic         rst,
@@ -77,20 +79,25 @@ module p55c_l1d
     output snoop_rsp_t   snoop_rsp
 );
 
-    // 16 KB = 128 sets x 4 ways x 4 qwords x 64 bits (16 M10Ks, reset-free reads).
-    (* ramstyle = "M10K" *) logic [1:0][7:0] w0_l0 [0:511], w0_l1 [0:511], w0_l2 [0:511], w0_l3 [0:511];
-    (* ramstyle = "M10K" *) logic [1:0][7:0] w1_l0 [0:511], w1_l1 [0:511], w1_l2 [0:511], w1_l3 [0:511];
-    (* ramstyle = "M10K" *) logic [1:0][7:0] w2_l0 [0:511], w2_l1 [0:511], w2_l2 [0:511], w2_l3 [0:511];
-    (* ramstyle = "M10K" *) logic [1:0][7:0] w3_l0 [0:511], w3_l1 [0:511], w3_l2 [0:511], w3_l3 [0:511];
+    localparam int SETS     = (L1D_SIZE_KB == 32) ? 256 : 128;
+    localparam int SET_BITS = $clog2(SETS);
+    localparam int D_DEPTH  = SETS * 4;
+    localparam int D_ABITS  = SET_BITS + 2;
 
-    // 4 ways x (128 x 20-bit) single-read-port tag M10Ks = 4 M10Ks.
-    (* ramstyle = "M10K" *) logic [19:0] tag_w0 [0:127];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w1 [0:127];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w2 [0:127];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w3 [0:127];
+    // 16 KB (128 sets) or 32 KB (256 sets) x 4 ways x 4 qwords x 64 bits (reset-free M10K reads).
+    (* ramstyle = "M10K" *) logic [1:0][7:0] w0_l0 [0:D_DEPTH-1], w0_l1 [0:D_DEPTH-1], w0_l2 [0:D_DEPTH-1], w0_l3 [0:D_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [1:0][7:0] w1_l0 [0:D_DEPTH-1], w1_l1 [0:D_DEPTH-1], w1_l2 [0:D_DEPTH-1], w1_l3 [0:D_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [1:0][7:0] w2_l0 [0:D_DEPTH-1], w2_l1 [0:D_DEPTH-1], w2_l2 [0:D_DEPTH-1], w2_l3 [0:D_DEPTH-1];
+    (* ramstyle = "M10K" *) logic [1:0][7:0] w3_l0 [0:D_DEPTH-1], w3_l1 [0:D_DEPTH-1], w3_l2 [0:D_DEPTH-1], w3_l3 [0:D_DEPTH-1];
 
-    // Packed metadata M10K (128 x 11): {plru[2:0], dirty[3:0], valid[3:0]} = 1 M10K.
-    (* ramstyle = "M10K" *) logic [10:0] meta_ram [0:127];
+    // 4 ways x (SETS x 20-bit) single-read-port tag M10Ks = 4 M10Ks.
+    (* ramstyle = "M10K" *) logic [19:0] tag_w0 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [19:0] tag_w1 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [19:0] tag_w2 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [19:0] tag_w3 [0:SETS-1];
+
+    // Packed metadata M10K (SETS x 11): {plru[2:0], dirty[3:0], valid[3:0]} = 1 M10K.
+    (* ramstyle = "M10K" *) logic [10:0] meta_ram [0:SETS-1];
 
     logic [63:0] rd_w0_q, rd_w1_q, rd_w2_q, rd_w3_q;
     logic [19:0] t0_q, t1_q, t2_q, t3_q;
@@ -128,13 +135,23 @@ module p55c_l1d
     logic [1:0]  lfb_waddr, lfb_raddr;
     logic [63:0] lfb_wdata, lfb_rdata_q;
 
-    // Read pipeline registers for launched index lookup.
-    logic        m1_val_q;
-    logic        m1_recheck_q;
-    logic [6:0]  m1_set_q;
-    logic [1:0]  m1_qw_q;
-    logic        m1_io_q;
-    logic        m1_lock_q;
+    // Read pipeline registers for launched index lookup (reprobed to PIPT physical bit 12 on 32 KB color mismatch).
+    logic                m1_val_q;
+    logic                m1_recheck_q;
+    logic [SET_BITS-1:0] m1_set_q;
+    logic [1:0]          m1_qw_q;
+    logic                m1_io_q;
+    logic                m1_lock_q;
+    wire                 m1_color_mism_c = (L1D_SIZE_KB == 32) && m1_val_q && m1_tlb_ok && !m1_io_q &&
+                                           (m1_set_q[SET_BITS-1] != m1_paddr[12]);
+    logic [SET_BITS-1:0] m1_phys_set_c;
+    generate
+        if (L1D_SIZE_KB == 32) begin : gen_m1_phys_32k
+            assign m1_phys_set_c = {m1_paddr[12], m1_set_q[6:0]};
+        end else begin : gen_m1_phys_16k
+            assign m1_phys_set_c = m1_set_q;
+        end
+    endgenerate
 
     typedef enum logic [5:0] {
         D_RST_SWEEP   = 6'd0,
@@ -185,8 +202,8 @@ module p55c_l1d
     logic [1:0]   cur_way_q;
     logic [10:0]  cur_meta_q;
     logic [1:0]   beat_q;
-    logic [19:0]  evict_tag_q;
-    logic [6:0]   evict_set_q;
+    logic [19:0]         evict_tag_q;
+    logic [SET_BITS-1:0] evict_set_q;
     logic         fill_ken_n_q;
     logic         fill_aborted_q;
     logic         uc_rdy_q;
@@ -205,8 +222,8 @@ module p55c_l1d
     logic         snp_wb_done_q;
 
     // WBINVD / special sweep registers.
-    host_special_e spec_cyc_q;
-    logic [6:0]   wb_set_q;
+    host_special_e       spec_cyc_q;
+    logic [SET_BITS-1:0] wb_set_q;
     logic [1:0]   wb_way_q;
     logic         spec_done_q;
     logic [7:0]   inta_vec_q;
@@ -264,11 +281,11 @@ module p55c_l1d
         else                    tb_hit_way = 2'd3;
     end
 
-    logic [8:0]  d_addr;
-    logic [3:0]  d_we;
-    logic [7:0]  d_be;
-    logic [63:0] d_wdata;
-    logic [6:0]  t_addr;
+    logic [D_ABITS-1:0]  d_addr;
+    logic [3:0]          d_we;
+    logic [7:0]          d_be;
+    logic [63:0]         d_wdata;
+    logic [SET_BITS-1:0] t_addr;
     logic [3:0]  t_we;
     logic [19:0] t_wdata;
     logic        m_we;
@@ -325,11 +342,11 @@ module p55c_l1d
     end
 
     always_comb begin
-        d_addr   = a1_vaddr[11:3];
+        d_addr   = a1_vaddr[3 +: D_ABITS];
         d_we     = 4'b0000;
         d_be     = 8'h00;
         d_wdata  = 64'd0;
-        t_addr   = a1_vaddr[11:5];
+        t_addr   = a1_vaddr[5 +: SET_BITS];
         t_we     = 4'b0000;
         t_wdata  = cur_pa_q[31:12];
         m_we     = 1'b0;
@@ -342,9 +359,9 @@ module p55c_l1d
                 m_wdata = 11'd0;
             end
             D_IDLE: begin
-                if (m1_val_q && (m1_hold || (m1_recheck_q && m1_tlb_ok))) begin
-                    d_addr = {m1_set_q, m1_qw_q};
-                    t_addr = m1_set_q;
+                if (m1_val_q && (m1_hold || ((m1_recheck_q || m1_color_mism_c) && m1_tlb_ok))) begin
+                    d_addr = {m1_phys_set_c, m1_qw_q};
+                    t_addr = m1_phys_set_c;
                 end
             end
             D_EVICT_PRE: begin
@@ -363,12 +380,12 @@ module p55c_l1d
                 end
             end
             D_FILL_WR: begin
-                d_addr  = {cur_pa_q[11:5], cur_pa_q[4:3] ^ beat_q};
+                d_addr  = {cur_pa_q[5 +: SET_BITS], cur_pa_q[4:3] ^ beat_q};
                 d_we    = cur_way_mask;
                 d_be    = 8'hFF;
                 d_wdata = lfb_rdata_q;
                 if (beat_q == 2'd3) begin
-                    t_addr  = cur_pa_q[11:5];
+                    t_addr  = cur_pa_q[5 +: SET_BITS];
                     t_we    = cur_way_mask;
                     m_we    = 1'b1;
                     m_wdata = {plru_upd(cur_meta_q[10:8], cur_way_q),
@@ -377,33 +394,33 @@ module p55c_l1d
                 end
             end
             D_SB_RD_TAG: begin
-                t_addr = sb_head_e.paddr[11:5];
+                t_addr = sb_head_e.paddr[5 +: SET_BITS];
             end
             D_SB_WR_HIT: begin
-                d_addr  = sb_head_e.paddr[11:3];
+                d_addr  = sb_head_e.paddr[3 +: D_ABITS];
                 d_we    = cur_way_mask;
                 d_be    = sb_head_e.be;
                 d_wdata = sb_head_e.data;
-                t_addr  = sb_head_e.paddr[11:5];
+                t_addr  = sb_head_e.paddr[5 +: SET_BITS];
                 m_we    = 1'b1;
                 m_wdata = {plru_upd(cur_meta_q[10:8], cur_way_q),
                            cur_meta_q[7:4] | cur_way_mask,
                            cur_meta_q[3:0]};
             end
             D_PTW_RD_TAG, D_PTW_TAG: begin
-                t_addr = cur_pa_q[11:5];
-                d_addr = cur_pa_q[11:3];
+                t_addr = cur_pa_q[5 +: SET_BITS];
+                d_addr = cur_pa_q[3 +: D_ABITS];
             end
             D_L1I_RD_TAG: begin
-                t_addr = l1i_req_paddr[11:5];
+                t_addr = l1i_req_paddr[5 +: SET_BITS];
             end
             D_L1I_TAG: begin
-                t_addr = cur_pa_q[11:5];
-                d_addr = {cur_pa_q[11:5], 2'd0};
+                t_addr = cur_pa_q[5 +: SET_BITS];
+                d_addr = {cur_pa_q[5 +: SET_BITS], 2'd0};
             end
             D_PTW_HIT: begin
-                t_addr = cur_pa_q[11:5];
-                d_addr = cur_pa_q[11:3];
+                t_addr = cur_pa_q[5 +: SET_BITS];
+                d_addr = cur_pa_q[3 +: D_ABITS];
                 if (cur_we_q) begin
                     d_we    = cur_way_mask;
                     d_be    = cur_pa_q[2] ? 8'hF0 : 8'h0F;
@@ -413,14 +430,14 @@ module p55c_l1d
                 end
             end
             D_SNP_RD_TAG: begin
-                t_addr = snp_addr_q[11:5];
+                t_addr = snp_addr_q[5 +: SET_BITS];
             end
             D_SNP_TAG: begin
-                t_addr = snp_addr_q[11:5];
-                d_addr = {snp_addr_q[11:5], 2'd0};
+                t_addr = snp_addr_q[5 +: SET_BITS];
+                d_addr = {snp_addr_q[5 +: SET_BITS], 2'd0};
             end
             D_SNP_INV: begin
-                t_addr  = snp_addr_q[11:5];
+                t_addr  = snp_addr_q[5 +: SET_BITS];
                 m_we    = 1'b1;
                 m_wdata = {cur_meta_q[10:8], cur_meta_q[7:4], cur_meta_q[3:0] & ~cur_way_mask};
             end
@@ -540,7 +557,7 @@ module p55c_l1d
         m1_hit_vec[3] = meta_q[3] && (t3_q == m1_paddr[31:12]);
 
         is_uc_rdy     = uc_rdy_q;
-        m1_cache_qual = m1_val_q && m1_tlb_ok && !m1_recheck_q && !m1_io_q && !m1_pcd &&
+        m1_cache_qual = m1_val_q && m1_tlb_ok && !m1_recheck_q && !m1_color_mism_c && !m1_io_q && !m1_pcd &&
                         !(m1_paddr[31:17] == 15'h0005) && (st_q == D_IDLE);
         m1_uc_hit     = m1_val_q && m1_tlb_ok && is_uc_rdy &&
                         !fill_aborted_q && (m1_paddr == cur_pa_q) && (m1_io_q == uc_is_io_q);
@@ -634,7 +651,7 @@ module p55c_l1d
             host_req.is_code  = !h_bwr && h_l1i;
             host_req.lock     = !h_bwr && ((h_ucrd && uc_lock_q) || (h_sbwr && sb_head_e.lock));
             host_req.smiact_n = (!h_bwr && h_sbwr) ? sb_head_e.smiact_n : smiact_n;
-            host_req.addr     = h_bwr  ? {evict_tag_q, evict_set_q, beat_q, 3'b000} :
+            host_req.addr     = h_bwr  ? {evict_tag_q, evict_set_q[6:0], beat_q, 3'b000} :
                                 h_sbwr ? (sb_head_e.is_io ? sb_head_e.paddr : {sb_head_e.paddr[31:3], 3'b000}) :
                                 (h_ucrd && uc_is_io_q) ? cur_pa_q : {cur_pa_q[31:3], 3'b000};
             host_req.be       = (h_bwr || h_fill || h_l1i) ? 8'hFF :
@@ -703,20 +720,21 @@ module p55c_l1d
 
     always_comb begin
         logic       do_push;
+        logic       do_merge;
+        logic       merge_region_ok;
         logic [1:0] eff_cnt;
         logic       cmp_q0_a1, cmp_q1_a1, cmp_nw_a1;
         logic       cmp_nw_m1;
         logic       cmp_q0, cmp_q1, cmp_nw;
         sb_entry_t  new_e;
+        sb_entry_t  merged_e;
 
         do_push       = wb_st_valid && !sb_full;
-        eff_cnt       = sb_pop ? (sb_cnt_q - 2'd1) : sb_cnt_q;
-        sb_next_cnt_c = eff_cnt + (do_push ? 2'd1 : 2'd0);
         m1_latch_c    = !m1_flush && !m1_hold && !(m1_val_q && m1_tlb_ok && !m1_hit);
         cmp_q0_a1     = sb_q[0].valid && !sb_q[0].is_io && (sb_q[0].paddr[11:3] == a1_vaddr[11:3]);
         cmp_q1_a1     = sb_q[1].valid && !sb_q[1].is_io && (sb_q[1].paddr[11:3] == a1_vaddr[11:3]);
         cmp_nw_a1     = !wb_st_is_io && (wb_st_paddr[11:3] == a1_vaddr[11:3]);
-        cmp_nw_m1     = !wb_st_is_io && (wb_st_paddr[11:3] == {m1_set_q, m1_qw_q});
+        cmp_nw_m1     = !wb_st_is_io && (wb_st_paddr[11:3] == {m1_set_q[6:0], m1_qw_q});
         cmp_q0        = m1_latch_c ? cmp_q0_a1 : sb_idx_eq_q[0];
         cmp_q1        = m1_latch_c ? cmp_q1_a1 : sb_idx_eq_q[1];
         cmp_nw        = m1_latch_c ? cmp_nw_a1 : cmp_nw_m1;
@@ -735,26 +753,55 @@ module p55c_l1d
                             (wb_st_paddr[31:17] != 15'h7F6D) &&
                             (wb_st_paddr[31:16] != 16'hFFFF));
 
-        for (int i = 0; i < 2; i = i + 1) begin
-            if (do_push && (eff_cnt == i[1:0])) begin
-                sb_next_e[i]        = new_e;
-                sb_next_be[i]       = (wb_st_is_io || new_e.is_vga) ? 8'h00 : wb_st_be;
-                sb_idx_eq_next_c[i] = cmp_nw;
-            end else if (sb_pop) begin
-                if (i == 0) begin
-                    sb_next_e[0]        = sb_q[1];
-                    sb_next_be[0]       = sb_mem_be_q[1];
-                    sb_idx_eq_next_c[0] = cmp_q1;
+        merge_region_ok  = (!wb_st_uncached && !new_e.is_vga) ||
+                           (((wb_st_be & sb_q[0].be) == 8'h00) &&
+                            ((wb_st_paddr[31:16] == 16'h000A) ||
+                             ((wb_st_paddr[31:28] >= 4'hC) && (wb_st_paddr[31:28] != 4'hF) &&
+                              (wb_st_paddr[21:8] != 14'h3FFF))));
+        do_merge         = DOS_ULTIMATE && do_push && (sb_cnt_q == 2'd1) && !sb_pop &&
+                           (st_q != D_SB_WR_HIT) && (st_q != D_SB_UC_WR) &&
+                           !wb_st_is_io && !sb_q[0].is_io && !wb_st_lock && !sb_q[0].lock &&
+                           (wb_st_uncached == sb_q[0].uncached) && (smiact_n == sb_q[0].smiact_n) &&
+                           (sb_q[0].paddr[31:3] == wb_st_paddr[31:3]) && merge_region_ok;
+
+        merged_e         = sb_q[0];
+        merged_e.be      = sb_q[0].be | wb_st_be;
+        for (int b = 0; b < 8; b = b + 1) begin
+            merged_e.data[b*8 +: 8] = wb_st_be[b] ? wb_st_wdata[b*8 +: 8] : sb_q[0].data[b*8 +: 8];
+        end
+
+        eff_cnt       = sb_pop ? (sb_cnt_q - 2'd1) : sb_cnt_q;
+        sb_next_cnt_c = do_merge ? 2'd1 : (eff_cnt + (do_push ? 2'd1 : 2'd0));
+
+        if (do_merge) begin
+            sb_next_e[0]        = merged_e;
+            sb_next_be[0]       = (sb_q[0].is_io || sb_q[0].is_vga) ? 8'h00 : (sb_mem_be_q[0] | wb_st_be);
+            sb_idx_eq_next_c[0] = cmp_q0;
+            sb_next_e[1]        = sb_q[1];
+            sb_next_be[1]       = sb_mem_be_q[1];
+            sb_idx_eq_next_c[1] = cmp_q1;
+        end else begin
+            for (int i = 0; i < 2; i = i + 1) begin
+                if (do_push && (eff_cnt == i[1:0])) begin
+                    sb_next_e[i]        = new_e;
+                    sb_next_be[i]       = (wb_st_is_io || new_e.is_vga) ? 8'h00 : wb_st_be;
+                    sb_idx_eq_next_c[i] = cmp_nw;
+                end else if (sb_pop) begin
+                    if (i == 0) begin
+                        sb_next_e[0]        = sb_q[1];
+                        sb_next_be[0]       = sb_mem_be_q[1];
+                        sb_idx_eq_next_c[0] = cmp_q1;
+                    end else begin
+                        sb_next_e[1]        = sb_q[1];
+                        sb_next_e[1].valid  = 1'b0;
+                        sb_next_be[1]       = 8'h00;
+                        sb_idx_eq_next_c[1] = 1'b0;
+                    end
                 end else begin
-                    sb_next_e[1]        = sb_q[1];
-                    sb_next_e[1].valid  = 1'b0;
-                    sb_next_be[1]       = 8'h00;
-                    sb_idx_eq_next_c[1] = 1'b0;
+                    sb_next_e[i]        = sb_q[i];
+                    sb_next_be[i]       = sb_mem_be_q[i];
+                    sb_idx_eq_next_c[i] = (i == 0) ? cmp_q0 : cmp_q1;
                 end
-            end else begin
-                sb_next_e[i]        = sb_q[i];
-                sb_next_be[i]       = sb_mem_be_q[i];
-                sb_idx_eq_next_c[i] = (i == 0) ? cmp_q0 : cmp_q1;
             end
         end
     end
@@ -763,7 +810,7 @@ module p55c_l1d
     wire idle_p1_snp_c    = snoop_req.valid && !snp_done_q;
     wire idle_p2_spec_c   = spec_req_valid && !spec_done_q && sb_empty;
     wire idle_p3_ptw_c    = ptw_req_valid && sb_empty;
-    wire idle_p4_rechk_c  = m1_val_q && m1_recheck_q;
+    wire idle_p4_rechk_c  = m1_val_q && m1_tlb_ok && (m1_recheck_q || m1_color_mism_c);
     (* keep = 1 *) wire idle_hi_block_c  = idle_p1_snp_c || idle_p2_spec_c || idle_p3_ptw_c || idle_p4_rechk_c;
     (* keep = 1 *) wire idle_sb_early_c  = sb_full || l1i_req_valid || !(m1_val_q && m1_tlb_ok && m1_hit);
     (* keep = 1 *) wire idle_m1_miss_c   = sb_empty && m1_val_q && m1_tlb_ok && !m1_hit;
@@ -778,7 +825,7 @@ module p55c_l1d
             sb_idx_eq_q     <= 2'd0;
             m1_val_q        <= 1'b0;
             m1_recheck_q    <= 1'b0;
-            m1_set_q        <= 7'd0;
+            m1_set_q        <= '0;
             m1_qw_q         <= 2'd0;
             m1_io_q         <= 1'b0;
             m1_lock_q       <= 1'b0;
@@ -792,7 +839,7 @@ module p55c_l1d
             evict_tag_q     <= 20'd0;
             tb_cmp_tag_q    <= 20'd0;
             host_bwr_act_q  <= 1'b0;
-            evict_set_q     <= 7'd0;
+            evict_set_q     <= '0;
             fill_ken_n_q    <= 1'b1;
             fill_aborted_q  <= 1'b0;
             uc_rdy_q        <= 1'b0;
@@ -807,7 +854,7 @@ module p55c_l1d
             snp_hit_dirty_q <= 1'b0;
             snp_wb_done_q   <= 1'b0;
             spec_cyc_q      <= HOST_SPEC_NONE;
-            wb_set_q        <= 7'd0;
+            wb_set_q        <= '0;
             wb_way_q        <= 2'd0;
             spec_done_q     <= 1'b0;
             inta_vec_q      <= 8'd0;
@@ -833,24 +880,25 @@ module p55c_l1d
                 if (uc_rdy_q && m1_uc_hit) uc_rdy_q <= 1'b0;
                 m1_val_q     <= a1_rd_valid;
                 m1_recheck_q <= a1_rd_valid && (st_q != D_IDLE);
-                m1_set_q     <= a1_vaddr[11:5];
+                m1_set_q     <= a1_vaddr[5 +: SET_BITS];
                 m1_qw_q      <= a1_vaddr[4:3];
                 m1_io_q      <= a1_is_io;
                 m1_lock_q    <= a1_lock;
             end else if (st_q != D_IDLE && !uc_rdy_q) begin
                 m1_recheck_q <= 1'b1;
-            end else if (st_q == D_IDLE && m1_recheck_q) begin
+            end else if (st_q == D_IDLE && (m1_recheck_q || m1_color_mism_c) && m1_tlb_ok) begin
                 m1_recheck_q <= 1'b0;
+                if (L1D_SIZE_KB == 32) m1_set_q[SET_BITS-1] <= m1_paddr[12];
             end
 
             case (st_q)
                 D_RST_SWEEP: begin
-                    if (wb_set_q == 7'd127) begin
-                        wb_set_q    <= 7'd0;
+                    if (wb_set_q == SET_BITS'(SETS - 1)) begin
+                        wb_set_q    <= '0;
                         rst_sweep_q <= 1'b0;
                         st_q        <= rst_sweep_q ? D_IDLE : D_SPEC_ISS;
                     end else begin
-                        wb_set_q <= wb_set_q + 7'd1;
+                        wb_set_q <= wb_set_q + SET_BITS'(1);
                     end
                 end
 
@@ -873,11 +921,11 @@ module p55c_l1d
                         end else if (idle_p2_spec_c) begin
                             spec_cyc_q <= spec_req_cyc;
                             if (spec_req_cyc == HOST_SPEC_FLUSH) begin
-                                wb_set_q    <= 7'd0;
+                                wb_set_q    <= '0;
                                 rst_sweep_q <= 1'b0;
                                 st_q        <= D_RST_SWEEP;
                             end else if (spec_req_cyc == HOST_SPEC_WB) begin
-                                wb_set_q <= 7'd0;
+                                wb_set_q <= '0;
                                 wb_way_q <= 2'd0;
                                 st_q     <= D_SPEC_RD_TAG;
                             end else begin
@@ -1051,10 +1099,20 @@ module p55c_l1d
 
                 D_SB_UC_WR: begin
                     if (host_rsp.ready) begin
-                        automatic logic can_chain = (sb_cnt_q == 2'd2) && !(snoop_req.valid && !snp_done_q) &&
-                                                    !spec_req_valid && !ptw_req_valid && !a1_rd_valid && !m1_val_q && !l1i_req_valid;
-                        if (can_chain) st_q <= sb_q[1].bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
-                        else           st_q <= D_IDLE;
+                        automatic logic no_hi_req = !(snoop_req.valid && !snp_done_q) &&
+                                                    !spec_req_valid && !ptw_req_valid &&
+                                                    !a1_rd_valid && !m1_val_q && !l1i_req_valid;
+                        automatic logic push_uc_chain = DOS_ULTIMATE && (sb_cnt_q == 2'd1) &&
+                                                        wb_st_valid && !wb_st_is_io &&
+                                                        ((wb_st_paddr[31:17] == 15'h0005) ||
+                                                         ((wb_st_paddr[31:28] >= 4'hC) && (wb_st_paddr[31:28] != 4'hF)));
+                        if (no_hi_req && (sb_cnt_q == 2'd2)) begin
+                            st_q <= sb_q[1].bypass_tag ? D_SB_UC_WR : D_SB_RD_TAG;
+                        end else if (no_hi_req && push_uc_chain) begin
+                            st_q <= D_SB_UC_WR;
+                        end else begin
+                            st_q <= D_IDLE;
+                        end
                     end
                 end
 
@@ -1108,7 +1166,7 @@ module p55c_l1d
                     if ((|tb_hit_vec) && meta_d[tb_hit_way]) begin
                         cur_way_q   <= tb_hit_way;
                         cur_meta_q  <= meta_q;
-                        evict_set_q <= cur_pa_q[11:5];
+                        evict_set_q <= cur_pa_q[5 +: SET_BITS];
                         evict_tag_q <= cur_pa_q[31:12];
                         beat_q      <= 2'd0;
                         l1i_wb_q    <= 1'b1;
@@ -1145,7 +1203,7 @@ module p55c_l1d
                     if ((|tb_hit_vec) && meta_d[tb_hit_way]) begin
                         cur_way_q   <= tb_hit_way;
                         cur_meta_q  <= meta_q;
-                        evict_set_q <= snp_addr_q[11:5];
+                        evict_set_q <= snp_addr_q[5 +: SET_BITS];
                         evict_tag_q <= snp_addr_q[31:12];
                         beat_q      <= 2'd0;
                         st_q        <= D_SNP_RD;
@@ -1212,10 +1270,10 @@ module p55c_l1d
                     end else begin
                         if (wb_way_q == 2'd3) begin
                             wb_way_q <= 2'd0;
-                            if (wb_set_q == 7'd127) begin
+                            if (wb_set_q == SET_BITS'(SETS - 1)) begin
                                 st_q <= D_SPEC_ISS;
                             end else begin
-                                wb_set_q <= wb_set_q + 7'd1;
+                                wb_set_q <= wb_set_q + SET_BITS'(1);
                                 st_q     <= D_SPEC_RD_TAG;
                             end
                         end else begin

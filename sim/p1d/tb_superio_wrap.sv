@@ -109,7 +109,7 @@ module tb_superio_wrap
     superio_w83977tf u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
-        .cfg_cpu_freq  (2'd0),
+        .cfg_cpu_freq  (3'd0),
         .cfg_pci_div3  (1'b0),
         .rst           (rst),
         .por_rst       (rst),

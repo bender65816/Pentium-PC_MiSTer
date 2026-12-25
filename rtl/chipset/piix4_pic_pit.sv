@@ -7,10 +7,12 @@
 // Port 0x61, Port 0x80, Port 0x92.
 // Reference: Intel PIIX4 Datasheet (290562-001), 8259A & 8254 Datasheets.
 
-module piix4_pic_pit (
+module piix4_pic_pit #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
-    input  logic [1:0]  cfg_cpu_freq,
+    input  logic [2:0]  cfg_cpu_freq,
 
     input  logic        io_valid,
     input  logic        io_we,
@@ -55,10 +57,14 @@ module piix4_pic_pit (
 
     always_comb begin
         case (cfg_cpu_freq)
-            2'd0: pmtmr_nco_inc = 25'd750685; //  80.000 MHz
-            2'd1: pmtmr_nco_inc = 25'd706527; //  85.000 MHz
-            2'd2: pmtmr_nco_inc = 25'd667276; //  90.000 MHz
-            2'd3: pmtmr_nco_inc = 25'd600548; // 100.000 MHz
+            3'd0:    pmtmr_nco_inc = 25'd750685; //  80.000 MHz
+            3'd1:    pmtmr_nco_inc = 25'd706527; //  85.000 MHz
+            3'd2:    pmtmr_nco_inc = 25'd667276; //  90.000 MHz
+            3'd4:    pmtmr_nco_inc = 25'd545953; // 110.000 MHz
+            3'd5:    pmtmr_nco_inc = 25'd500457; // 120.000 MHz
+            3'd6:    pmtmr_nco_inc = 25'd632156; //  95.000 MHz
+            3'd7:    pmtmr_nco_inc = 25'd571951; // 105.000 MHz
+            default: pmtmr_nco_inc = 25'd600548; // 100.000 MHz
         endcase
     end
 
@@ -515,7 +521,10 @@ module piix4_pic_pit (
         end else begin
             if (kbc_rc_pulse)            init_cnt_q <= 4'd15;
             else if (init_cnt_q != 4'd0) init_cnt_q <= init_cnt_q - 4'd1;
-            if (kbc_a20_we)              kbc_a20_q  <= kbc_a20_gate;
+            if (kbc_a20_we) begin
+                kbc_a20_q <= kbc_a20_gate;
+                if (DOS_ULTIMATE && !kbc_a20_gate) port92_q[1] <= 1'b0;
+            end
             if (!isa_iochk_n && !port61_q[3]) iochk_lat_q <= 1'b1;
 
             s_int_q       <= !inta_req && s_int;
@@ -687,6 +696,8 @@ module piix4_pic_pit (
                                 if (pit_mode_q[ch] == 3'd0) begin pit_armed_q[ch] <= 1'b0; pit_out_q[ch] <= 1'b0; end
                             end else begin
                                 pit_wr_hi_q[ch] <= 1'b0; pit_null_q[ch] <= 1'b0; pit_armed_q[ch] <= 1'b1;
+                                if (DOS_ULTIMATE && (pit_rw_q[ch] != 2'b11) && (pit_mode_q[ch] == 3'd0))
+                                    pit_out_q[ch] <= 1'b0;
                             end
                         end
                     end

@@ -10,7 +10,9 @@
 
 module p55c_sys_exec
     import cpu_p55c_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
     input  logic        s1_latch,
@@ -145,7 +147,7 @@ module p55c_sys_exec
         end else if (aux_op == SEGLD_VME_CHK) begin
             lin_base_c  = segs[SEG_TR].base;
             lin_off_c   = {16'd0, op_a[15:0]} + {27'h7FF_FFFF, op_b[7:3]};
-            lim_lhs17_c = lin_off_c[16:0];
+            lim_lhs17_c = DOS_ULTIMATE ? ({1'b0, op_a[15:0]} + {12'hFFF, op_b[7:3]}) : lin_off_c[16:0];
             lim_rhs_c   = segs[SEG_TR].limit;
         end
     end
@@ -155,6 +157,7 @@ module p55c_sys_exec
     logic        s1_lim_gt_q;
     logic        s1_tr_vme_bad_q;
     logic        s1_bound_fail_q;
+    logic [31:0] s1_bnd_bv_q, s1_bnd_lo_q, s1_bnd_hi_q;
     logic        s1_is_ltr_q;
     logic        s1_is_verr_q;
     logic [2:0]  s1_eff_seg_q;
@@ -167,6 +170,7 @@ module p55c_sys_exec
     logic        s1_op_lsl_q;
     logic        s1_op_into_q;
     logic        s1_op_intn_q;
+    (* maxfan = 16 *) alu_op_e s1_alu_op_q;
     logic [7:0]  s1_sw_vec_q;
     seg_desc_t   s1_cur_seg_q;
 
@@ -174,9 +178,10 @@ module p55c_sys_exec
     assign s1_op_b_o    = s1_op_b_q;
     assign s1_seg_dsc_o = s1_cur_seg_q;
 
-    logic bnd_fail_c;
+    logic bnd_fail_c, bnd_fail_s2_c;
     always_comb begin
         logic signed [31:0] bv_c, blo_c, bhi_c;
+        logic signed [31:0] bv2_c, blo2_c, bhi2_c;
         if (dec_op32) begin
             bv_c  = inst_reg_val;
             blo_c = bnd_lo;
@@ -187,6 +192,17 @@ module p55c_sys_exec
             bhi_c = {{16{bnd_hi[15]}}, bnd_hi[15:0]};
         end
         bnd_fail_c = (bv_c < blo_c) || (bv_c > bhi_c);
+
+        if (s1_op32_q) begin
+            bv2_c  = s1_bnd_bv_q;
+            blo2_c = s1_bnd_lo_q;
+            bhi2_c = s1_bnd_hi_q;
+        end else begin
+            bv2_c  = {{16{s1_bnd_bv_q[15]}}, s1_bnd_bv_q[15:0]};
+            blo2_c = {{16{s1_bnd_lo_q[15]}}, s1_bnd_lo_q[15:0]};
+            bhi2_c = {{16{s1_bnd_hi_q[15]}}, s1_bnd_hi_q[15:0]};
+        end
+        bnd_fail_s2_c = (bv2_c < blo2_c) || (bv2_c > bhi2_c);
     end
 
     always_ff @(posedge clk_cpu) begin
@@ -197,7 +213,10 @@ module p55c_sys_exec
             s1_lin_off_q       <= lin_off_c;
             s1_lim_gt_q        <= (lim_rhs_c[31:17] == 15'd0) && (lim_lhs17_c > lim_rhs_c[16:0]);
             s1_tr_vme_bad_q    <= !segs[SEG_TR].usable || (segs[SEG_TR].limit < 32'd103);
-            s1_bound_fail_q    <= bnd_fail_c;
+            s1_bound_fail_q    <= DOS_ULTIMATE ? 1'b0 : bnd_fail_c;
+            s1_bnd_bv_q        <= inst_reg_val;
+            s1_bnd_lo_q        <= bnd_lo;
+            s1_bnd_hi_q        <= bnd_hi;
             s1_is_ltr_q        <= !u_imm[0] && dec_modrm[3];
             s1_is_verr_q       <= (dec_modrm[5:3] == 3'd4);
             s1_eff_seg_q       <= eff_seg;
@@ -212,6 +231,7 @@ module p55c_sys_exec
             s1_op_intn_q       <= (dec_opcode == 8'hCD);
             s1_sw_vec_q        <= (dec_opcode == 8'hCC) ? 8'd3 :
                                   (dec_opcode == 8'hCE) ? 8'd4 : dec_imm8;
+            s1_alu_op_q        <= alu_op;
             s1_cur_seg_q       <= segs[seg_mux_idx];
         end
     end
@@ -272,7 +292,7 @@ module p55c_sys_exec
         fl_new      = eflags;
         parsed_desc = parse_x86_desc(sel, {d_hi, d_lo});
 
-        case (alu_op)
+        case (DOS_ULTIMATE ? s1_alu_op_q : alu_op)
             ALU_FLAG_OP: begin
                 case (s1_u_imm4_q)
                     4'd0: begin fl_new[FL_CF] = 1'b0; flags_wr_en = 1'b1; end
@@ -767,7 +787,7 @@ module p55c_sys_exec
             ALU_DESC_CHK: begin
                 case (s1_u_imm4_q)
                     4'd0: begin // BOUND
-                        if (s1_bound_fail_q) begin
+                        if (DOS_ULTIMATE ? bnd_fail_s2_c : s1_bound_fail_q) begin
                             fault_valid   = 1'b1;
                             fault_vec     = EXC_BR;
                             fault_has_err = 1'b0;

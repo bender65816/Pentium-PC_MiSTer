@@ -5,7 +5,9 @@
 
 module tb_fpu_wrap
     import p55c_fpu_mmx_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
 
@@ -93,7 +95,9 @@ module tb_fpu_wrap
         cmd.env_wdata     = cmd_env_wdata;
     end
 
-    p55c_fpu_mmx u_dut (
+    p55c_fpu_mmx #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_dut (
         .clk_cpu (clk_cpu),
         .rst     (rst),
         .cmd     (cmd),

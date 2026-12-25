@@ -13,11 +13,11 @@ module p1d_syn_top
     output logic [7:0] out_digest
 );
 
-    localparam int IN_W  = 2 + $bits(isa_req_t) + 2*$bits(blk_hps_i_t) + 1 + 11 + 25 + 16 + 32 + 3 + 64 + 32;
+    localparam int IN_W  = 3 + $bits(isa_req_t) + 2*$bits(blk_hps_i_t) + 1 + 11 + 25 + 16 + 32 + 3 + 64 + 32;
     localparam int OUT_W = $bits(isa_rsp_t) + 2*$bits(blk_hps_o_t) + 4 + 32 + 3;
 
     logic [IN_W-1:0]      in_sr_q;
-    logic [1:0]           cfg_cpu_freq;
+    logic [2:0]           cfg_cpu_freq;
     isa_req_t             isa_req;
     blk_hps_i_t [1:0]     fdd_blk_i;
     logic                 awe_mfben;

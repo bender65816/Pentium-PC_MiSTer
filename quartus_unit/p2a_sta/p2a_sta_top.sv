@@ -3,15 +3,16 @@
 //
 // Standalone Cyclone V 80 MHz STA wrapper for Track P2A (P55C + x87/MMX + 256 KB L2).
 
-module p2a_sta_top
-    import host_bus_pkg::*, p55c_fpu_mmx_pkg::*;
-(
+module p2a_sta_top #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic       clk_cpu,
     input  logic       rst,
     input  logic       in_shift_en,
     input  logic [7:0] in_data,
     output logic [7:0] out_digest
 );
+    import host_bus_pkg::*, p55c_fpu_mmx_pkg::*;
 
     localparam int IN_W  = $bits(host_rsp_t) + $bits(snoop_req_t) + $bits(cpu_sideband_t);
     localparam int OUT_W = $bits(host_req_t) + $bits(snoop_rsp_t) + $bits(snoop_rsp_t) + 32;
@@ -38,10 +39,16 @@ module p2a_sta_top
 
     assign {mem_rsp, snoop_req, sideband} = in_sr_q;
 
-    p55c_core u_p55c_core (
-        .clk_cpu   (clk_cpu),
-        .rst       (rst),
-        .host_req  (cpu_l2_req),
+    p55c_core #(
+        .DOS_ULTIMATE (DOS_ULTIMATE),
+        .L1I_SIZE_KB  (DOS_ULTIMATE ? 32 : 16),
+        .L1D_SIZE_KB  (DOS_ULTIMATE ? 32 : 16),
+        .BTB_ENTRIES  (DOS_ULTIMATE ? 1024 : 512)
+    ) u_p55c_core (
+        .clk_cpu          (clk_cpu),
+        .rst              (rst),
+        .cfg_cpu_throttle (3'd0),
+        .host_req         (cpu_l2_req),
         .host_rsp  (cpu_l2_rsp),
         .snoop_req (snoop_req),
         .snoop_rsp (cpu_snoop_rsp),
@@ -51,7 +58,9 @@ module p2a_sta_top
         .dbg_eip   (dbg_eip)
     );
 
-    p55c_fpu_mmx u_p55c_fpu_mmx (
+    p55c_fpu_mmx #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_p55c_fpu_mmx (
         .clk_cpu (clk_cpu),
         .rst     (rst),
         .cmd     (fpu_cmd),
@@ -59,7 +68,8 @@ module p2a_sta_top
     );
 
     l2_cache #(
-        .L2_SIZE_KB (256)
+        .L2_SIZE_KB   (256),
+        .DOS_ULTIMATE (DOS_ULTIMATE)
     ) u_l2_cache (
         .clk_cpu   (clk_cpu),
         .rst       (rst),

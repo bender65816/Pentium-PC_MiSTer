@@ -5,7 +5,8 @@
 // Zero read-during-write hazard and zero Info 276007 M10K inference drops.
 
 module sio_fifo_m10k #(
-    parameter int WIDTH = 8
+    parameter int WIDTH    = 8,
+    parameter bit USE_MLAB = 1'b0
 ) (
     input  logic             clk,
     input  logic             rst,
@@ -20,7 +21,6 @@ module sio_fifo_m10k #(
     output logic             full
 );
 
-    (* ramstyle = "M10K, no_rw_check" *) logic [WIDTH-1:0] mem [0:15];
     logic [WIDTH-1:0] ram_q;
 
     logic [3:0]       rptr_q, wptr_q;
@@ -39,13 +39,49 @@ module sio_fifo_m10k #(
     wire [3:0] ram_waddr = single_mode ? 4'd0 : wptr_q;
     wire [3:0] ram_raddr = single_mode ? 4'd0 : next_rptr;
 
-    // Dedicated reset-free synchronous M10K read/write block.
-    always_ff @(posedge clk) begin
-        if (do_push) begin
-            mem[ram_waddr] <= wdata;
+    generate
+        if (!USE_MLAB) begin : gen_m10k
+            (* ramstyle = "M10K, no_rw_check" *) logic [WIDTH-1:0] mem [0:15];
+
+            // Dedicated reset-free synchronous M10K read/write block.
+            always_ff @(posedge clk) begin
+                if (do_push) begin
+                    mem[ram_waddr] <= wdata;
+                end
+                ram_q <= mem[ram_raddr];
+            end
+        end else begin : gen_mlab
+            // Cyclone V MLAB mode: 1-cycle deferred write + combinational bypass
+            // eliminates async-read-during-write hazards on real silicon.
+            (* ramstyle = "MLAB, no_rw_check" *) logic [WIDTH-1:0] mem [0:15];
+            logic             wr_pend_q;
+            logic [3:0]       wr_addr_q;
+            logic [WIDTH-1:0] wr_data_q;
+
+            wire [WIDTH-1:0] mlab_rd_c = (do_push && (ram_waddr == ram_raddr))   ? wdata :
+                                         (wr_pend_q && (wr_addr_q == ram_raddr)) ? wr_data_q :
+                                                                                   mem[ram_raddr];
+
+            always_ff @(posedge clk) begin
+                if (wr_pend_q) begin
+                    mem[wr_addr_q] <= wr_data_q;
+                end
+                if (do_push) begin
+                    wr_addr_q <= ram_waddr;
+                    wr_data_q <= wdata;
+                end
+                ram_q <= mlab_rd_c;
+            end
+
+            always_ff @(posedge clk) begin
+                if (rst || clr) begin
+                    wr_pend_q <= 1'b0;
+                end else begin
+                    wr_pend_q <= do_push;
+                end
+            end
         end
-        ram_q <= mem[ram_raddr];
-    end
+    endgenerate
 
     assign rdata = byp_en_q ? byp_data_q : ram_q;
 

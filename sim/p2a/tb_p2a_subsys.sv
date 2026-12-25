@@ -5,7 +5,9 @@
 
 module tb_p2a_subsys
     import host_bus_pkg::*, p55c_fpu_mmx_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic          clk_cpu,
     input  logic          rst,
 
@@ -81,10 +83,16 @@ module tb_p2a_subsys
         sideband.cpurst   = sb_cpurst;
     end
 
-    p55c_core u_core (
-        .clk_cpu   (clk_cpu),
-        .rst       (rst),
-        .host_req  (cpu_l2_req),
+    p55c_core #(
+        .DOS_ULTIMATE (DOS_ULTIMATE),
+        .L1I_SIZE_KB  (DOS_ULTIMATE ? 32 : 16),
+        .L1D_SIZE_KB  (DOS_ULTIMATE ? 32 : 16),
+        .BTB_ENTRIES  (DOS_ULTIMATE ? 1024 : 512)
+    ) u_core (
+        .clk_cpu          (clk_cpu),
+        .rst              (rst),
+        .cfg_cpu_throttle (3'd0),
+        .host_req         (cpu_l2_req),
         .host_rsp  (cpu_l2_rsp),
         .snoop_req (snoop_req),
         .snoop_rsp (cpu_snoop_rsp),
@@ -94,7 +102,9 @@ module tb_p2a_subsys
         .dbg_eip   (dbg_eip)
     );
 
-    p55c_fpu_mmx u_fpu_mmx (
+    p55c_fpu_mmx #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_fpu_mmx (
         .clk_cpu (clk_cpu),
         .rst     (rst),
         .cmd     (fpu_cmd),
@@ -102,7 +112,8 @@ module tb_p2a_subsys
     );
 
     l2_cache #(
-        .L2_SIZE_KB (256)
+        .L2_SIZE_KB   (256),
+        .DOS_ULTIMATE (DOS_ULTIMATE)
     ) u_l2 (
         .clk_cpu   (clk_cpu),
         .rst       (rst),

@@ -6,7 +6,9 @@
 // mode, hardware 2/3/4-bit Creative ADPCM with reference byte, 0xE0/0xE1/0xE2
 // identification, ASP/CSP stub registers, runtime IRQ/DMA routing, and MFBEN.
 
-module sb16_dsp (
+module sb16_dsp #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_aud,
     input  logic               rst_aud,
     input  logic               en_awe,
@@ -60,7 +62,6 @@ module sb16_dsp (
     logic [7:0] mix_dma_q;      // 0x81: bit0=DMA0,1=DMA1,3=DMA3,5=DMA5,6=DMA6,7=DMA7
     logic [7:0] mix_83_q;       // 0x83: ASP/IRQ test
     logic [7:0] mix_84_q;       // 0x84: bit0 = AWE32 MFBEN
-    (* ramstyle = "M10K" *) logic [7:0] mix_misc_ram [0:31]; // 0..15: 0x36..0x45, 16..23: ASP regs
     logic [7:0] mix_misc_rd_q;
     logic       misc_rst_sweep_q;
     logic [4:0] misc_rst_idx_q;
@@ -70,7 +71,7 @@ module sb16_dsp (
     logic [2:0] asp_wr_idx_q;
     logic [7:0] asp_wr_val_q;
 
-    // DSP command & read response M10K FIFO (16 bytes)
+    // DSP command & read response FIFO (16 bytes)
     logic       rbuf_clr_c, rbuf_push_c, rbuf_pop_c;
     logic [7:0] rbuf_wdata_c, rbuf_rdata;
     logic [4:0] rbuf_cnt_q;
@@ -78,7 +79,8 @@ module sb16_dsp (
     logic       e1_pend_q;
 
     sio_fifo_m10k #(
-        .WIDTH (8)
+        .WIDTH    (8),
+        .USE_MLAB (USE_MLAB)
     ) u_rbuf (
         .clk         (clk_aud),
         .rst         (rst_aud),
@@ -143,9 +145,7 @@ module sb16_dsp (
     logic        fold_hi_q;
     logic [7:0]  fold_lo_q;
 
-    // Stereo / ADPCM sample buffer (even/odd 4x16 M10K banks + 1-entry write bypass)
-    (* ramstyle = "M10K" *) logic [15:0] dfifo_even [0:3];
-    (* ramstyle = "M10K" *) logic [15:0] dfifo_odd  [0:3];
+    // Stereo / ADPCM sample buffer (even/odd 4x16 banks + write bypass)
     logic [15:0] dfifo_even_q, dfifo_odd_q;
     logic        dfifo_byp0_q, dfifo_byp1_q;
     logic [15:0] dfifo_byp_data_q;
@@ -196,33 +196,113 @@ module sb16_dsp (
     wire [15:0] dfifo_rd0       = dfifo_byp0_q ? dfifo_byp_data_q : (dfifo_rd_q[0] ? dfifo_odd_q  : dfifo_even_q);
     wire [15:0] dfifo_rd1       = dfifo_byp1_q ? dfifo_byp_data_q : (dfifo_rd_q[0] ? dfifo_even_q : dfifo_odd_q);
 
-    always_ff @(posedge clk_aud) begin
-        if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
-        if (dfifo_we &&  dfifo_wr_q[0]) dfifo_odd[dfifo_wr_q[2:1]]  <= dfifo_wval_c;
-        dfifo_even_q <= dfifo_even[dfifo_even_ridx];
-        dfifo_odd_q  <= dfifo_odd[dfifo_odd_ridx];
-        dfifo_byp0_q <= dfifo_we && (dfifo_wr_q == dfifo_rd_next);
-        dfifo_byp1_q <= dfifo_we && (dfifo_wr_q == (dfifo_rd_next + 3'd1));
-        if (dfifo_we) dfifo_byp_data_q <= dfifo_wval_c;
-    end
-
     wire        asp_rd_cmd_now = !rst_aud && reg_wr && (reg_off == 4'hC) &&
                                  (arg_need_q == 3'd1) && (arg_idx_q == 3'd0) && (cur_cmd_q == 8'h0F);
     wire [7:0]  mix_idx_next   = (!rst_aud && reg_wr && (reg_off == 4'h4)) ? reg_wdata : mix_idx_q;
     wire [4:0]  misc_raddr_c   = asp_rd_cmd_now ? {2'b10, reg_wdata[2:0]} :
                                  asp_rd_pend_q  ? {2'b10, asp_rd_idx_q}   :
                                                   {1'b0, (mix_idx_next[3:0] - 4'd6)};
-    always_ff @(posedge clk_aud) begin
-        if (!rst_aud && misc_rst_sweep_q) begin
-            mix_misc_ram[misc_rst_idx_q] <= 8'h00;
-        end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
-                     (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
-            mix_misc_ram[{1'b0, (mix_idx_q[3:0] - 4'd6)}] <= reg_wdata;
-        end else if (!rst_aud && asp_wr_pend_q) begin
-            mix_misc_ram[{2'b10, asp_wr_idx_q}] <= asp_wr_val_q;
+
+    generate
+        if (!USE_MLAB) begin : gen_sb_m10k
+            (* ramstyle = "M10K" *) logic [15:0] dfifo_even   [0:3];
+            (* ramstyle = "M10K" *) logic [15:0] dfifo_odd    [0:3];
+            (* ramstyle = "M10K" *) logic [7:0]  mix_misc_ram [0:31];
+
+            always_ff @(posedge clk_aud) begin
+                if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
+                if (dfifo_we &&  dfifo_wr_q[0]) dfifo_odd[dfifo_wr_q[2:1]]  <= dfifo_wval_c;
+                dfifo_even_q <= dfifo_even[dfifo_even_ridx];
+                dfifo_odd_q  <= dfifo_odd[dfifo_odd_ridx];
+                dfifo_byp0_q <= dfifo_we && (dfifo_wr_q == dfifo_rd_next);
+                dfifo_byp1_q <= dfifo_we && (dfifo_wr_q == (dfifo_rd_next + 3'd1));
+                if (dfifo_we) dfifo_byp_data_q <= dfifo_wval_c;
+            end
+
+            always_ff @(posedge clk_aud) begin
+                if (!rst_aud && misc_rst_sweep_q) begin
+                    mix_misc_ram[misc_rst_idx_q] <= 8'h00;
+                end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
+                             (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
+                    mix_misc_ram[{1'b0, (mix_idx_q[3:0] - 4'd6)}] <= reg_wdata;
+                end else if (!rst_aud && asp_wr_pend_q) begin
+                    mix_misc_ram[{2'b10, asp_wr_idx_q}] <= asp_wr_val_q;
+                end
+                mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
+            end
+        end else begin : gen_sb_mlab
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even   [0:3];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd    [0:3];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [7:0]  mix_misc_ram [0:31];
+
+            logic        ev_wp_q, od_wp_q, misc_wp_q;
+            logic [1:0]  ev_wa_q, od_wa_q;
+            logic [15:0] ev_wd_q, od_wd_q;
+            logic [4:0]  misc_wa_q;
+            logic [7:0]  misc_wd_q;
+
+            wire df_ev_we_c = dfifo_we && !dfifo_wr_q[0];
+            wire df_od_we_c = dfifo_we &&  dfifo_wr_q[0];
+
+            logic       misc_we_c;
+            logic [4:0] misc_waddr_c;
+            logic [7:0] misc_wdata_c;
+            always_comb begin
+                misc_we_c    = 1'b0;
+                misc_waddr_c = misc_rst_idx_q;
+                misc_wdata_c = 8'h00;
+                if (!rst_aud && misc_rst_sweep_q) begin
+                    misc_we_c    = 1'b1;
+                    misc_waddr_c = misc_rst_idx_q;
+                    misc_wdata_c = 8'h00;
+                end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
+                             (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
+                    misc_we_c    = 1'b1;
+                    misc_waddr_c = {1'b0, (mix_idx_q[3:0] - 4'd6)};
+                    misc_wdata_c = reg_wdata;
+                end else if (!rst_aud && asp_wr_pend_q) begin
+                    misc_we_c    = 1'b1;
+                    misc_waddr_c = {2'b10, asp_wr_idx_q};
+                    misc_wdata_c = asp_wr_val_q;
+                end
+            end
+
+            assign dfifo_byp0_q     = 1'b0;
+            assign dfifo_byp1_q     = 1'b0;
+            assign dfifo_byp_data_q = 16'd0;
+
+            always_ff @(posedge clk_aud) begin
+                if (ev_wp_q) dfifo_even[ev_wa_q] <= ev_wd_q;
+                if (od_wp_q) dfifo_odd[od_wa_q]  <= od_wd_q;
+                if (df_ev_we_c) begin ev_wa_q <= dfifo_wr_q[2:1]; ev_wd_q <= dfifo_wval_c; end
+                if (df_od_we_c) begin od_wa_q <= dfifo_wr_q[2:1]; od_wd_q <= dfifo_wval_c; end
+                dfifo_even_q <= (df_ev_we_c && (dfifo_wr_q[2:1] == dfifo_even_ridx)) ? dfifo_wval_c :
+                                (ev_wp_q    && (ev_wa_q         == dfifo_even_ridx)) ? ev_wd_q      :
+                                                                                       dfifo_even[dfifo_even_ridx];
+                dfifo_odd_q  <= (df_od_we_c && (dfifo_wr_q[2:1] == dfifo_odd_ridx))  ? dfifo_wval_c :
+                                (od_wp_q    && (od_wa_q         == dfifo_odd_ridx))  ? od_wd_q      :
+                                                                                       dfifo_odd[dfifo_odd_ridx];
+
+                if (misc_wp_q) mix_misc_ram[misc_wa_q] <= misc_wd_q;
+                if (misc_we_c) begin misc_wa_q <= misc_waddr_c; misc_wd_q <= misc_wdata_c; end
+                mix_misc_rd_q <= (misc_we_c && (misc_waddr_c == misc_raddr_c)) ? misc_wdata_c :
+                                 (misc_wp_q && (misc_wa_q    == misc_raddr_c)) ? misc_wd_q    :
+                                                                                 mix_misc_ram[misc_raddr_c];
+            end
+
+            always_ff @(posedge clk_aud) begin
+                if (dfifo_clr_c) begin
+                    ev_wp_q <= 1'b0;
+                    od_wp_q <= 1'b0;
+                end else begin
+                    ev_wp_q <= df_ev_we_c;
+                    od_wp_q <= df_od_we_c;
+                end
+                if (rst_aud) misc_wp_q <= 1'b0;
+                else         misc_wp_q <= misc_we_c;
+            end
         end
-        mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
-    end
+    endgenerate
 
     // Creative ADPCM step decode helper (exact SB Hardware Programming Guide)
     function automatic logic [10:0] adpcm_decode_step(

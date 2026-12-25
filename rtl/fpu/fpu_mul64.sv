@@ -5,8 +5,9 @@
 // mapped to 5 Cyclone V DSP blocks with reset-free data registers.
 // Reference: Intel Pentium Processor Family Developer's Manual (241428/243192).
 
-module fpu_mul64
-(
+module fpu_mul64 #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic         clk_cpu,
     input  logic         rst,
     input  logic         flush,
@@ -54,14 +55,6 @@ module fpu_mul64
         p64_q <= a3 * bh;
     end
 
-    logic [95:0] slice_a, slice_b, slice_c, slice_sum;
-    always_comb begin
-        slice_a   = {p64_q, 32'd0, p0_q};
-        slice_b   = {15'd0, s48_q + {32'd0, s16_q[32]}, s16_q[31:0], 16'd0};
-        slice_c   = {31'd0, s32_q, 32'd0};
-        slice_sum = (slice_a + slice_b) + slice_c;
-    end
-
     logic [95:0] lo_prod_q;
 
     always_ff @(posedge clk_cpu) begin
@@ -76,14 +69,46 @@ module fpu_mul64
         end
     end
 
-    always_ff @(posedge clk_cpu) begin
-        if (req_valid) begin
-            a_lat_q <= a_in;
-            b_hi_q  <= b_in[63:32];
+    generate
+        if (!DOS_ULTIMATE) begin : gen_std
+            logic [95:0] slice_a, slice_b, slice_c, slice_sum;
+            always_comb begin
+                slice_a   = {p64_q, 32'd0, p0_q};
+                slice_b   = {15'd0, s48_q + {32'd0, s16_q[32]}, s16_q[31:0], 16'd0};
+                slice_c   = {31'd0, s32_q, 32'd0};
+                slice_sum = (slice_a + slice_b) + slice_c;
+            end
+
+            always_ff @(posedge clk_cpu) begin
+                if (req_valid) begin
+                    a_lat_q <= a_in;
+                    b_hi_q  <= b_in[63:32];
+                end
+                if (cyc1_q) lo_prod_q <= slice_sum;
+                if (cyc2_q) prod_out  <= {slice_sum, 32'd0} + {32'd0, lo_prod_q};
+            end
+        end else begin : gen_ult
+            wire [95:0] x0 = {p64_q, 15'd0, s16_q[32], 16'd0, p0_q};
+            wire [95:0] x1 = {15'd0, s48_q, s16_q[31:0], 16'd0};
+            wire [95:0] x2 = {31'd0, s32_q, 32'd0};
+            wire [95:0] x3 = {32'd0, lo_prod_q[95:32]};
+
+            (* keep = 1 *) wire [95:0] csa1_s = x0 ^ x1 ^ x2;
+            (* keep = 1 *) wire [95:0] csa1_c = ((x0 & x1) | (x0 & x2) | (x1 & x2)) << 1;
+
+            (* keep = 1 *) wire [95:0] csa2_s = csa1_s ^ csa1_c ^ x3;
+            (* keep = 1 *) wire [95:0] csa2_c = ((csa1_s & csa1_c) | (csa1_s & x3) | (csa1_c & x3)) << 1;
+
+            always_ff @(posedge clk_cpu) begin
+                if (req_valid) begin
+                    a_lat_q <= a_in;
+                    b_hi_q  <= b_in[63:32];
+                end
+                if (cyc1_q) lo_prod_q <= csa1_s + csa1_c;
+                if (cyc2_q) prod_out  <= {csa2_s + csa2_c, lo_prod_q[31:0]};
+            end
         end
-        if (cyc1_q) lo_prod_q <= slice_sum;
-        if (cyc2_q) prod_out  <= {slice_sum, 32'd0} + {32'd0, lo_prod_q};
-    end
+    endgenerate
 
     always_comb begin
         if (prod_out[127]) begin

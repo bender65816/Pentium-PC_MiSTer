@@ -8,7 +8,9 @@
 
 module p55c_muldiv
     import cpu_p55c_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
     input  logic        flush,
@@ -38,7 +40,8 @@ module p55c_muldiv
     //   EX2 (start):    latch p0_q, p12_q (DSP sum-of-2), p3_q (DSP output regs)
     //   EX3 (done):     single 47-bit carry chain + overflow detect
     // -------------------------------------------------------------------------
-    logic               mul_s1_val_q;
+    logic               mul_s1_val_q, mul_s2_val_q, mul_ovf_q;
+    logic [31:0]        mul_res_lo_q, mul_res_hi_q;
     op_sz_e             mul_s0_sz_q,  mul_s1_sz_q;
     logic               mul_s0_sgn_q, mul_s1_sgn_q;
     logic signed [17:0] ma_lo_q, ma_hi_q, mb_lo_q, mb_hi_q;
@@ -103,23 +106,26 @@ module p55c_muldiv
     logic        div_ovf_q;
     logic        div_out_err_q;
 
-    // Pre-compute abs(op_b) in DIV_IDLE from registered ex_s1_bm_q.
-    logic        idle_d_neg_c;
+    // Pre-compute abs(op_b) in DIV_IDLE from registered ex_s1_bm_q (zero-check directly on op_b).
+    logic        idle_d_neg_c, idle_d_zero_c;
     logic [31:0] idle_d_abs_c;
     always_comb begin
         logic [31:0] d_sext, d_abs_raw;
         case (sz)
             OSZ_8: begin
-                idle_d_neg_c = is_signed && op_b[7];
-                d_sext       = {{24{idle_d_neg_c}}, op_b[7:0]};
+                idle_d_neg_c  = is_signed && op_b[7];
+                idle_d_zero_c = (op_b[7:0] == 8'd0);
+                d_sext        = {{24{idle_d_neg_c}}, op_b[7:0]};
             end
             OSZ_16: begin
-                idle_d_neg_c = is_signed && op_b[15];
-                d_sext       = {{16{idle_d_neg_c}}, op_b[15:0]};
+                idle_d_neg_c  = is_signed && op_b[15];
+                idle_d_zero_c = (op_b[15:0] == 16'd0);
+                d_sext        = {{16{idle_d_neg_c}}, op_b[15:0]};
             end
             default: begin
-                idle_d_neg_c = is_signed && op_b[31];
-                d_sext       = op_b;
+                idle_d_neg_c  = is_signed && op_b[31];
+                idle_d_zero_c = (op_b == 32'd0);
+                d_sext        = op_b;
             end
         endcase
         d_abs_raw = idle_d_neg_c ? -d_sext : d_sext;
@@ -146,18 +152,22 @@ module p55c_muldiv
         else                  begin q2_c = 2'b00; r2_c = r_sh2_c[31:0]; end
     end
 
-    assign busy      = mul_s1_val_q || (div_st_q != DIV_IDLE);
-    assign done      = mul_s1_val_q || (div_st_q == DIV_FIN);
+    assign busy      = mul_s1_val_q || (DOS_ULTIMATE && mul_s2_val_q) || (div_st_q != DIV_IDLE);
+    assign done      = (DOS_ULTIMATE ? mul_s2_val_q : mul_s1_val_q) || (div_st_q == DIV_FIN);
     assign div_err   = (div_st_q == DIV_FIN) ? div_out_err_q : 1'b0;
-    assign mul_cf_of = mul_ovf_c;
+    assign mul_cf_of = DOS_ULTIMATE ? mul_ovf_q : mul_ovf_c;
 
+    logic [31:0] mul_lo_comb, mul_hi_comb;
     always_comb begin
-        if (mul_s1_val_q) begin
-            case (mul_s1_sz_q)
-                OSZ_8:   begin res_lo = {16'd0, mul_prod64_c[15:0]}; res_hi = 32'd0;                         end
-                OSZ_16:  begin res_lo = {16'd0, mul_prod64_c[15:0]}; res_hi = {16'd0, mul_prod64_c[31:16]};  end
-                default: begin res_lo = mul_prod64_c[31:0];          res_hi = mul_prod64_c[63:32];           end
-            endcase
+        case (mul_s1_sz_q)
+            OSZ_8:   begin mul_lo_comb = {16'd0, mul_prod64_c[15:0]}; mul_hi_comb = 32'd0;                        end
+            OSZ_16:  begin mul_lo_comb = {16'd0, mul_prod64_c[15:0]}; mul_hi_comb = {16'd0, mul_prod64_c[31:16]}; end
+            default: begin mul_lo_comb = mul_prod64_c[31:0];          mul_hi_comb = mul_prod64_c[63:32];          end
+        endcase
+
+        if (DOS_ULTIMATE ? mul_s2_val_q : mul_s1_val_q) begin
+            res_lo = DOS_ULTIMATE ? mul_res_lo_q : mul_lo_comb;
+            res_hi = DOS_ULTIMATE ? mul_res_hi_q : mul_hi_comb;
         end else begin
             res_lo = div_quot_q;
             res_hi = div_rem_q;
@@ -185,15 +195,46 @@ module p55c_muldiv
             p12_q        <= prod_hl_c + prod_lh_c;
             p3_q         <= ma_hi_q * mb_hi_q;
         end
+        if (DOS_ULTIMATE && mul_s1_val_q) begin
+            mul_res_lo_q <= mul_lo_comb;
+            mul_res_hi_q <= mul_hi_comb;
+            mul_ovf_q    <= mul_ovf_c;
+        end
     end
 
+    // Control state (only 5 FFs gated by rst || flush under DOS_ULTIMATE=1).
     always_ff @(posedge clk_cpu) begin
         if (rst || flush) begin
             mul_s1_val_q <= 1'b0;
+            mul_s2_val_q <= 1'b0;
             div_st_q     <= DIV_IDLE;
         end else begin
             mul_s1_val_q <= start && !is_div;
+            mul_s2_val_q <= DOS_ULTIMATE && mul_s1_val_q;
 
+            case (div_st_q)
+                DIV_IDLE: begin
+                    if (start && is_div) div_st_q <= DIV_PREP;
+                end
+                DIV_PREP: begin
+                    div_st_q <= div_d_zero_q ? DIV_ADJ : DIV_RUN;
+                end
+                DIV_RUN: begin
+                    if (div_chk_ovf_q && !ovf_sub_c[32]) div_st_q <= DIV_ADJ;
+                    else if (div_iter_q == 5'd1)         div_st_q <= DIV_ADJ;
+                end
+                DIV_ADJ:  div_st_q <= DIV_FIN;
+                DIV_FIN:  div_st_q <= DIV_IDLE;
+                default:  div_st_q <= DIV_IDLE;
+            endcase
+        end
+    end
+
+    // Datapath registers (decoupled from pipe_flush Clock Enable fanout under DOS_ULTIMATE=1).
+    always_ff @(posedge clk_cpu) begin
+        if (!DOS_ULTIMATE && (rst || flush)) begin
+            // Hold datapath unchanged on flush in legacy mode to preserve exact netlist structure.
+        end else begin
             case (div_st_q)
                 DIV_IDLE: begin
                     if (start && is_div) begin
@@ -203,8 +244,7 @@ module p55c_muldiv
                         div_rem_q    <= op_hi;
                         div_d1_q     <= idle_d_abs_c;
                         div_d_neg_q  <= idle_d_neg_c;
-                        div_d_zero_q <= (idle_d_abs_c == 32'd0);
-                        div_st_q     <= DIV_PREP;
+                        div_d_zero_q <= DOS_ULTIMATE ? idle_d_zero_c : (idle_d_abs_c == 32'd0);
                     end
                 end
 
@@ -273,19 +313,16 @@ module p55c_muldiv
                     div_ovf_q   <= div_d_zero_q;
                     div_q_neg_q <= dvd_neg ^ div_d_neg_q;
                     div_r_neg_q <= dvd_neg;
-                    div_st_q    <= div_d_zero_q ? DIV_ADJ : DIV_RUN;
                 end
 
                 DIV_RUN: begin
                     div_chk_ovf_q <= 1'b0;
                     if (div_chk_ovf_q && !ovf_sub_c[32]) begin
                         div_ovf_q <= 1'b1;
-                        div_st_q  <= DIV_ADJ;
                     end else begin
                         div_rem_q  <= r2_c;
                         div_quot_q <= {div_quot_q[29:0], q2_c};
-                        if (div_iter_q == 5'd1) div_st_q   <= DIV_ADJ;
-                        else                    div_iter_q <= div_iter_q - 5'd1;
+                        if (div_iter_q != 5'd1) div_iter_q <= div_iter_q - 5'd1;
                     end
                 end
 
@@ -313,14 +350,9 @@ module p55c_muldiv
                         OSZ_16:  begin div_quot_q <= {16'd0, fq[15:0]};         div_rem_q <= {16'd0, fr[15:0]}; end
                         default: begin div_quot_q <= fq;                        div_rem_q <= fr; end
                     endcase
-                    div_st_q <= DIV_FIN;
                 end
 
-                DIV_FIN: begin
-                    div_st_q <= DIV_IDLE;
-                end
-
-                default: div_st_q <= DIV_IDLE;
+                default: ;
             endcase
         end
     end

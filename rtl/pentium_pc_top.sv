@@ -4,11 +4,15 @@
 // Top-level Pentium-PC SoC interconnect (Phase 0 compilable skeleton).
 
 module pentium_pc_top
-    import ddr3_map_pkg::*, p55c_fpu_mmx_pkg::*, host_bus_pkg::*, pci_pkg::*, isa_pkg::*, aud_sdram_pkg::*;
+    import ddr3_map_pkg::*, p55c_fpu_mmx_pkg::*, host_bus_pkg::*, pci_pkg::*, et6000_pkg::*, isa_pkg::*, aud_sdram_pkg::*;
 #(
-    parameter int L2_SIZE_KB   = 256,
-    parameter bit ENABLE_AWE32 = 1'b1,
-    parameter bit ENABLE_GUS   = 1'b0
+    parameter int L2_SIZE_KB     = 256,
+    parameter bit ENABLE_AWE32   = 1'b1,
+    parameter bit ENABLE_GUS     = 1'b0,
+    parameter bit ENABLE_ET6000  = 1'b0,
+    parameter bit DOS_ULTIMATE   = ENABLE_ET6000,
+    parameter bit ENABLE_NIC     = !ENABLE_ET6000,
+    parameter bit DIRECT_L2_DDR3 = ENABLE_ET6000
 ) (
     input  logic             clk_cpu,
     input  logic             clk_aud,
@@ -17,7 +21,8 @@ module pentium_pc_top
     input  logic             rst,
     input  logic             pc_rst,
     input  logic             por_rst,
-    input  logic [1:0]       cfg_cpu_freq,
+    input  logic [2:0]       cfg_cpu_freq,
+    input  logic [2:0]       cfg_cpu_throttle,
     input  logic             cfg_pci_div3,
     input  logic             cfg_vga_a0000_wc,
     input  logic             cfg_id_440fx,
@@ -91,7 +96,8 @@ module pentium_pc_top
 );
 
     // Register quasi-static HPS OSD/serial configuration inputs into clk_cpu domain
-    logic [1:0]  cfg_cpu_freq_q;
+    logic [2:0]  cfg_cpu_freq_q;
+    logic [2:0]  cfg_cpu_throttle_q;
     logic        cfg_pci_div3_q;
     logic        cfg_vga_a0000_wc_q;
     logic        cfg_id_440fx_q;
@@ -101,6 +107,7 @@ module pentium_pc_top
 
     always_ff @(posedge clk_cpu) begin
         cfg_cpu_freq_q     <= cfg_cpu_freq;
+        cfg_cpu_throttle_q <= cfg_cpu_throttle;
         cfg_pci_div3_q     <= cfg_pci_div3;
         cfg_vga_a0000_wc_q <= cfg_vga_a0000_wc;
         cfg_id_440fx_q     <= cfg_id_440fx;
@@ -203,24 +210,33 @@ module pentium_pc_top
         sub_rst_arb_q   <= rst | (!dl_busy & (pc_rst | (post_dl_rst_q != 4'd0)));
     end
 
-    ddr3_req_t     ddr3_req_scan, ddr3_req_chipset, ddr3_req_draw, ddr3_req_nic;
-    ddr3_rsp_t     ddr3_rsp_scan, ddr3_rsp_chipset, ddr3_rsp_draw, ddr3_rsp_nic;
+    ddr3_req_t      ddr3_req_scan, ddr3_req_chipset, ddr3_req_draw, ddr3_req_nic, ddr3_req_arb;
+    ddr3_rsp_t      ddr3_rsp_scan, ddr3_rsp_chipset, ddr3_rsp_draw, ddr3_rsp_nic;
+    ddr3_rsp_t      ddr3_rsp_scan_arb, ddr3_rsp_chipset_arb, ddr3_rsp_draw_arb, ddr3_rsp_nic_arb;
+    et6k_fast_cfg_t et6k_fast_cfg;
+    vram_fast_req_t vram_fast_req;
+    vram_fast_rsp_t vram_fast_rsp;
 
     logic [31:0]   dbg_eip;
 
     p55c_core #(
-        .ALIGN_IO_BUS (1'b1)
+        .ALIGN_IO_BUS (1'b1),
+        .DOS_ULTIMATE (DOS_ULTIMATE),
+        .L1I_SIZE_KB  (DOS_ULTIMATE ? 32 : 16),
+        .L1D_SIZE_KB  (DOS_ULTIMATE ? 32 : 16),
+        .BTB_ENTRIES  (DOS_ULTIMATE ? 1024 : 512)
     ) u_p55c_core (
-        .clk_cpu   (clk_cpu),
-        .rst       (core_rst_cpu_q),
-        .host_req  (cpu_core_req),
-        .host_rsp  (cpu_core_rsp),
-        .snoop_req (cpu_snoop_req),
-        .snoop_rsp (cpu_snoop_rsp),
-        .sideband  (cpu_sideband),
-        .fpu_cmd   (fpu_cmd),
-        .fpu_rsp   (fpu_rsp),
-        .dbg_eip   (dbg_eip)
+        .clk_cpu          (clk_cpu),
+        .rst              (core_rst_cpu_q),
+        .cfg_cpu_throttle (cfg_cpu_throttle_q),
+        .host_req         (cpu_core_req),
+        .host_rsp         (cpu_core_rsp),
+        .snoop_req        (cpu_snoop_req),
+        .snoop_rsp        (cpu_snoop_rsp),
+        .sideband         (cpu_sideband),
+        .fpu_cmd          (fpu_cmd),
+        .fpu_rsp          (fpu_rsp),
+        .dbg_eip          (dbg_eip)
     );
 
     function automatic host_req_t gate_l2_req(input host_req_t r, input logic hold_off);
@@ -262,7 +278,9 @@ module pentium_pc_top
         end
     end
 
-    p55c_fpu_mmx u_p55c_fpu_mmx (
+    p55c_fpu_mmx #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_p55c_fpu_mmx (
         .clk_cpu (clk_cpu),
         .rst     (core_rst_fpu_q),
         .cmd     (fpu_cmd),
@@ -270,7 +288,8 @@ module pentium_pc_top
     );
 
     l2_cache #(
-        .L2_SIZE_KB (L2_SIZE_KB)
+        .L2_SIZE_KB   (L2_SIZE_KB),
+        .DOS_ULTIMATE (DOS_ULTIMATE)
     ) u_l2_cache (
         .clk_cpu   (clk_cpu),
         .rst       (core_rst_l2_q),
@@ -337,7 +356,9 @@ module pentium_pc_top
         end
     end
 
-    chipset_430tx_piix4 u_chipset (
+    chipset_430tx_piix4 #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_chipset (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .rst           (dev_rst_chip_q),
@@ -370,10 +391,15 @@ module pentium_pc_top
         .kbc_rc_pulse  (kbc_rc_pulse),
         .pc_spkr_out   (pc_spkr_out),
         .acpi_soft_off (acpi_soft_off),
-        .port80_post   (port80_post)
+        .port80_post   (port80_post),
+        .et6k_fast_cfg (et6k_fast_cfg),
+        .vram_fast_req (vram_fast_req),
+        .vram_fast_rsp (vram_fast_rsp)
     );
 
-    superio_w83977tf u_superio (
+    superio_w83977tf #(
+        .USE_MLAB (DOS_ULTIMATE)
+    ) u_superio (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .cfg_cpu_freq  (cfg_cpu_freq_q),
@@ -410,35 +436,62 @@ module pentium_pc_top
         .kbc_rc_pulse  (kbc_rc_pulse)
     );
 
+    logic       vbe_wait_mga, mga_inta_n_raw;
+    pci_t2m_t   pci_t2m_mga_raw;
+    isa_rsp_t   isa_rsp_vga_mga;
+    ddr3_req_t  ddr3_req_scan_mga, ddr3_req_draw_mga;
+    logic       ce_pixel_mga, vga_hs_mga, vga_vs_mga, vga_de_mga;
+    logic [7:0] vga_r_mga, vga_g_mga, vga_b_mga;
+
+    // Unwrapped u_matrox preserves exact QSF & sim hierarchy paths under ENABLE_ET6000=0;
+    // when ENABLE_ET6000=1, constant-0 clocks & disconnected outputs sweep 100% of MGA logic/M10Ks.
     mga2064w_top u_matrox (
-        .clk_cpu          (clk_cpu),
-        .pci_ce           (pci_ce),
-        .clk_vga          (clk_vga),
-        .rst              (sub_rst_other_q),
-        .cfg_vga_a0000_wc (cfg_vga_a0000_wc_q),
-        .vbe_ioctl        (rom_ioctl),
-        .vbe_wait      (vbe_wait),
-        .pci_m2t       (pci_m2t),
-        .pci_t2m       (pci_t2m_mga),
-        .inta_n        (mga_inta_n),
-        .isa_req       (isa_req),
-        .isa_rsp       (isa_rsp_vga),
-        .ddr3_scan_req (ddr3_req_scan),
-        .ddr3_scan_rsp (ddr3_rsp_scan),
-        .ddr3_draw_req (ddr3_req_draw),
-        .ddr3_draw_rsp (ddr3_rsp_draw),
-        .ce_pixel      (ce_pixel),
-        .vga_r         (vga_r),
-        .vga_g         (vga_g),
-        .vga_b         (vga_b),
-        .vga_hs        (vga_hs),
-        .vga_vs        (vga_vs),
-        .vga_de        (vga_de)
+        .clk_cpu          (!ENABLE_ET6000 ? clk_cpu            : 1'b0),
+        .pci_ce           (!ENABLE_ET6000 ? pci_ce             : 1'b0),
+        .clk_vga          (!ENABLE_ET6000 ? clk_vga            : 1'b0),
+        .rst              (!ENABLE_ET6000 ? sub_rst_other_q    : 1'b1),
+        .cfg_vga_a0000_wc (!ENABLE_ET6000 ? cfg_vga_a0000_wc_q : 1'b0),
+        .vbe_ioctl        (!ENABLE_ET6000 ? rom_ioctl          : '0),
+        .vbe_wait         (vbe_wait_mga),
+        .pci_m2t          (!ENABLE_ET6000 ? pci_m2t            : PCI_M2T_IDLE),
+        .pci_t2m          (pci_t2m_mga_raw),
+        .inta_n           (mga_inta_n_raw),
+        .isa_req          (!ENABLE_ET6000 ? isa_req            : ISA_REQ_IDLE),
+        .isa_rsp          (isa_rsp_vga_mga),
+        .ddr3_scan_req    (ddr3_req_scan_mga),
+        .ddr3_scan_rsp    (!ENABLE_ET6000 ? ddr3_rsp_scan      : DDR3_RSP_IDLE),
+        .ddr3_draw_req    (ddr3_req_draw_mga),
+        .ddr3_draw_rsp    (!ENABLE_ET6000 ? ddr3_rsp_draw      : DDR3_RSP_IDLE),
+        .ce_pixel         (ce_pixel_mga),
+        .vga_r            (vga_r_mga),
+        .vga_g            (vga_g_mga),
+        .vga_b            (vga_b_mga),
+        .vga_hs           (vga_hs_mga),
+        .vga_vs           (vga_vs_mga),
+        .vga_de           (vga_de_mga)
     );
+
+    // Tseng ET6000 PCI/ISA + 64-bit host fastpath hook (wired to u_et6000 on integration)
+    assign vbe_wait      = ENABLE_ET6000 ? 1'b0              : vbe_wait_mga;
+    assign pci_t2m_mga   = ENABLE_ET6000 ? PCI_T2M_IDLE      : pci_t2m_mga_raw;
+    assign mga_inta_n    = ENABLE_ET6000 ? 1'b1              : mga_inta_n_raw;
+    assign isa_rsp_vga   = ENABLE_ET6000 ? isa_rsp_idle()    : isa_rsp_vga_mga;
+    assign ddr3_req_scan = ENABLE_ET6000 ? DDR3_REQ_IDLE     : ddr3_req_scan_mga;
+    assign ddr3_req_draw = ENABLE_ET6000 ? DDR3_REQ_IDLE     : ddr3_req_draw_mga;
+    assign ce_pixel      = ENABLE_ET6000 ? 1'b0              : ce_pixel_mga;
+    assign vga_r         = ENABLE_ET6000 ? 8'd0              : vga_r_mga;
+    assign vga_g         = ENABLE_ET6000 ? 8'd0              : vga_g_mga;
+    assign vga_b         = ENABLE_ET6000 ? 8'd0              : vga_b_mga;
+    assign vga_hs        = ENABLE_ET6000 ? 1'b0              : vga_hs_mga;
+    assign vga_vs        = ENABLE_ET6000 ? 1'b0              : vga_vs_mga;
+    assign vga_de        = ENABLE_ET6000 ? 1'b0              : vga_de_mga;
+    assign et6k_fast_cfg = ET6K_FAST_CFG_IDLE;
+    assign vram_fast_rsp = VRAM_FAST_RSP_IDLE;
 
     audio_subsys #(
         .ENABLE_AWE32 (ENABLE_AWE32),
-        .ENABLE_GUS   (ENABLE_GUS)
+        .ENABLE_GUS   (ENABLE_GUS),
+        .USE_MLAB     (DOS_ULTIMATE)
     ) u_audio (
         .clk_cpu     (clk_cpu),
         .pci_ce      (pci_ce),
@@ -469,31 +522,46 @@ module pentium_pc_top
         .sdram_nwe   (sdram_nwe)
     );
 
+    pci_t2m_t  pci_t2m_nic_raw;
+    logic      nic_intb_n_raw;
+    ddr3_req_t ddr3_req_nic_raw;
+
     rtl8029_pci u_rtl8029 (
-        .clk_cpu  (clk_cpu),
-        .pci_ce   (pci_ce),
-        .rst      (sub_rst_other_q),
-        .pci_m2t  (pci_m2t),
-        .pci_t2m  (pci_t2m_nic),
-        .intb_n   (nic_intb_n),
-        .ddr3_req (ddr3_req_nic),
-        .ddr3_rsp (ddr3_rsp_nic)
+        .clk_cpu  (ENABLE_NIC ? clk_cpu         : 1'b0),
+        .pci_ce   (ENABLE_NIC ? pci_ce          : 1'b0),
+        .rst      (ENABLE_NIC ? sub_rst_other_q : 1'b1),
+        .pci_m2t  (ENABLE_NIC ? pci_m2t         : PCI_M2T_IDLE),
+        .pci_t2m  (pci_t2m_nic_raw),
+        .intb_n   (nic_intb_n_raw),
+        .ddr3_req (ddr3_req_nic_raw),
+        .ddr3_rsp (ENABLE_NIC ? ddr3_rsp_nic    : DDR3_RSP_IDLE)
     );
 
+    assign pci_t2m_nic  = ENABLE_NIC ? pci_t2m_nic_raw  : PCI_T2M_IDLE;
+    assign nic_intb_n   = ENABLE_NIC ? nic_intb_n_raw   : 1'b1;
+    assign ddr3_req_nic = ENABLE_NIC ? ddr3_req_nic_raw : DDR3_REQ_IDLE;
+
+    // Zero-arbiter direct L2 + BIOS flash -> DDRAM_* path when DIRECT_L2_DDR3=1 (-2 clk_cpu L2 miss latency)
     ddr3_burst_arb u_ddr3_arb (
-        .clk_cpu     (clk_cpu),
-        .rst         (rst),
-        .soft_rst    (sub_rst_arb_q),
-        .req_scan    (ddr3_req_scan),
-        .rsp_scan    (ddr3_rsp_scan),
-        .req_chipset (ddr3_req_chipset),
-        .rsp_chipset (ddr3_rsp_chipset),
-        .req_draw    (ddr3_req_draw),
-        .rsp_draw    (ddr3_rsp_draw),
-        .req_nic     (ddr3_req_nic),
-        .rsp_nic     (ddr3_rsp_nic),
-        .ddr3_req    (ddr3_req),
-        .ddr3_rsp    (ddr3_rsp)
+        .clk_cpu     (!DIRECT_L2_DDR3 ? clk_cpu          : 1'b0),
+        .rst         (!DIRECT_L2_DDR3 ? rst              : 1'b1),
+        .soft_rst    (!DIRECT_L2_DDR3 ? sub_rst_arb_q    : 1'b1),
+        .req_scan    (!DIRECT_L2_DDR3 ? ddr3_req_scan    : DDR3_REQ_IDLE),
+        .rsp_scan    (ddr3_rsp_scan_arb),
+        .req_chipset (!DIRECT_L2_DDR3 ? ddr3_req_chipset : DDR3_REQ_IDLE),
+        .rsp_chipset (ddr3_rsp_chipset_arb),
+        .req_draw    (!DIRECT_L2_DDR3 ? ddr3_req_draw    : DDR3_REQ_IDLE),
+        .rsp_draw    (ddr3_rsp_draw_arb),
+        .req_nic     (!DIRECT_L2_DDR3 ? ddr3_req_nic     : DDR3_REQ_IDLE),
+        .rsp_nic     (ddr3_rsp_nic_arb),
+        .ddr3_req    (ddr3_req_arb),
+        .ddr3_rsp    (!DIRECT_L2_DDR3 ? ddr3_rsp         : DDR3_RSP_IDLE)
     );
+
+    assign ddr3_req         = DIRECT_L2_DDR3 ? ddr3_req_chipset : ddr3_req_arb;
+    assign ddr3_rsp_chipset = DIRECT_L2_DDR3 ? ddr3_rsp         : ddr3_rsp_chipset_arb;
+    assign ddr3_rsp_scan    = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE    : ddr3_rsp_scan_arb;
+    assign ddr3_rsp_draw    = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE    : ddr3_rsp_draw_arb;
+    assign ddr3_rsp_nic     = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE    : ddr3_rsp_nic_arb;
 
 endmodule

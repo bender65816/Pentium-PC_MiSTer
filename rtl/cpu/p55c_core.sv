@@ -179,7 +179,7 @@ module p55c_core
 
     logic        f1_itlb_en;
     logic [31:0] f1_itlb_vaddr, f2_itlb_paddr;
-    logic        f2_itlb_hit, f2_itlb_pcd, f2_itlb_perm_fault;
+    logic        f2_itlb_hit, f2_itlb_hit_ok, f2_itlb_pcd, f2_itlb_perm_fault;
     logic [31:0] a1_dtlb_vaddr, m1_dtlb_vaddr, m1_dtlb_paddr;
     logic        m1_dtlb_write, m1_dtlb_user;
     logic        m1_dtlb_hit, m1_dtlb_pcd, m1_dtlb_perm_fault;
@@ -309,6 +309,7 @@ module p55c_core
         .f1_itlb_vaddr      (f1_itlb_vaddr),
         .f1_itlb_user       (cpl_q == 2'd3),
         .f2_itlb_hit        (f2_itlb_hit),
+        .f2_itlb_hit_ok     (f2_itlb_hit_ok),
         .f2_itlb_paddr      (f2_itlb_paddr),
         .f2_itlb_pcd        (f2_itlb_pcd),
         .f2_itlb_perm_fault (f2_itlb_perm_fault),
@@ -477,14 +478,16 @@ module p55c_core
     wire [5:0]  f2a_ret_lo6    = {1'b0, f2a_eip_q[4:0]} + {1'b0, btb_pred_end_len};
     wire [31:0] f2a_fall_eip_c = {f2a_fall_lo6[5] ? f2a_eip_hi_p1 : f2a_eip_q[31:5], f2a_fall_lo6[4:0]};
     wire        f2a_go_f2b_c   = f2a_val_q && !f2b_val_q && f2_pkt_free &&
-                                 f2_itlb_hit && !f2_itlb_perm_fault && !l1i_f1_busy;
+                                 f2_itlb_hit_ok && !l1i_f1_busy;
     wire        f2a_go_pf_c    = f2a_val_q && !f2b_val_q && f2_pkt_free &&
                                  f2_itlb_hit && f2_itlb_perm_fault;
     wire        f2a_go_ptw_c   = f2a_val_q && !f2b_val_q && !f2_itlb_hit &&
                                  !ptw_busy && !m1_needs_ptw;
     assign      btb_f2_hold    = f2a_val_q && !f2a_go_f2b_c && !f2a_go_pf_c && !f2a_go_ptw_c;
 
-    wire        f2a_hit_pred_c = f2a_go_f2b_c && f2a_pred_ok_c && !front_flush && !dec_btb_recover;
+    // p55c_btb already prioritizes flush_all / wb_flush (front_flush) / recover_ras_en (dec_btb_recover)
+    // ahead of spec_call_push / spec_ret_pop, so gating them here is redundant and adds 2 LUTs after ITLB.
+    wire        f2a_hit_pred_c = f2a_go_f2b_c && f2a_pred_ok_c;
     assign      f2b_spec_call_push = f2a_hit_pred_c && (btb_pred_btype == 2'd2);
     assign      f2b_spec_ret_pop   = f2a_hit_pred_c && (btb_pred_btype == 2'd3);
     assign      f2b_spec_ret_pc    = {f2a_ret_lo6[5] ? f2a_eip_hi_p1 : f2a_eip_q[31:5], f2a_ret_lo6[4:0]};
@@ -1338,14 +1341,16 @@ module p55c_core
     wire fstr_init_ld_c    = fstr_active_q && fstr_init_q && pipe_empty;
     wire fstr_step_early_c = fstr_active_q && fstr_run_q && fstr_can_issue_c &&
                              !fstr_zero_q && (!fstr_is_movs_c || fstr_phase_q);
-    (* keep = 1 *) wire fstr_step_en_c = fstr_init_ld_c || (fstr_step_early_c && (!d2_val_q || d2_can_adv_c));
+    (* keep = 1 *) wire fstr_step_no_hit_c   = fstr_init_ld_c || (fstr_step_early_c && !d2_val_q);
+    (* keep = 1 *) wire fstr_step_need_hit_c = fstr_step_early_c && !d2_early_all && (!m1_need_tlb_hit || m1_dtlb_hit);
+    (* keep = 1 *) wire fstr_step_en_si      = fstr_step_no_hit_c || (fstr_step_need_hit_c && (!m2_need_hit || l1d_m1_hit));
+    (* keep = 1 *) wire fstr_step_en_di      = fstr_step_no_hit_c || (fstr_step_need_hit_c && (!m2_need_hit || l1d_m1_hit));
+    (* keep = 1 *) wire fstr_step_en_cx      = fstr_step_no_hit_c || (fstr_step_need_hit_c && (!m2_need_hit || l1d_m1_hit));
 
     always_ff @(posedge clk_cpu) begin
-        if (fstr_step_en_c) begin
-            fstr_si_q <= fstr_init_q ? gpr_q[6] : fstr_nsi_c;
-            fstr_di_q <= fstr_init_q ? gpr_q[7] : fstr_ndi_c;
-            fstr_cx_q <= fstr_init_q ? gpr_q[1] : fstr_ncx_c;
-        end
+        if (fstr_step_en_si) fstr_si_q <= fstr_init_q ? gpr_q[6] : fstr_nsi_c;
+        if (fstr_step_en_di) fstr_di_q <= fstr_init_q ? gpr_q[7] : fstr_ndi_c;
+        if (fstr_step_en_cx) fstr_cx_q <= fstr_init_q ? gpr_q[1] : fstr_ncx_c;
     end
 
     inst_ctx_t dec_ctx_c;
@@ -1505,6 +1510,25 @@ module p55c_core
         end
     end
 
+    // Dedicated flattened serial_wait_q FF so late m1_dtlb_hit / l1d_m1_hit enter only the final LUT.
+    (* keep = 1 *) wire serial_set_early_c = !d2_early_all && (
+        (fstr_active_q && !fstr_init_q && !fstr_run_q && d2_val_q) ||
+        (!fstr_active_q && urom_active_q && !urom_fetch_q && !urom_latch_q &&
+         !urom_stream_q && !urom_wait_q && d2_val_q && d2_uop_q.u_end && d2_uop_is_serial_q) ||
+        (!fstr_active_q && !urom_active_q && !d1_mode_hold && dec_valid &&
+         !fstr_cand_c && !dec_use_urom &&
+         (dec_fault_ud || dec_fault_gp || dec_fault_pf || is_serial_uop(dec_fast_uop)))
+    );
+    always_ff @(posedge clk_cpu) begin
+        if (hard_rst || inject_urom_wb || front_flush) begin
+            serial_wait_q <= 1'b0;
+        end else if (serial_wait_q) begin
+            if (pipe_empty) serial_wait_q <= 1'b0;
+        end else if (serial_set_early_c && (!m1_need_tlb_hit || m1_dtlb_hit) && (!m2_need_hit || l1d_m1_hit)) begin
+            serial_wait_q <= 1'b1;
+        end
+    end
+
     always_ff @(posedge clk_cpu) begin
         if (hard_rst) begin
             urom_active_q    <= 1'b0;
@@ -1528,7 +1552,6 @@ module p55c_core
             d2_fstr_ea_q     <= 32'd0;
             d2_fstr_step_q   <= 1'b0;
             d2_fstr_yield_q  <= 1'b0;
-            serial_wait_q    <= 1'b0;
             d2_is_urom_q     <= 1'b0;
             d2_fault_ud_q    <= 1'b0;
             d2_fault_gp_q    <= 1'b0;
@@ -1549,7 +1572,6 @@ module p55c_core
             d2_fstr_use_ea_q <= 1'b0;
             d2_fstr_step_q   <= 1'b0;
             d2_fstr_yield_q  <= 1'b0;
-            serial_wait_q    <= 1'b0;
             d2_is_urom_q     <= 1'b1;
             d2_fault_ud_q    <= 1'b0;
             d2_fault_gp_q    <= 1'b0;
@@ -1568,12 +1590,7 @@ module p55c_core
             d2_fstr_use_ea_q <= 1'b0;
             d2_fstr_step_q   <= 1'b0;
             d2_fstr_yield_q  <= 1'b0;
-            serial_wait_q    <= 1'b0;
         end else begin
-            if (serial_wait_q && pipe_empty) begin
-                serial_wait_q <= 1'b0;
-            end
-
             if (fstr_active_q) begin
                 if (fstr_init_q) begin
                     if (pipe_empty) begin
@@ -1620,7 +1637,6 @@ module p55c_core
                     end
                 end else if (d2_val_q && !d2_stall) begin
                     fstr_active_q    <= 1'b0;
-                    serial_wait_q    <= 1'b1;
                     d2_fstr_use_ea_q <= 1'b0;
                     d2_fstr_step_q   <= 1'b0;
                     d2_fstr_yield_q  <= 1'b0;
@@ -1661,7 +1677,6 @@ module p55c_core
                 end else if (d2_val_q && !d2_stall) begin
                     if (d2_uop_q.u_end) begin
                         urom_active_q <= 1'b0;
-                        if (d2_uop_is_serial_q) serial_wait_q <= 1'b1;
                     end else if (d2_uop_is_serial_q) begin
                         urom_wait_q     <= 1'b1;
                         urom_fallthru_q <= urom_pc_q + 11'd1;
@@ -1704,9 +1719,6 @@ module p55c_core
                         d2_fault_pf_q <= dec_fault_pf;
                         d2_pf_err_q   <= dec_pf_err;
                         d2_pf_vaddr_q <= dec_pf_vaddr;
-                        if (dec_fault_ud || dec_fault_gp || dec_fault_pf || is_serial_uop(dec_fast_uop)) begin
-                            serial_wait_q <= 1'b1;
-                        end
                     end
                 end
             end

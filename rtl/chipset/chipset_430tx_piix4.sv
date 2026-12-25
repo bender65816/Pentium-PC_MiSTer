@@ -874,16 +874,12 @@ module chipset_430tx_piix4
                 hrd_wr_lo  = 1'b1;
                 hrd_wr_hi  = 1'b1;
                 hrd_wr_val = 32'hFFFF_FFFF;
-            end else if (host_req.is_io && !host_req.we) begin
-                automatic logic lo_act = (host_req.be[3:0] != 4'h0);
-                automatic logic dw_hi  = !lo_act;
-                automatic logic [3:0]  dw_be = dw_hi ? host_req.be[7:4] : host_req.be[3:0];
-                automatic logic [15:0] port  = {host_req.addr[15:3], dw_hi, first_be4(dw_be)};
-                if ((port[15:2] == 14'h033E) && (dw_be == 4'b1111)) begin
-                    hrd_wr_lo = 1'b1; hrd_wr_hi = 1'b1; hrd_wr_val = cfg_addr_q;
-                end else if (port == 16'h0CF9) begin
-                    hrd_wr_lo = 1'b1; hrd_wr_hi = 1'b1; hrd_wr_val = {4{rc_0cf9_q}};
-                end
+            end
+        end else if ((h_fsm_q == H_IO_DEC) && !h_we_q) begin
+            if ((cur_io_port_q[15:2] == 14'h033E) && (cur_dw_be_q == 4'b1111)) begin
+                hrd_wr_lo = 1'b1; hrd_wr_hi = 1'b1; hrd_wr_val = cfg_addr_q;
+            end else if (cur_io_port_q == 16'h0CF9) begin
+                hrd_wr_lo = 1'b1; hrd_wr_hi = 1'b1; hrd_wr_val = {4{rc_0cf9_q}};
             end
         end else if ((h_fsm_q == H_CFG_INT) && !h_we_q && (cfg_byte_step_q == 3'd4)) begin
             hrd_wr_lo  = !h_dw_hi_q;
@@ -1146,28 +1142,9 @@ module chipset_430tx_piix4
                                 default: ;
                             endcase
                         end else if (host_req.is_io) begin
-                            if ((port[15:2] == 14'h033E) && (dw_be == 4'b1111)) begin
-                                if (host_req.we) cfg_addr_q <= {dw_wd[31:2], 2'b00};
-                                else             h_fsm_q    <= H_RSP_ONE;
-                            end else if (port == 16'h0CF9) begin
-                                if (host_req.we) begin
-                                    rc_0cf9_q <= dw_wd[15:8];
-                                    if (dw_wd[10] && !rc_0cf9_q[2]) begin
-                                        if (dw_wd[9]) cpurst_cnt_q    <= 4'd15;
-                                        else          soft_init_cnt_q <= 4'd15;
-                                    end
-                                end else begin
-                                    h_fsm_q <= H_RSP_ONE;
-                                end
-                            end else if ((port[15:2] == 14'h033F) && cfg_addr_q[31]) begin
-                                if (cfg_int_hit) begin
-                                    cfg_byte_step_q <= 3'd0; cfg_rd_acc_q <= 24'd0; h_fsm_q <= H_CFG_INT;
-                                end else begin
-                                    h_pci_space_q <= PCI_CFG; h_isa_fallback_q <= 1'b0; h_fsm_q <= H_PCI_WAIT;
-                                end
-                            end else begin
-                                h_pci_space_q <= PCI_IO; h_isa_fallback_q <= 1'b1; h_fsm_q <= H_IO_DEC;
-                            end
+                            // Defer 0x0CF8/0x0CF9/0x0CFC decode to H_IO_DEC using registered cur_io_port_q
+                            // so long L2->chipset host_req.addr[15:3] routing never drives h_fsm_q.
+                            h_pci_space_q <= PCI_IO; h_isa_fallback_q <= 1'b1; h_fsm_q <= H_IO_DEC;
                         end else begin
                             automatic logic fast_pci_wr = host_req.we && !host_req.burst4 && !pci_m2t_active_q &&
                                 (((host_req.addr[31:30] != 2'b00) &&
@@ -1321,14 +1298,40 @@ module chipset_430tx_piix4
                 end
 
                 H_IO_DEC: begin
-                    io_pic_hit_q  <= pic_claim;
-                    io_dma_hit_q  <= dma8237_claim;
-                    io_rtc_hit_q  <= rtc_claim;
-                    io_acpi_hit_q <= acpi_claim;
-                    io_ide_hit_q  <= ide_claim;
-                    io_f0_hit_q   <= sel_io_f0;
-                    io_any_hit_q  <= int_io_any_claim;
-                    h_fsm_q       <= H_IO_INT;
+                    if ((cur_io_port_q[15:2] == 14'h033E) && (cur_dw_be_q == 4'b1111)) begin
+                        if (h_we_q) begin
+                            cfg_addr_q <= {cur_dw_wdata_q[31:2], 2'b00};
+                            h_fsm_q    <= H_IDLE;
+                        end else begin
+                            h_fsm_q    <= H_RSP_ONE;
+                        end
+                    end else if (cur_io_port_q == 16'h0CF9) begin
+                        if (h_we_q) begin
+                            rc_0cf9_q <= cur_dw_wdata_q[15:8];
+                            if (cur_dw_wdata_q[10] && !rc_0cf9_q[2]) begin
+                                if (cur_dw_wdata_q[9]) cpurst_cnt_q    <= 4'd15;
+                                else                   soft_init_cnt_q <= 4'd15;
+                            end
+                            h_fsm_q <= H_IDLE;
+                        end else begin
+                            h_fsm_q <= H_RSP_ONE;
+                        end
+                    end else if ((cur_io_port_q[15:2] == 14'h033F) && cfg_addr_q[31]) begin
+                        if (cfg_int_hit) begin
+                            cfg_byte_step_q <= 3'd0; cfg_rd_acc_q <= 24'd0; h_fsm_q <= H_CFG_INT;
+                        end else begin
+                            h_pci_space_q <= PCI_CFG; h_isa_fallback_q <= 1'b0; h_fsm_q <= H_PCI_WAIT;
+                        end
+                    end else begin
+                        io_pic_hit_q  <= pic_claim;
+                        io_dma_hit_q  <= dma8237_claim;
+                        io_rtc_hit_q  <= rtc_claim;
+                        io_acpi_hit_q <= acpi_claim;
+                        io_ide_hit_q  <= ide_claim;
+                        io_f0_hit_q   <= sel_io_f0;
+                        io_any_hit_q  <= int_io_any_claim;
+                        h_fsm_q       <= H_IO_INT;
+                    end
                 end
 
                 H_IO_INT: begin

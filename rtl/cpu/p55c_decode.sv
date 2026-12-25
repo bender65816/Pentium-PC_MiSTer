@@ -429,7 +429,7 @@ module p55c_decode
 
     always_comb begin
         logic [127:0] r4, r1, pmask, pchunk;
-        logic [207:0] l4, push_at_cnt, pre_pop, p4;
+        logic [207:0] l4, push_at_cnt, p4;
 
         pop_amt_c = s1_pop_ovr_c ? s1_pop_ovr_len_c : cur_len;
 
@@ -448,7 +448,10 @@ module p55c_decode
         for (int b = 0; b < 16; b = b + 1) begin
             pmask[b*8 +: 8] = (b[4:0] < iq_push_len) ? 8'hFF : 8'h00;
         end
-        pchunk = r1 & pmask;
+        // Gate pchunk by do_iq_push (free in the r1 & pmask LUT) so merged_push_c == iq_vec_q
+        // when !do_iq_push && !iq_zero_q; pops require !iq_zero_q and simul_pop_ok_c, removing the
+        // 208-bit pre_pop 2:1 mux (~104 ALMs and 1 LUT level off pop_shifted_c).
+        pchunk = do_iq_push ? (r1 & pmask) : 128'd0;
 
         case (iq_cnt_q[3:2])
             2'd0:    l4 = {80'd0, pchunk};
@@ -463,12 +466,11 @@ module p55c_decode
         endcase
 
         merged_push_c = (iq_zero_q ? 208'd0 : iq_vec_q) | push_at_cnt;
-        pre_pop       = (do_iq_push && simul_pop_ok_c) ? merged_push_c : iq_vec_q;
 
         case (pop_amt_c[3:2])
-            2'd0:    p4 = pre_pop;
-            2'd1:    p4 = {32'd0, pre_pop[207:32]};
-            default: p4 = {64'd0, pre_pop[207:64]};
+            2'd0:    p4 = merged_push_c;
+            2'd1:    p4 = {32'd0, merged_push_c[207:32]};
+            default: p4 = {64'd0, merged_push_c[207:64]};
         endcase
         case (pop_amt_c[1:0])
             2'd0:    pop_shifted_c = p4;

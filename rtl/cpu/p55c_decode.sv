@@ -88,7 +88,7 @@ module p55c_decode
     // iq_cnt_q <= 10 (max 26B) never deadlocks or overflows.
     logic [207:0] iq_vec_q;
     logic         iq_zero_q;
-    (* maxfan = 32 *) logic [4:0] iq_cnt_q;
+    (* maxfan = 64 *) logic [4:0] iq_cnt_q;
     logic [5:0]   iq_rem_with_pfx_q;
     logic [31:0]  iq_eip_q;
     logic         iq_pred_t_q;
@@ -609,7 +609,7 @@ module p55c_decode
     assign                    iq_cnt_pop_c      = iq_cnt_q - {1'b0, pop_amt_c};
     (* keep = 1 *) wire [4:0] iq_cnt_push_pop_c = iq_cnt_push_c - {1'b0, pop_amt_c};
     (* keep = 1 *) wire [5:0] iq_rem_push_c     = iq_rem_with_pfx_q + {1'b0, iq_push_len};
-    (* maxfan = 32 *) wire d1_stall_c = d1_stall_early || (d1_m2_need_hit && !d1_l1d_m1_hit);
+    (* maxfan = 64 *) wire d1_stall_c = d1_stall_early || (d1_m2_need_hit && !d1_l1d_m1_hit);
     (* keep = 1 *) wire btb_is_ex_c = (iq_rem_with_pfx == {1'b0, iq_pred_len_q}) && (iq_cnt_q != 5'd0);
     wire        btb_exact_raw_c   = !peel_one_pfx && btb_is_ex_c && (iq_cnt_q == {1'b0, cur_len});
     wire        btb_exact_c       = s1_do_fuse ? (iq_cnt_q == iq_pred_len_q) : btb_exact_raw_c;

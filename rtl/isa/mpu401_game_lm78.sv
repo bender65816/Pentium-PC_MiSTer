@@ -108,7 +108,11 @@ module mpu401_game_lm78 (
     logic        tempo_pend_q;
     logic [10:0] tempo_x_k_q;
 
-    (* multstyle = "dsp" *) wire [11:0] tempo_mul_w = tempo_q * timebase_k_q;
+    // 0-DSP 4-bit shift-add for tempo_q * timebase_k_q (registered into tempo_x_k_q).
+    wire [11:0] tempo_mul_w = (timebase_k_q[0] ? {4'd0, tempo_q}         : 12'd0) +
+                              (timebase_k_q[1] ? {3'd0, tempo_q, 1'b0}   : 12'd0) +
+                              (timebase_k_q[2] ? {2'd0, tempo_q, 2'b00}  : 12'd0) +
+                              (timebase_k_q[3] ? {1'b0, tempo_q, 3'b000} : 12'd0);
     wire [10:0] tempo_x_k = tempo_x_k_q;
 
     wire        dds_pre_hit    = (dds_pre_q >= dds_pre_max);

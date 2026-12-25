@@ -153,10 +153,21 @@ module fdc_82077aa
         endcase
     end
 
-    // Single shared DSP CHS -> 13-bit LBA translator (0..5759 for 2.88M).
+    // 0-DSP shift-add CHS -> 13-bit LBA translator (0..5759 for 2.88M).
     wire [7:0]  lba_r_safe = (xfer_r_q == 8'd0) ? 8'd1 : xfer_r_q;
     wire [7:0]  lba_trk_w  = act_2head_w ? {xfer_c_q[6:0], xfer_h_q[0]} : xfer_c_q;
-    (* multstyle = "dsp" *) wire [13:0] lba_trk_mul_w = lba_trk_w * act_spt_w;
+    wire [13:0] trk_x9_w   = {3'd0, lba_trk_w, 3'b000} + {6'd0, lba_trk_w};
+    logic [13:0] lba_trk_mul_w;
+    always_comb begin
+        case (act_geom_w)
+            3'd1:    lba_trk_mul_w = {3'd0, lba_trk_w, 3'b000};                                            // *8
+            3'd4:    lba_trk_mul_w = {2'd0, lba_trk_w, 4'b0000} - {6'd0, lba_trk_w};                       // *15
+            3'd5:    lba_trk_mul_w = {trk_x9_w[12:0], 1'b0};                                               // *18
+            3'd6:    lba_trk_mul_w = {2'd0, lba_trk_w, 4'b0000} + {4'd0, lba_trk_w, 2'b00} + {6'd0, lba_trk_w}; // *21
+            3'd7:    lba_trk_mul_w = {trk_x9_w[11:0], 2'b00};                                              // *36
+            default: lba_trk_mul_w = trk_x9_w;                                                             // *9
+        endcase
+    end
     wire [12:0] cur_lba_w = lba_trk_mul_w[12:0] + {5'd0, (lba_r_safe - 8'd1)};
 
     function automatic logic [3:0] cmd_last_idx(input logic [7:0] op);

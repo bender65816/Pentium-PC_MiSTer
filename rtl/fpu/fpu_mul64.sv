@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// 2-cycle fully pipelined 64x64 -> 128-bit unsigned significand multiplier
-// mapped to 8 Cyclone V DSP blocks with reset-free DSP output registers.
+// 3-cycle time-multiplexed 64x64 -> 128-bit unsigned significand multiplier
+// mapped to 5 Cyclone V DSP blocks with reset-free data registers.
 // Reference: Intel Pentium Processor Family Developer's Manual (241428/243192).
 
 module fpu_mul64
@@ -25,76 +25,65 @@ module fpu_mul64
     output logic         norm_exp_inc
 );
 
-    logic cyc1_q;
+    logic        cyc1_q, cyc2_q;
+    logic [63:0] a_lat_q;
+    logic [31:0] b_hi_q;
 
-    // Gate shared m_op_a_q / m_op_b_q before DSP inputs so Fitter never clones
-    // m_op_a_q / m_op_b_q into DSP input registers across the DSP column.
-    (* keep = 1 *) wire [63:0] a_g = en_in ? a_in : 64'd0;
-    (* keep = 1 *) wire [63:0] b_g = en_in ? b_in : 64'd0;
+    logic [15:0] a0, a1, a2, a3, bl, bh;
+    assign a0 = cyc1_q ? a_lat_q[15:0]  : a_in[15:0];
+    assign a1 = cyc1_q ? a_lat_q[31:16] : a_in[31:16];
+    assign a2 = cyc1_q ? a_lat_q[47:32] : a_in[47:32];
+    assign a3 = cyc1_q ? a_lat_q[63:48] : a_in[63:48];
+    assign bl = cyc1_q ? b_hi_q[15:0]   : b_in[15:0];
+    assign bh = cyc1_q ? b_hi_q[31:16]  : b_in[31:16];
 
-    wire [15:0] a0 = a_g[15:0];
-    wire [15:0] a1 = a_g[31:16];
-    wire [15:0] a2 = a_g[47:32];
-    wire [15:0] a3 = a_g[63:48];
+    logic [31:0] p0_q, p64_q;
+    logic [32:0] s16_q, s32_q, s48_q;
 
-    wire [15:0] b0 = b_g[15:0];
-    wire [15:0] b1 = b_g[31:16];
-    wire [15:0] b2 = b_g[47:32];
-    wire [15:0] b3 = b_g[63:48];
+    wire [31:0] m0h = a0 * bh;
+    wire [31:0] m1l = a1 * bl;
+    wire [31:0] m1h = a1 * bh;
+    wire [31:0] m2l = a2 * bl;
+    wire [31:0] m2h = a2 * bh;
+    wire [31:0] m3l = a3 * bl;
 
-    wire [31:0] m01 = a0 * b1;
-    wire [31:0] m10 = a1 * b0;
-    wire [31:0] m02 = a0 * b2;
-    wire [31:0] m11 = a1 * b1;
-    wire [31:0] m03 = a0 * b3;
-    wire [31:0] m12 = a1 * b2;
-    wire [31:0] m21 = a2 * b1;
-    wire [31:0] m30 = a3 * b0;
-    wire [31:0] m13 = a1 * b3;
-    wire [31:0] m22 = a2 * b2;
-    wire [31:0] m23 = a2 * b3;
-    wire [31:0] m32 = a3 * b2;
-
-    logic [31:0] p0_q, p2b_q, p4b_q, p6_q;
-    logic [32:0] s1_q, s2a_q, s3a_q, s3b_q, s4a_q, s5_q;
-
-    // Stage 1: Reset-free DSP multiply & sum-of-two-18x18 output registers (8 DSP blocks)
     always_ff @(posedge clk_cpu) begin
-        p0_q  <= a0 * b0;
-        s1_q  <= {1'b0, m01} + {1'b0, m10};
-        s2a_q <= {1'b0, m02} + {1'b0, m11};
-        p2b_q <= a2 * b0;
-        s3a_q <= {1'b0, m03} + {1'b0, m12};
-        s3b_q <= {1'b0, m21} + {1'b0, m30};
-        s4a_q <= {1'b0, m13} + {1'b0, m22};
-        p4b_q <= a3 * b1;
-        s5_q  <= {1'b0, m23} + {1'b0, m32};
-        p6_q  <= a3 * b3;
+        p0_q  <= a0 * bl;
+        s16_q <= {1'b0, m0h} + {1'b0, m1l};
+        s32_q <= {1'b0, m1h} + {1'b0, m2l};
+        s48_q <= {1'b0, m2h} + {1'b0, m3l};
+        p64_q <= a3 * bh;
     end
 
-    // Stage 2: 4-row non-overlapping 128-bit partial-product tree
-    logic [127:0] row0, row1, row2, row3;
-    logic [33:0]  mid_carries;
+    logic [95:0] slice_a, slice_b, slice_c, slice_sum;
     always_comb begin
-        mid_carries = {1'b0, s3b_q} + {1'b0, s3a_q[32], 15'd0, s2a_q[32], 15'd0, s1_q[32]};
-        row0        = {p6_q, p4b_q, p2b_q, p0_q};
-        row1        = {16'd0, s5_q[31:0], s3a_q[31:0], s1_q[31:0], 16'd0};
-        row2        = {15'd0, s5_q[32], 15'd0, s4a_q[32], s4a_q[31:0], s2a_q[31:0], 32'd0};
-        row3        = {46'd0, mid_carries, 48'd0};
+        slice_a   = {p64_q, 32'd0, p0_q};
+        slice_b   = {15'd0, s48_q + {32'd0, s16_q[32]}, s16_q[31:0], 16'd0};
+        slice_c   = {31'd0, s32_q, 32'd0};
+        slice_sum = (slice_a + slice_b) + slice_c;
     end
+
+    logic [95:0] lo_prod_q;
 
     always_ff @(posedge clk_cpu) begin
         if (rst || flush) begin
             cyc1_q    <= 1'b0;
+            cyc2_q    <= 1'b0;
             out_valid <= 1'b0;
         end else begin
             cyc1_q    <= req_valid;
-            out_valid <= cyc1_q;
+            cyc2_q    <= cyc1_q;
+            out_valid <= cyc2_q;
         end
     end
 
     always_ff @(posedge clk_cpu) begin
-        if (cyc1_q) prod_out <= (row0 + row1) + (row2 + row3);
+        if (req_valid) begin
+            a_lat_q <= a_in;
+            b_hi_q  <= b_in[63:32];
+        end
+        if (cyc1_q) lo_prod_q <= slice_sum;
+        if (cyc2_q) prod_out  <= {slice_sum, 32'd0} + {32'd0, lo_prod_q};
     end
 
     always_comb begin

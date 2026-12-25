@@ -207,7 +207,19 @@ module mga2064w_storm
         ST_IDUMP_RSP     = 5'd31
     } storm_st_e;
 
-    (* syn_encoding = "user" *) storm_st_e st_q, wb_ret_st_q, dda_ret_st_q;
+    typedef enum logic [2:0] {
+        WBR_EXEC   = 3'd0,
+        WBR_LINE   = 3'd1,
+        WBR_BLT    = 3'd2,
+        WBR_RMW    = 3'd3,
+        WBR_COMMIT = 3'd4,
+        WBR_DDA    = 3'd5
+    } wb_ret_e;
+
+    storm_st_e   st_q;
+    wb_ret_e     wb_ret_q;
+    logic        dda_ret_trap_q;
+    logic        blt_adv_pend_q;
     assign bf_rd_en = (st_q != ST_POP_WAIT);
 
     logic        idump_hold_q, exec_pend_q, line_ystep_q, y_clipped_q;
@@ -525,10 +537,11 @@ module mga2064w_storm
         ar_sum = aa + {{6{ab[17]}}, ab};
     end
 
-    // Single shared 23-bit add/sub (replaces 4 separate 23-bit adders!)
-    logic signed [12:0] cur_x_inc, cur_x_dec, cur_y_step;
-    logic [22:0]        shared_addr_sum, blt_line_next;
+    // Single shared 23-bit add/sub (replaces 6 separate 23-bit adders)
+    logic signed [12:0] cur_x_step, cur_y_step;
+    logic [22:0]        shared_addr_sum;
     logic [12:0]        rem_lines_dec;
+    logic               yclip_cmp_lt;
 
     always_comb begin
         logic [22:0] sa, sb;
@@ -540,10 +553,18 @@ module mga2064w_storm
         end else if (st_q == ST_PX_Z_ADDR) begin
             sa = cur_z_baddr_q;
             sb = dda_rd_q[22:0];
+        end else if (st_q == ST_YCLIP) begin
+            sa = blt_src_line_q;
+            sb = {{5{ar5_q[17]}}, ar5_q};
         end else if (st_q == ST_BLT_RD_CAP) begin
-            sa   = blt_src_cur_q;
-            sb   = 23'd1;
-            ssub = sgn_q[1];
+            if (!blt_is_mono && (pix_pw_q == MGA_PW24) && (pw24_byte_q < 2'd2)) begin
+                sa = blt_baddr_q;
+                sb = 23'd1;
+            end else begin
+                sa   = blt_src_cur_q;
+                sb   = 23'd1;
+                ssub = sgn_q[1];
+            end
         end else begin
             sa   = y_px_base_q;
             sb   = {10'd0, pitch_iy_q};
@@ -552,32 +573,45 @@ module mga2064w_storm
         shared_addr_sum = ssub ? (sa - sb) : (sa + sb);
     end
 
-    assign cur_x_inc     = cur_x_q + 13'sd1;
-    assign cur_x_dec     = cur_x_q - 13'sd1;
+    // Single shared 23-bit YTOP/YBOT clip comparator (sub_cnt_q == 1 checks y < YTOP; == 2 checks YBOT < y)
+    assign yclip_cmp_lt  = (sub_cnt_q[1:0] == 2'd1) ? (y_px_base_q < dda_rd_q[22:0]) : (dda_rd_q[22:0] < y_px_base_q);
+    wire signed [12:0] x_step_base = (st_q == ST_TRAP_EDGE_L) ? trap_xl_q :
+                                     (st_q == ST_TRAP_EDGE_R) ? trap_xr_q : cur_x_q;
+    wire               x_step_dec  = (st_q == ST_TRAP_EDGE_L) ? sgn_q[4] :
+                                     (st_q == ST_TRAP_EDGE_R) ? sgn_q[3] :
+                                     (sgn_q[1] && ((st_q == ST_BLT_RD_CAP) || is_line_op));
+    assign cur_x_step    = x_step_base + (x_step_dec ? -13'sd1 : 13'sd1);
     assign cur_y_step    = sgn_q[2] ? (cur_y_q - 13'sd1) : (cur_y_q + 13'sd1);
     assign rem_lines_dec = rem_lines_q - 13'd1;
-    assign blt_line_next = blt_src_line_q + {{5{ar5_q[17]}}, ar5_q};
 
-    // Single shared 13-bit AUTOLINE subtractor/abs
+    // Single shared 13-bit AUTOLINE subtractor/abs (reused in ST_SETUP_RD cycles 3, 4, and 5)
+    wire               auto_steep = (auto_ady_q > auto_adx_q);
+    wire [12:0]        auto_dmaj  = auto_steep ? auto_ady_q : auto_adx_q;
+    wire [12:0]        auto_dmin  = auto_steep ? auto_adx_q : auto_ady_q;
     logic signed [13:0] auto_diff;
     logic [12:0]        auto_abs;
     always_comb begin
         if (sub_cnt_q[2:0] == 3'd3)
             auto_diff = $signed({dda_rd_q[12], dda_rd_q[12:0]}) - $signed({tmp32_q[12], tmp32_q[12:0]});
-        else
+        else if (sub_cnt_q[2:0] == 3'd4)
             auto_diff = $signed({dda_rd_q[28], dda_rd_q[28:16]}) - $signed({tmp32_q[28], tmp32_q[28:16]});
+        else
+            auto_diff = $signed({1'b0, auto_dmin}) - $signed({1'b0, auto_dmaj});
         auto_abs = auto_diff[13] ? (-auto_diff[12:0]) : auto_diff[12:0];
     end
 
     function automatic logic z_test_pass(input logic [2:0] zm, input logic [15:0] znew, input logic [15:0] zold);
+        logic lt, eq;
+        lt = (znew < zold);
+        eq = (znew == zold);
         case (zm)
             ZMODE_NOZCMP: return 1'b1;
-            ZMODE_ZE:     return (znew == zold);
-            ZMODE_ZNE:    return (znew != zold);
-            ZMODE_ZLT:    return (znew <  zold);
-            ZMODE_ZLTE:   return (znew <= zold);
-            ZMODE_ZGT:    return (znew >  zold);
-            ZMODE_ZGTE:   return (znew >= zold);
+            ZMODE_ZE:     return eq;
+            ZMODE_ZNE:    return !eq;
+            ZMODE_ZLT:    return lt;
+            ZMODE_ZLTE:   return lt || eq;
+            ZMODE_ZGT:    return !lt && !eq;
+            ZMODE_ZGTE:   return !lt;
             default:      return 1'b1;
         endcase
     endfunction
@@ -696,16 +730,19 @@ module mga2064w_storm
     logic [31:0] cpx_w_val, iload_filt_rgb;
     logic [1:0]  iload_last_b;
     logic        iload_do_byte, iload_do_filt;
+    wire         cur_x_eq_xr    = (cur_x_q == trap_xr_q);
+    wire         cur_x_gt_xr    = (cur_x_q >  trap_xr_q);
+    wire         cur_x_ge_xr    = cur_x_gt_xr || cur_x_eq_xr;
+    wire         iload_x_done   = (dwg_opcode_q == OP_TRAP_ILOAD) ? cur_x_ge_xr : cur_x_gt_xr;
+    wire         iload_is_mono  = (dwg_bltmod_q == BLTMOD_BMONOLEF) || (dwg_bltmod_q == BLTMOD_BMONOWF);
+    wire         iload_is_yuv   = (dwg_bltmod_q == BLTMOD_BUYUV)    || (dwg_bltmod_q == BLTMOD_BUYUV_U);
+    wire         iload_is_32    = (dwg_bltmod_q == BLTMOD_BU32BGR)  || (dwg_bltmod_q == BLTMOD_BU32RGB);
 
     assign iload_last_b  = (pix_pw_q == MGA_PW8) ? 2'd0 : (pix_pw_q == MGA_PW16) ? 2'd1 :
                            (pix_pw_q == MGA_PW24) ? 2'd2 : 2'd3;
     assign iload_do_byte = (st_q == ST_EXEC_STEP) && !idump_hold_q && (rem_lines_q != 13'd0) && !line_ystep_q &&
-                           is_iload_op &&
-                           !((dwg_opcode_q == OP_TRAP_ILOAD) ? (cur_x_q >= trap_xr_q) : (cur_x_q > trap_xr_q)) &&
-                           (host_bits_rem_q != 6'd0) &&
-                           (dwg_bltmod_q != BLTMOD_BMONOLEF) && (dwg_bltmod_q != BLTMOD_BMONOWF) &&
-                           (dwg_bltmod_q != BLTMOD_BUYUV)    && (dwg_bltmod_q != BLTMOD_BUYUV_U) &&
-                           (dwg_bltmod_q != BLTMOD_BU32BGR)  && (dwg_bltmod_q != BLTMOD_BU32RGB);
+                           is_iload_op && !iload_x_done && (host_bits_rem_q != 6'd0) &&
+                           !iload_is_mono && !iload_is_yuv && !iload_is_32;
     assign iload_do_filt = iload_do_byte && (iload_bcnt_q == iload_last_b) &&
                            (dwg_opcode_q == OP_ILOAD_FILTER) && (pix_pw_q == MGA_PW24);
 
@@ -739,14 +776,12 @@ module mga2064w_storm
                     cpx_w_sel = blt_is_mono ? 2'd0 : 2'd2;
                 end
             end else if ((st_q == ST_EXEC_STEP) && (rem_lines_q != 13'd0) && !line_ystep_q) begin
-                if (is_line_op || ((dwg_opcode_q == OP_TRAP) && (cur_x_q < trap_xr_q))) begin
+                if (is_line_op || ((dwg_opcode_q == OP_TRAP) && !cur_x_ge_xr)) begin
                     cpx_w_en = 1'b1; cpx_w_sel = 2'd0;
-                end else if (is_iload_op &&
-                             !((dwg_opcode_q == OP_TRAP_ILOAD) ? (cur_x_q >= trap_xr_q) : (cur_x_q > trap_xr_q)) &&
-                             (host_bits_rem_q != 6'd0)) begin
-                    if ((dwg_bltmod_q == BLTMOD_BMONOLEF) || (dwg_bltmod_q == BLTMOD_BMONOWF)) begin
+                end else if (is_iload_op && !iload_x_done && (host_bits_rem_q != 6'd0)) begin
+                    if (iload_is_mono) begin
                         cpx_w_en = 1'b1; cpx_w_sel = 2'd0;
-                    end else if ((dwg_bltmod_q == BLTMOD_BU32BGR) || (dwg_bltmod_q == BLTMOD_BU32RGB)) begin
+                    end else if (iload_is_32) begin
                         cpx_w_en = 1'b1; cpx_w_sel = 2'd1;
                     end else if (iload_do_filt) begin
                         cpx_w_en = 1'b1; cpx_w_sel = 2'd3;
@@ -786,8 +821,9 @@ module mga2064w_storm
     always_ff @(posedge clk_cpu) begin
         if (rst || soft_rst) begin
             st_q             <= ST_INIT;
-            wb_ret_st_q      <= ST_IDLE;
-            dda_ret_st_q     <= ST_IDLE;
+            wb_ret_q         <= WBR_EXEC;
+            dda_ret_trap_q   <= 1'b0;
+            blt_adv_pend_q   <= 1'b0;
             bf_rptr_q        <= 6'd0;
             idump_hold_q     <= 1'b0;
             exec_pend_q      <= 1'b0;
@@ -965,6 +1001,7 @@ module mga2064w_storm
                             idump_bytes_q   <= 2'd0;
                             idump_pack_q    <= 32'd0;
                             line_ystep_q    <= 1'b1;
+                            blt_adv_pend_q  <= 1'b0;
                             sub_cnt_q       <= 5'd1;
                         end
                         3'd1: begin
@@ -1000,7 +1037,7 @@ module mga2064w_storm
                             end else if (is_line_op) begin
                                 cur_x_q <= $signed(dda_rd_q[12:0]); // XDST
                                 if (is_gouraud) begin
-                                    dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP;
+                                    dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0;
                                     st_q <= ST_DDA_RD_A;
                                 end else st_q <= ST_EXEC_STEP;
                             end else begin
@@ -1010,18 +1047,15 @@ module mga2064w_storm
                         end
                         3'd5: begin
                             if (is_autoline) begin
-                                logic [12:0]        dmaj, dmin;
                                 logic signed [14:0] e_init;
-                                dmaj   = (auto_adx_q >= auto_ady_q) ? auto_adx_q : auto_ady_q;
-                                dmin   = (auto_adx_q >= auto_ady_q) ? auto_ady_q : auto_adx_q;
-                                e_init = $signed({1'b0, dmin, 1'b0}) - $signed({2'd0, dmaj});
-                                sgn_q[0]    <= (auto_ady_q > auto_adx_q);
-                                ar0_q       <= $signed({4'd0, dmin, 1'b0});
+                                e_init      = $signed({auto_diff[13], auto_diff}) + $signed({2'd0, auto_dmin});
+                                sgn_q[0]    <= auto_steep;
+                                ar0_q       <= $signed({4'd0, auto_dmin, 1'b0});
                                 ar1_q       <= {{9{e_init[14]}}, e_init};
-                                ar2_q       <= {{3{e_init[14]}}, e_init} - $signed({5'd0, dmaj});
-                                rem_lines_q <= (dwg_opcode_q == OP_AUTOLINE_CLOSE) ? (dmaj + 13'd1) : dmaj;
+                                ar2_q       <= {{3{auto_diff[13]}}, auto_diff, 1'b0};
+                                rem_lines_q <= (dwg_opcode_q == OP_AUTOLINE_CLOSE) ? (auto_dmaj + 13'd1) : auto_dmaj;
                                 if (is_gouraud) begin
-                                    dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP;
+                                    dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0;
                                     st_q <= ST_DDA_RD_A;
                                 end else st_q <= ST_EXEC_STEP;
                             end else begin
@@ -1034,7 +1068,7 @@ module mga2064w_storm
                             blt_src_line_q <= dda_rd_q[22:0]; // AR3
                             blt_src_cur_q  <= dda_rd_q[22:0];
                             if (is_gouraud) begin
-                                dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP;
+                                dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0;
                                 st_q <= ST_DDA_RD_A;
                             end else st_q <= ST_EXEC_STEP;
                         end
@@ -1044,13 +1078,20 @@ module mga2064w_storm
                 // Per-scanline YTOP/YBOT clip & 8-bit pattern row refresh from dda_ram
                 ST_YCLIP: begin
                     case (sub_cnt_q[1:0])
-                        2'd0: sub_cnt_q <= 5'd1;
+                        2'd0: begin
+                            if (blt_adv_pend_q) begin
+                                blt_src_line_q <= shared_addr_sum;
+                                blt_src_cur_q  <= shared_addr_sum;
+                                blt_adv_pend_q <= 1'b0;
+                            end
+                            sub_cnt_q <= 5'd1;
+                        end
                         2'd1: begin
-                            y_clipped_q <= (y_px_base_q < dda_rd_q[22:0]);
+                            y_clipped_q <= yclip_cmp_lt;
                             sub_cnt_q   <= 5'd2;
                         end
                         2'd2: begin
-                            if (y_px_base_q > dda_rd_q[22:0]) y_clipped_q <= 1'b1;
+                            if (yclip_cmp_lt) y_clipped_q <= 1'b1;
                             sub_cnt_q <= 5'd3;
                         end
                         default: begin
@@ -1071,7 +1112,7 @@ module mga2064w_storm
                             2'd3: cur_b_q    <= dda_clamped_c;
                         endcase
                     end
-                    if (dda_ch_q == 2'd3) st_q <= dda_ret_st_q;
+                    if (dda_ch_q == 2'd3) st_q <= dda_ret_trap_q ? ST_TRAP_EDGE_L : ST_EXEC_STEP;
                     else begin dda_ch_q <= dda_ch_q + 2'd1; st_q <= ST_DDA_RD_A; end
                 end
 
@@ -1079,8 +1120,8 @@ module mga2064w_storm
                     pw24_byte_q <= 2'd0;
                     if (rem_lines_q == 13'd0) begin
                         if (wc_valid_q || (wb_cnt_q != 4'd0)) begin
-                            wb_ret_st_q <= ST_EXEC_STEP;
-                            st_q        <= ST_WB_FLUSH_PREP;
+                            wb_ret_q <= WBR_EXEC;
+                            st_q     <= ST_WB_FLUSH_PREP;
                         end else if ((dwg_opcode_q == OP_IDUMP) && (idump_bytes_q != 2'd0)) begin
                             idump_hold_q <= 1'b1;
                             st_q         <= ST_IDLE;
@@ -1100,7 +1141,7 @@ module mga2064w_storm
                                 step_minor  = (ar1_q >= 24'sd0);
                                 rem_lines_q <= rem_lines_dec;
                                 ar1_q       <= ar_sum;
-                                if (!sgn_q[0] || step_minor) cur_x_q <= sgn_q[1] ? cur_x_dec : cur_x_inc;
+                                if (!sgn_q[0] || step_minor) cur_x_q <= cur_x_step;
                                 if (sgn_q[0] || step_minor) begin
                                     cur_y_q      <= cur_y_step;
                                     y_px_base_q  <= shared_addr_sum;
@@ -1108,19 +1149,19 @@ module mga2064w_storm
                                 end
 
                                 if (lt_skip) begin
-                                    if (is_gouraud) begin dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP; st_q <= ST_DDA_RD_A; end
+                                    if (is_gouraud) begin dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0; st_q <= ST_DDA_RD_A; end
                                 end else if (dwg_atype_q == ATYPE_ZI) st_q <= ST_PX_Z_ADDR;
                                 else if (cur_needs_rmw)               st_q <= ST_PX_RMW_RD;
                                 else                                  st_q <= ST_PX_COMMIT;
                             end
 
                             OP_TRAP: begin
-                                if (cur_x_q >= trap_xr_q) begin
+                                if (cur_x_ge_xr) begin
                                     st_q <= ST_LINE_ADV;
                                 end else begin
-                                    cur_x_q <= cur_x_inc;
+                                    cur_x_q <= cur_x_step;
                                     if (lt_skip) begin
-                                        if (is_gouraud) begin dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP; st_q <= ST_DDA_RD_A; end
+                                        if (is_gouraud) begin dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0; st_q <= ST_DDA_RD_A; end
                                     end else if (dwg_atype_q == ATYPE_ZI) st_q <= ST_PX_Z_ADDR;
                                     else if (cur_needs_rmw)               st_q <= ST_PX_RMW_RD;
                                     else                                  st_q <= ST_PX_COMMIT;
@@ -1128,32 +1169,32 @@ module mga2064w_storm
                             end
 
                             OP_ILOAD, OP_TRAP_ILOAD, OP_ILOAD_SCALE, OP_ILOAD_FILTER: begin
-                                if ((dwg_opcode_q == OP_TRAP_ILOAD) ? (cur_x_q >= trap_xr_q) : (cur_x_q > trap_xr_q)) begin
+                                if (iload_x_done) begin
                                     st_q <= ST_LINE_ADV;
                                 end else if (host_bits_rem_q == 6'd0) begin
                                     if (!bfifo_empty) begin
                                         bf_rptr_q <= bf_rptr_q + 6'd1;
                                         st_q      <= ST_ILOAD_POP;
                                     end
-                                end else if ((dwg_bltmod_q == BLTMOD_BMONOLEF) || (dwg_bltmod_q == BLTMOD_BMONOWF)) begin
+                                end else if (iload_is_mono) begin
                                     host_dw_q       <= {1'b0, host_dw_q[31:1]};
                                     host_bits_rem_q <= host_bits_rem_q - 6'd1;
-                                    cur_x_q         <= cur_x_inc;
+                                    cur_x_q         <= cur_x_step;
                                     if (!cur_px_clipped && (host_dw_q[0] || !dwg_transc_q))
                                         st_q <= cur_needs_rmw ? ST_PX_RMW_RD : ST_PX_COMMIT;
-                                end else if ((dwg_bltmod_q == BLTMOD_BUYUV) || (dwg_bltmod_q == BLTMOD_BUYUV_U)) begin
+                                end else if (iload_is_yuv) begin
                                     sub_cnt_q <= 5'd0;
                                     st_q      <= ST_YUV_CONV;
-                                end else if ((dwg_bltmod_q == BLTMOD_BU32BGR) || (dwg_bltmod_q == BLTMOD_BU32RGB)) begin
+                                end else if (iload_is_32) begin
                                     host_bits_rem_q <= 6'd0;
-                                    cur_x_q         <= cur_x_inc;
+                                    cur_x_q         <= cur_x_step;
                                     if (!cur_px_clipped) st_q <= cur_needs_rmw ? ST_PX_RMW_RD : ST_PX_COMMIT;
                                 end else begin
                                     host_dw_q       <= {8'd0, host_dw_q[31:8]};
                                     host_bits_rem_q <= host_bits_rem_q - 6'd8;
                                     if (iload_bcnt_q == iload_last_b) begin
                                         iload_bcnt_q <= 2'd0;
-                                        cur_x_q      <= cur_x_inc;
+                                        cur_x_q      <= cur_x_step;
                                         if (iload_do_filt)
                                             iload_prev_rgb_q <= {host_dw_q[7:0], cur_pix_q[15:0]};
                                         if (!cur_px_clipped) st_q <= cur_needs_rmw ? ST_PX_RMW_RD : ST_PX_COMMIT;
@@ -1162,10 +1203,10 @@ module mga2064w_storm
                             end
 
                             OP_BITBLT, OP_FBITBLT: begin
-                                if (sgn_q[1] ? (cur_x_q < trap_xl_q) : (cur_x_q > trap_xr_q)) begin
+                                if (sgn_q[1] ? (cur_x_q < trap_xl_q) : cur_x_gt_xr) begin
                                     if (wc_valid_q || (wb_cnt_q != 4'd0)) begin
-                                        wb_ret_st_q <= ST_LINE_ADV;
-                                        st_q        <= ST_WB_FLUSH_PREP;
+                                        wb_ret_q <= WBR_LINE;
+                                        st_q     <= ST_WB_FLUSH_PREP;
                                     end else st_q <= ST_LINE_ADV;
                                 end else begin
                                     blt_baddr_q <= blt_is_mono ? {3'd0, blt_src_cur_q[22:3]} : blt_px_baddr;
@@ -1174,8 +1215,8 @@ module mga2064w_storm
                             end
 
                             OP_IDUMP: begin
-                                if (cur_x_q > trap_xr_q) st_q <= ST_LINE_ADV;
-                                else                     st_q <= ST_IDUMP_RD;
+                                if (cur_x_gt_xr) st_q <= ST_LINE_ADV;
+                                else             st_q <= ST_IDUMP_RD;
                             end
 
                             default: rem_lines_q <= 13'd0;
@@ -1195,13 +1236,12 @@ module mga2064w_storm
                     if ((dwg_opcode_q == OP_TRAP) || (dwg_opcode_q == OP_TRAP_ILOAD)) begin
                         ar4_q <= ar_sum[17:0]; // ar4 + ar5
                         if (is_gouraud) begin
-                            dda_op_q <= 2'd2; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_TRAP_EDGE_L;
+                            dda_op_q <= 2'd2; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b1;
                             st_q <= ST_DDA_RD_A;
                         end else st_q <= ST_TRAP_EDGE_L;
                     end else begin
                         cur_x_q        <= (is_blt_op && sgn_q[1]) ? trap_xr_q : trap_xl_q;
-                        blt_src_line_q <= blt_line_next;
-                        blt_src_cur_q  <= blt_line_next;
+                        blt_adv_pend_q <= 1'b1;
                         blt_cache_v_q  <= 1'b0;
                         if ((dwg_opcode_q == OP_IDUMP) && !dwg_linear_q && (idump_bytes_q != 2'd0))
                             idump_hold_q <= 1'b1;
@@ -1212,9 +1252,9 @@ module mga2064w_storm
                 ST_TRAP_EDGE_L: begin
                     if (ar4_step_cond) begin
                         ar4_q     <= ar_sum[17:0]; // ar4 + ar6
-                        trap_xl_q <= sgn_q[4] ? (trap_xl_q - 13'sd1) : (trap_xl_q + 13'sd1);
+                        trap_xl_q <= cur_x_step;
                         if (is_gouraud) begin
-                            dda_op_q <= 2'd3; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_TRAP_EDGE_L;
+                            dda_op_q <= 2'd3; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b1;
                             st_q <= ST_DDA_RD_A;
                         end
                     end else begin
@@ -1226,11 +1266,11 @@ module mga2064w_storm
                 ST_TRAP_EDGE_R: begin
                     if ((ar1_q < 24'sd0) && (ar0_q > 18'sd0)) begin
                         ar1_q     <= ar_sum; // ar1 + ar0
-                        trap_xr_q <= sgn_q[3] ? (trap_xr_q - 13'sd1) : (trap_xr_q + 13'sd1);
+                        trap_xr_q <= cur_x_step;
                     end else begin
                         cur_x_q <= trap_xl_q;
                         if (is_gouraud) begin
-                            dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP;
+                            dda_op_q <= 2'd0; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0;
                             st_q <= ST_DDA_RD_A;
                         end else st_q <= ST_EXEC_STEP;
                     end
@@ -1250,7 +1290,7 @@ module mga2064w_storm
                         2'd1: begin cur_g_q <= yuv_ch_out; sub_cnt_q <= 5'd2; end
                         2'd2: begin cur_b_q <= yuv_ch_out; sub_cnt_q <= 5'd3; end
                         default: begin
-                            cur_x_q <= cur_x_inc;
+                            cur_x_q <= cur_x_step;
                             if (!iload_yuv_hi_q) iload_yuv_hi_q <= 1'b1;
                             else begin iload_yuv_hi_q <= 1'b0; host_bits_rem_q <= 6'd0; end
                             if (!cur_px_clipped) st_q <= cur_needs_rmw ? ST_PX_RMW_RD : ST_PX_COMMIT;
@@ -1265,8 +1305,8 @@ module mga2064w_storm
                     if (blt_cache_v_q && (blt_baddr_q[22:6] == blt_cache_tag_q)) begin
                         st_q <= ST_BLT_RD_CAP;
                     end else if (wc_valid_q || (wb_cnt_q != 4'd0)) begin
-                        wb_ret_st_q <= ST_BLT_RD_BUF;
-                        st_q        <= ST_WB_FLUSH_PREP;
+                        wb_ret_q <= WBR_BLT;
+                        st_q     <= ST_WB_FLUSH_PREP;
                     end else begin
                         blt_cache_tag_q <= blt_baddr_q[22:6];
                         blt_rd_cnt_q    <= 3'd0;
@@ -1284,11 +1324,11 @@ module mga2064w_storm
                 ST_BLT_RD_CAP: begin
                     if (!blt_is_mono && (pix_pw_q == MGA_PW24) && (pw24_byte_q < 2'd2)) begin
                         pw24_byte_q <= pw24_byte_q + 2'd1;
-                        blt_baddr_q <= blt_baddr_q + 23'd1;
+                        blt_baddr_q <= shared_addr_sum;
                         st_q        <= ST_BLT_RD_BUF;
                     end else begin
                         pw24_byte_q   <= 2'd0;
-                        cur_x_q       <= sgn_q[1] ? cur_x_dec : cur_x_inc;
+                        cur_x_q       <= cur_x_step;
                         blt_src_cur_q <= shared_addr_sum;
                         if (!cur_px_clipped && (!blt_is_mono || blt_mbit || !dwg_transc_q))
                             st_q <= cur_needs_rmw ? ST_PX_RMW_RD : ST_PX_COMMIT;
@@ -1309,15 +1349,15 @@ module mga2064w_storm
                     logic [15:0] z_old;
                     z_old = storm_ddr_rsp.rdata[{cur_z_baddr_q[2:1], 4'd0} +: 16];
                     if (z_test_pass(dwg_zmode_q, cur_zval_q, z_old)) st_q <= ST_PX_Z_WR_REQ;
-                    else begin dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP; st_q <= ST_DDA_RD_A; end
+                    else begin dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0; st_q <= ST_DDA_RD_A; end
                 end
 
                 ST_PX_Z_WR_REQ: if (storm_ddr_rsp.ready) st_q <= ST_PX_COMMIT;
 
                 ST_PX_RMW_RD: begin
                     if (wc_valid_q || (wb_cnt_q != 4'd0)) begin
-                        wb_ret_st_q <= ST_PX_RMW_RD;
-                        st_q        <= ST_WB_FLUSH_PREP;
+                        wb_ret_q <= WBR_RMW;
+                        st_q     <= ST_WB_FLUSH_PREP;
                     end else if (storm_ddr_rsp.ready) st_q <= ST_PX_RMW_RSP;
                 end
 
@@ -1351,7 +1391,7 @@ module mga2064w_storm
                 ST_PX_COMMIT: begin
                     if (!wc_commit_ok) begin
                         wb_send_idx_q <= 4'd0;
-                        wb_ret_st_q   <= ST_PX_COMMIT;
+                        wb_ret_q      <= WBR_COMMIT;
                         st_q          <= ST_WB_FLUSH_RD;
                     end else begin
                         if (wc_can_merge) begin
@@ -1369,19 +1409,20 @@ module mga2064w_storm
                         if ((pix_pw_q == MGA_PW24) && (pw24_byte_q < 2'd2)) begin
                             pw24_byte_q <= pw24_byte_q + 2'd1;
                             if (!wc_can_merge && wc_valid_q && (wb_cnt_q == 4'd7)) begin
-                                wb_send_idx_q <= 4'd0; wb_ret_st_q <= ST_PX_COMMIT; st_q <= ST_WB_FLUSH_RD;
+                                wb_send_idx_q <= 4'd0; wb_ret_q <= WBR_COMMIT; st_q <= ST_WB_FLUSH_RD;
                             end
                         end else begin
-                            storm_st_e done_st;
                             pw24_byte_q <= 2'd0;
                             if (is_gouraud) begin
-                                dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_st_q <= ST_EXEC_STEP;
-                                done_st = ST_DDA_RD_A;
-                            end else done_st = ST_EXEC_STEP;
-
+                                dda_op_q <= 2'd1; dda_ch_q <= 2'd0; dda_ret_trap_q <= 1'b0;
+                            end
                             if (!wc_can_merge && wc_valid_q && (wb_cnt_q == 4'd7)) begin
-                                wb_send_idx_q <= 4'd0; wb_ret_st_q <= done_st; st_q <= ST_WB_FLUSH_RD;
-                            end else st_q <= done_st;
+                                wb_send_idx_q <= 4'd0;
+                                wb_ret_q      <= is_gouraud ? WBR_DDA : WBR_EXEC;
+                                st_q          <= ST_WB_FLUSH_RD;
+                            end else begin
+                                st_q <= is_gouraud ? ST_DDA_RD_A : ST_EXEC_STEP;
+                            end
                         end
                     end
                 end
@@ -1399,8 +1440,17 @@ module mga2064w_storm
                 ST_WB_FLUSH_RD: st_q <= ST_WB_FLUSH_SEND;
 
                 ST_WB_FLUSH_SEND: if (storm_ddr_rsp.ready) begin
-                    if ((wb_send_idx_q + 4'd1) >= wb_cnt_q) begin wb_cnt_q <= 4'd0; st_q <= wb_ret_st_q; end
-                    else wb_send_idx_q <= wb_send_idx_q + 4'd1;
+                    if ((wb_send_idx_q + 4'd1) >= wb_cnt_q) begin
+                        wb_cnt_q <= 4'd0;
+                        case (wb_ret_q)
+                            WBR_EXEC:   st_q <= ST_EXEC_STEP;
+                            WBR_LINE:   st_q <= ST_LINE_ADV;
+                            WBR_BLT:    st_q <= ST_BLT_RD_BUF;
+                            WBR_RMW:    st_q <= ST_PX_RMW_RD;
+                            WBR_COMMIT: st_q <= ST_PX_COMMIT;
+                            default:    st_q <= ST_DDA_RD_A;
+                        endcase
+                    end else wb_send_idx_q <= wb_send_idx_q + 4'd1;
                 end
 
                 ST_IDUMP_RD: if (storm_ddr_rsp.ready) st_q <= ST_IDUMP_RSP;
@@ -1409,13 +1459,13 @@ module mga2064w_storm
                     if (pix_pw_q == MGA_PW24) begin
                         idump_pack_q[{pw24_byte_q, 3'b000} +: 8] <= ddr_ext_byte;
                         if (pw24_byte_q == 2'd2) begin
-                            pw24_byte_q <= 2'd0; cur_x_q <= cur_x_inc;
+                            pw24_byte_q <= 2'd0; cur_x_q <= cur_x_step;
                             idump_bytes_q <= 2'd0; idump_hold_q <= 1'b1; st_q <= ST_EXEC_STEP;
                         end else begin
                             pw24_byte_q <= pw24_byte_q + 2'd1; st_q <= ST_IDUMP_RD;
                         end
                     end else begin
-                        cur_x_q <= cur_x_inc;
+                        cur_x_q <= cur_x_step;
                         st_q    <= ST_EXEC_STEP;
                         case (pix_pw_q)
                             MGA_PW8: begin

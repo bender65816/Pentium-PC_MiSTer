@@ -110,82 +110,52 @@ module superio_w83977tf
     wire cfg_sel       = cfg_unlocked_q && (cfg_port0_hit || cfg_port1_hit);
     wire cfg_unlock_wr = !cfg_unlocked_q && cfg_port0_hit && io_wr;
 
-    // PnP Configuration register readback.
-    logic [7:0] cfg_rdata;
+    // Pre-mux active LDN fields once, then select by cfg_idx_q and register for readback.
+    logic       cur_ldn_en;
+    logic [11:0] cur_ldn_base;
+    logic [3:0] cur_ldn_irq;
+    logic [2:0] cur_ldn_dma;
+    logic [7:0] cur_ldn_crf0;
     always_comb begin
-        if (cfg_port0_hit) begin
-            cfg_rdata = cfg_idx_q;
-        end else begin
-            cfg_rdata = 8'h00;
-            case (cfg_idx_q)
-                8'h07: cfg_rdata = {4'd0, cfg_ldn_q};
-                8'h20: cfg_rdata = W83977TF_DEV_ID;
-                8'h21: cfg_rdata = W83977TF_DEV_REV;
-                8'h22: cfg_rdata = 8'hFF;
-                8'h24: cfg_rdata = 8'h84;
-                8'h30: begin
-                    case (cfg_ldn_q)
-                        4'd0: cfg_rdata = {7'd0, ldn0_en_q};
-                        4'd1: cfg_rdata = {7'd0, ldn1_en_q};
-                        4'd2: cfg_rdata = {7'd0, ldn2_en_q};
-                        4'd3: cfg_rdata = {7'd0, ldn3_en_q};
-                        4'd5: cfg_rdata = {7'd0, ldn5_en_q};
-                        default: cfg_rdata = 8'h00;
-                    endcase
-                end
-                8'h60: begin
-                    case (cfg_ldn_q)
-                        4'd0: cfg_rdata = {4'd0, ldn0_base_q[11:8]};
-                        4'd1: cfg_rdata = {4'd0, ldn1_base_q[11:8]};
-                        4'd2: cfg_rdata = {4'd0, ldn2_base_q[11:8]};
-                        4'd3: cfg_rdata = {4'd0, ldn3_base_q[11:8]};
-                        4'd5: cfg_rdata = {4'd0, ldn5_base0_q[11:8]};
-                        default: cfg_rdata = 8'h00;
-                    endcase
-                end
-                8'h61: begin
-                    case (cfg_ldn_q)
-                        4'd0: cfg_rdata = {ldn0_base_q[7:3], 3'b000};
-                        4'd1: cfg_rdata = {ldn1_base_q[7:2], 2'b00};
-                        4'd2: cfg_rdata = {ldn2_base_q[7:3], 3'b000};
-                        4'd3: cfg_rdata = {ldn3_base_q[7:3], 3'b000};
-                        4'd5: cfg_rdata = ldn5_base0_q[7:0];
-                        default: cfg_rdata = 8'h00;
-                    endcase
-                end
-                8'h62: cfg_rdata = (cfg_ldn_q == 4'd5) ? {4'd0, ldn5_base1_q[11:8]} : 8'h00;
-                8'h63: cfg_rdata = (cfg_ldn_q == 4'd5) ? ldn5_base1_q[7:0] : 8'h00;
-                8'h70: begin
-                    case (cfg_ldn_q)
-                        4'd0: cfg_rdata = {4'd0, ldn0_irq_q};
-                        4'd1: cfg_rdata = {4'd0, ldn1_irq_q};
-                        4'd2: cfg_rdata = {4'd0, ldn2_irq_q};
-                        4'd3: cfg_rdata = {4'd0, ldn3_irq_q};
-                        4'd5: cfg_rdata = {4'd0, ldn5_irq1_q};
-                        default: cfg_rdata = 8'h00;
-                    endcase
-                end
-                8'h72: cfg_rdata = (cfg_ldn_q == 4'd5) ? {4'd0, ldn5_irq12_q} : 8'h00;
-                8'h74: begin
-                    case (cfg_ldn_q)
-                        4'd0: cfg_rdata = {5'd0, ldn0_dma_q};
-                        4'd1: cfg_rdata = {5'd0, ldn1_dma_q};
-                        default: cfg_rdata = 8'h04;
-                    endcase
-                end
-                8'hF0: begin
-                    case (cfg_ldn_q)
-                        4'd0: cfg_rdata = 8'h0E;
-                        4'd1: cfg_rdata = ldn1_crf0_q;
-                        4'd5: cfg_rdata = 8'h83;
-                        default: cfg_rdata = 8'h00;
-                    endcase
-                end
-                8'hF2: cfg_rdata = (cfg_ldn_q == 4'd0) ? 8'hFF : 8'h00;
-                default: cfg_rdata = 8'h00;
-            endcase
-        end
+        cur_ldn_en   = 1'b0;
+        cur_ldn_base = 12'd0;
+        cur_ldn_irq  = 4'd0;
+        cur_ldn_dma  = 3'd4;
+        cur_ldn_crf0 = 8'h00;
+        case (cfg_ldn_q)
+            4'd0: begin cur_ldn_en = ldn0_en_q; cur_ldn_base = {ldn0_base_q, 3'b000}; cur_ldn_irq = ldn0_irq_q;  cur_ldn_dma = ldn0_dma_q; cur_ldn_crf0 = 8'h0E; end
+            4'd1: begin cur_ldn_en = ldn1_en_q; cur_ldn_base = {ldn1_base_q, 2'b00};  cur_ldn_irq = ldn1_irq_q;  cur_ldn_dma = ldn1_dma_q; cur_ldn_crf0 = ldn1_crf0_q; end
+            4'd2: begin cur_ldn_en = ldn2_en_q; cur_ldn_base = {ldn2_base_q, 3'b000}; cur_ldn_irq = ldn2_irq_q; end
+            4'd3: begin cur_ldn_en = ldn3_en_q; cur_ldn_base = {ldn3_base_q, 3'b000}; cur_ldn_irq = ldn3_irq_q; end
+            4'd5: begin cur_ldn_en = ldn5_en_q; cur_ldn_base = ldn5_base0_q;          cur_ldn_irq = ldn5_irq1_q; cur_ldn_crf0 = 8'h83; end
+            default: ;
+        endcase
     end
+
+    logic [7:0] cfg_data_comb;
+    always_comb begin
+        cfg_data_comb = 8'h00;
+        case (cfg_idx_q)
+            8'h07: cfg_data_comb = {4'd0, cfg_ldn_q};
+            8'h20: cfg_data_comb = W83977TF_DEV_ID;
+            8'h21: cfg_data_comb = W83977TF_DEV_REV;
+            8'h22: cfg_data_comb = 8'hFF;
+            8'h24: cfg_data_comb = 8'h84;
+            8'h30: cfg_data_comb = {7'd0, cur_ldn_en};
+            8'h60: cfg_data_comb = {4'd0, cur_ldn_base[11:8]};
+            8'h61: cfg_data_comb = cur_ldn_base[7:0];
+            8'h62: cfg_data_comb = (cfg_ldn_q == 4'd5) ? {4'd0, ldn5_base1_q[11:8]} : 8'h00;
+            8'h63: cfg_data_comb = (cfg_ldn_q == 4'd5) ? ldn5_base1_q[7:0] : 8'h00;
+            8'h70: cfg_data_comb = {4'd0, cur_ldn_irq};
+            8'h72: cfg_data_comb = (cfg_ldn_q == 4'd5) ? {4'd0, ldn5_irq12_q} : 8'h00;
+            8'h74: cfg_data_comb = {5'd0, cur_ldn_dma};
+            8'hF0: cfg_data_comb = cur_ldn_crf0;
+            8'hF2: cfg_data_comb = (cfg_ldn_q == 4'd0) ? 8'hFF : 8'h00;
+            default: cfg_data_comb = 8'h00;
+        endcase
+    end
+
+    wire [7:0] cfg_rdata = cfg_port0_hit ? cfg_idx_q : cfg_data_comb;
 
     // W83977TF PnP state machine & register writes.
     always_ff @(posedge clk_cpu) begin
@@ -304,18 +274,19 @@ module superio_w83977tf
     // -------------------------------------------------------------------------
     // Dynamic I/O Address Decode (12-bit ISA I/O space with shared io_page0)
     // -------------------------------------------------------------------------
-    wire [9:0] lpt_ecp_base = ldn1_base_q + 10'h100; // +0x400 >> 2
+    wire [9:0] lpt_ecp_base = {ldn1_base_q[11:10] + 2'd1, ldn1_base_q[9:2]}; // +0x400 >> 2
+    wire       io_sub_en    = io_page0 && !cfg_sel;
 
-    wire sel_fdc      = io_page0 && !cfg_sel && ldn0_en_q && (io_addr[11:3] == ldn0_base_q);
-    wire sel_lpt_base = io_page0 && !cfg_sel && ldn1_en_q && (io_addr[11:3] == ldn1_base_q[11:3]);
-    wire sel_lpt_ecp  = io_page0 && !cfg_sel && ldn1_en_q && (io_addr[11:2] == lpt_ecp_base) && (io_addr[1:0] != 2'b11);
-    wire sel_com1     = io_page0 && !cfg_sel && ldn2_en_q && (io_addr[11:3] == ldn2_base_q);
-    wire sel_com2     = io_page0 && !cfg_sel && ldn3_en_q && (io_addr[11:3] == ldn3_base_q);
-    wire sel_kbc_data = io_page0 && !cfg_sel && ldn5_en_q && (io_addr == ldn5_base0_q);
-    wire sel_kbc_cmd  = io_page0 && !cfg_sel && ldn5_en_q && (io_addr == ldn5_base1_q);
-    wire sel_mpu      = io_page0 && !cfg_sel && mpu_io_en && (io_addr[11:1] == mpu_io_base);
-    wire sel_game     = io_page0 && !cfg_sel && (io_addr == 12'h201);
-    wire sel_lm78     = io_page0 && !cfg_sel && ((io_addr == 12'h295) || (io_addr == 12'h296));
+    wire sel_fdc      = io_sub_en && ldn0_en_q && (io_addr[11:3] == ldn0_base_q);
+    wire sel_lpt_base = io_sub_en && ldn1_en_q && (io_addr[11:3] == ldn1_base_q[11:3]);
+    wire sel_lpt_ecp  = io_sub_en && ldn1_en_q && (io_addr[11:2] == lpt_ecp_base) && (io_addr[1:0] != 2'b11);
+    wire sel_com1     = io_sub_en && ldn2_en_q && (io_addr[11:3] == ldn2_base_q);
+    wire sel_com2     = io_sub_en && ldn3_en_q && (io_addr[11:3] == ldn3_base_q);
+    wire sel_kbc_data = io_sub_en && ldn5_en_q && (io_addr == ldn5_base0_q);
+    wire sel_kbc_cmd  = io_sub_en && ldn5_en_q && (io_addr == ldn5_base1_q);
+    wire sel_mpu      = io_sub_en && mpu_io_en && (io_addr[11:1] == mpu_io_base);
+    wire sel_game     = io_sub_en && (io_addr == 12'h201);
+    wire sel_lm78     = io_sub_en && ((io_addr == 12'h295) || (io_addr == 12'h296));
 
     wire fdc_dma_en = ldn0_en_q && !ldn0_dma_q[2];
     wire lpt_dma_en = ldn1_en_q && !ldn1_dma_q[2];

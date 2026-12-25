@@ -307,8 +307,7 @@ module p55c_alu
 
             ALU_SHL: begin
                 if (sh_cnt_i != 5'd0) begin
-                    r       = r_shift;
-                    msb_r   = (sz == OSZ_8) ? r[7] : (sz == OSZ_16) ? r[15] : r[31];
+                    msb_r   = (sz == OSZ_8) ? r_shift[7] : (sz == OSZ_16) ? r_shift[15] : r_shift[31];
                     cf      = (sz == OSZ_8) ? shl33[8] : (sz == OSZ_16) ? shl33[16] : shl33[32];
                     of      = msb_r ^ cf;
                     upd_zsp = 1'b1;
@@ -317,7 +316,6 @@ module p55c_alu
 
             ALU_SHR, ALU_SAR: begin
                 if (sh_cnt_i != 5'd0) begin
-                    r       = r_shift;
                     cf      = shr_cf_c;
                     of      = is_sar_i ? 1'b0 : sh_msb_a;
                     upd_zsp = 1'b1;
@@ -341,7 +339,9 @@ module p55c_alu
         fl[FL_SF]  = sf;
         fl[FL_OF]  = of;
 
-        fast_res   = r;
+        // When sh_cnt_i == 0, r_shift == am already; factoring is_shift_i out of case(op)
+        // removes the 5-bit sh_cnt_i != 0 comparator and 1-2 mux levels from fast_res.
+        fast_res   = is_shift_i ? r_shift : r;
         fast_flags = fl;
         fast_uzf   = zf_r;
     end

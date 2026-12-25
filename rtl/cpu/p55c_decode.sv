@@ -412,9 +412,11 @@ module p55c_decode
     end
 
     // 2-stage logarithmic byte shifters: push shifts purely by registered iq_cnt_q,
-    // and pop shifts the pre-merged vector right by pop_amt_c (decoupling cur_len from push_shifted).
-    logic [207:0] merged_push_c;
-    logic [207:0] pop_shifted_c;
+    // Parallel IQ pop/push alignment: pop shifts iq_vec_q right by pop_amt_c in parallel with
+    // push shifting pchunk left by (do_pop ? iq_cnt_q - pop_amt_c : iq_cnt_q), cutting 3-4 LUTs.
+    logic [207:0] iq_push_shifted_c;
+    logic [207:0] iq_pop_only_c;
+    logic [207:0] iq_vec_next_c;
     logic         do_iq_push;
     logic         pd_ready;
     logic         btb_mismatch_c;
@@ -422,14 +424,17 @@ module p55c_decode
     logic         do_peel_c;
     logic         do_emit_pop_c;
     logic [3:0]   pop_amt_c;
+    (* keep = 1 *) logic [4:0] iq_cnt_pop_c;
     (* keep = 1 *) logic       s1_pop_ovr_c;
     (* keep = 1 *) logic [3:0] s1_pop_ovr_len_c;
 
     always_comb begin
         logic [127:0] r4, r1, pmask, pchunk;
-        logic [207:0] l4, push_at_cnt, pre_pop, p4;
+        logic [207:0] l4, p4;
+        logic [3:0]   push_pos;
 
         pop_amt_c = s1_pop_ovr_c ? s1_pop_ovr_len_c : cur_len;
+        push_pos  = (do_peel_c || do_emit_pop_c) ? iq_cnt_pop_c[3:0] : iq_cnt_q[3:0];
 
         case (iq_push_off[3:2])
             2'd0:    r4 = iq_push_data;
@@ -448,31 +453,28 @@ module p55c_decode
         end
         pchunk = r1 & pmask;
 
-        case (iq_cnt_q[3:2])
+        case (push_pos[3:2])
             2'd0:    l4 = {80'd0, pchunk};
             2'd1:    l4 = {48'd0, pchunk, 32'd0};
             default: l4 = {16'd0, pchunk, 64'd0};
         endcase
-        case (iq_cnt_q[1:0])
-            2'd0:    push_at_cnt = l4;
-            2'd1:    push_at_cnt = {l4[199:0], 8'd0};
-            2'd2:    push_at_cnt = {l4[191:0], 16'd0};
-            default: push_at_cnt = {l4[183:0], 24'd0};
+        case (push_pos[1:0])
+            2'd0:    iq_push_shifted_c = l4;
+            2'd1:    iq_push_shifted_c = {l4[199:0], 8'd0};
+            2'd2:    iq_push_shifted_c = {l4[191:0], 16'd0};
+            default: iq_push_shifted_c = {l4[183:0], 24'd0};
         endcase
-
-        merged_push_c = (iq_zero_q ? 208'd0 : iq_vec_q) | push_at_cnt;
-        pre_pop       = (do_iq_push && simul_pop_ok_c) ? merged_push_c : iq_vec_q;
 
         case (pop_amt_c[3:2])
-            2'd0:    p4 = pre_pop;
-            2'd1:    p4 = {32'd0, pre_pop[207:32]};
-            default: p4 = {64'd0, pre_pop[207:64]};
+            2'd0:    p4 = iq_vec_q;
+            2'd1:    p4 = {32'd0, iq_vec_q[207:32]};
+            default: p4 = {64'd0, iq_vec_q[207:64]};
         endcase
         case (pop_amt_c[1:0])
-            2'd0:    pop_shifted_c = p4;
-            2'd1:    pop_shifted_c = {8'd0,  p4[207:8]};
-            2'd2:    pop_shifted_c = {16'd0, p4[207:16]};
-            default: pop_shifted_c = {24'd0, p4[207:24]};
+            2'd0:    iq_pop_only_c = p4;
+            2'd1:    iq_pop_only_c = {8'd0,  p4[207:8]};
+            2'd2:    iq_pop_only_c = {16'd0, p4[207:16]};
+            default: iq_pop_only_c = {24'd0, p4[207:24]};
         endcase
     end
 
@@ -603,7 +605,7 @@ module p55c_decode
     // Pre-compute candidate next iq_cnt values in parallel with s1_emit_len_ok_c so late do_emit_pop_c
     // drives only a 1-LUT final mux into iq_cnt_q instead of entering a 5-bit carry chain.
     (* keep = 1 *) wire [4:0] iq_cnt_push_c     = iq_cnt_q + iq_push_len;
-    (* keep = 1 *) wire [4:0] iq_cnt_pop_c      = iq_cnt_q - {1'b0, pop_amt_c};
+    assign                    iq_cnt_pop_c      = iq_cnt_q - {1'b0, pop_amt_c};
     (* keep = 1 *) wire [4:0] iq_cnt_push_pop_c = iq_cnt_push_c - {1'b0, pop_amt_c};
     (* keep = 1 *) wire [5:0] iq_rem_push_c     = iq_rem_with_pfx_q + {1'b0, iq_push_len};
     wire        d1_stall_c = d1_stall_early || (d1_m2_need_hit && !d1_l1d_m1_hit);
@@ -619,12 +621,12 @@ module p55c_decode
     assign      do_emit_pop_c     = s1_can_emit_c && (s1_do_fuse || s1_emit_len_ok_c[cur_len]);
 
     // Prevent Quartus from inferring slow LAB-wide |sclr on upper zero-filled IQ bytes [207:120].
-    (* keep = 1 *) wire         iq_vec_do_pop_c  = !(rst || flush) && (do_peel_c || do_emit_pop_c);
-    (* keep = 1 *) wire         iq_vec_do_push_c = !(rst || flush) && do_iq_push && !iq_push_fault_pf && !iq_push_fault_gp;
-    (* keep = 1 *) wire [207:120] iq_vec_hi_next_c = iq_vec_do_pop_c  ? pop_shifted_c[207:120] :
-                                                     iq_vec_do_push_c ? merged_push_c[207:120] : iq_vec_q[207:120];
+    (* keep = 1 *) wire iq_vec_do_pop_c  = !(rst || flush) && (do_peel_c || do_emit_pop_c);
+    (* keep = 1 *) wire iq_vec_do_push_c = !(rst || flush) && do_iq_push && !iq_push_fault_pf && !iq_push_fault_gp;
+    assign iq_vec_next_c = (iq_vec_do_pop_c  ? iq_pop_only_c     : (iq_zero_q ? 208'd0 : iq_vec_q)) |
+                           (iq_vec_do_push_c ? iq_push_shifted_c : 208'd0);
     always_ff @(posedge clk_cpu) begin
-        iq_vec_q[207:120] <= iq_vec_hi_next_c;
+        iq_vec_q[207:120] <= iq_vec_next_c[207:120];
     end
 
     always_comb begin
@@ -745,7 +747,7 @@ module p55c_decode
                     iq_pred_len_q <= {1'b0, iq_push_br_len};
                     iq_pred_tgt_q <= iq_push_pred_target;
                 end
-                iq_vec_q[119:0]   <= pop_shifted_c[119:0];
+                iq_vec_q[119:0]   <= iq_vec_next_c[119:0];
                 iq_zero_q         <= 1'b0;
                 iq_cnt_q          <= iq_cnt_push_pop_c;
                 iq_rem_with_pfx_q <= do_peel_c ? iq_rem_push_c : {1'b0, iq_cnt_push_pop_c};
@@ -766,17 +768,17 @@ module p55c_decode
                         iq_pred_len_q <= {1'b0, iq_push_br_len};
                         iq_pred_tgt_q <= iq_push_pred_target;
                     end
-                    iq_vec_q[119:0]   <= merged_push_c[119:0];
+                    iq_vec_q[119:0]   <= iq_vec_next_c[119:0];
                     iq_zero_q         <= 1'b0;
                     iq_cnt_q          <= iq_cnt_push_c;
                     iq_rem_with_pfx_q <= iq_rem_push_c;
                 end
             end else if (do_peel_c) begin
-                iq_vec_q[119:0] <= pop_shifted_c[119:0];
+                iq_vec_q[119:0] <= iq_vec_next_c[119:0];
                 iq_cnt_q <= iq_cnt_pop_c;
                 iq_eip_q <= s1_pop_eip;
             end else if (do_emit_pop_c) begin
-                iq_vec_q[119:0]   <= pop_shifted_c[119:0];
+                iq_vec_q[119:0]   <= iq_vec_next_c[119:0];
                 iq_cnt_q          <= iq_cnt_pop_c;
                 iq_rem_with_pfx_q <= {1'b0, iq_cnt_pop_c};
                 if (iq_pred_t_q && btb_exact_c) begin

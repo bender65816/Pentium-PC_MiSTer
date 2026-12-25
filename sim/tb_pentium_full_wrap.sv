@@ -316,8 +316,7 @@ module tb_pentium_full_wrap
     );
 
     assign aud_sample_tick = u_audio_out_resampler.interp_busy_q &&
-                             u_audio_out_resampler.interp_ch_q &&
-                             (u_audio_out_resampler.interp_bit_q == 3'd7);
+                             u_audio_out_resampler.interp_ch_q;
 
     assign dbg_eip      = u_soc.dbg_eip;
     assign dbg_cs       = u_soc.u_p55c_core.seg_q[1].sel;

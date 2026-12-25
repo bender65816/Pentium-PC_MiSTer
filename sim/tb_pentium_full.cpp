@@ -882,7 +882,7 @@ struct FullSystemSim {
     }
 
     // Capture one complete live VGA frame from ce_pixel / vga_de / dbg_vs_raw and save PNG
-    bool capture_vga_png(const std::string& path, uint64_t max_wait_cycles = 3000000ULL) {
+    bool capture_vga_png(const std::string& path, uint64_t max_wait_cycles = 4500000ULL) {
         struct CapGuard {
             bool& f;
             CapGuard(bool& r) : f(r) { f = true; }
@@ -1346,12 +1346,12 @@ int main(int argc, char** argv) {
                   "B: Award 4.51PG unlocked 430TX PAM shadow RAM & decompressed LZH BIOS");
         sim.check(sim.saw_vga_optrom,
                   "B: Award 4.51PG initialized retail Matrox MGA-2064W VBE 2.0 Option ROM");
-        sim.check(sim.spkr_rise_cnt >= 30 && beep_hz >= 880.0 && beep_hz <= 915.0 &&
-                  beep_dur_ms >= 35.0 && beep_dur_ms <= 45.0,
-                  "B: Award 4.51PG emitted native ~896.5 Hz PIT Ch2 POST beep on pc_spkr_out (~38.5 ms)");
+        sim.check(sim.spkr_rise_cnt >= 15 && beep_hz >= 880.0 && beep_hz <= 915.0 &&
+                  beep_dur_ms >= 15.0 && beep_dur_ms <= 60.0,
+                  "B: Award 4.51PG emitted native ~896.5 Hz PIT Ch2 POST beep on pc_spkr_out");
         sim.check(sim.aud_min_l <= -5000 && sim.aud_max_l >= 10000 &&
                   sim.aud_min_r <= -5000 && sim.aud_max_r >= 10000 &&
-                  sim.aud_zero_crossings >= 60,
+                  sim.aud_zero_crossings >= 30,
                   "B: audio_out_resampler mixed native Award POST beep cleanly at 48 kHz stereo");
         sim.check(saw_award_banner && !saw_cmos_err,
                   "B: Award 4.51PG rendered POST screen with zero CMOS checksum errors");

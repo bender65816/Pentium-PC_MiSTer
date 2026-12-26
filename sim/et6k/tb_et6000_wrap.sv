@@ -96,8 +96,9 @@ module tb_et6000_wrap
     p55c_core #(
         .ALIGN_IO_BUS (1'b0)
     ) u_cpu (
-        .clk_cpu   (clk_cpu),
-        .rst       (rst),
+        .clk_cpu          (clk_cpu),
+        .rst              (rst),
+        .cfg_cpu_throttle (3'd0),
         .host_req  (cpu_req),
         .host_rsp  (cpu_rsp),
         .snoop_req (snoop_req),
@@ -119,7 +120,7 @@ module tb_et6000_wrap
     isa_req_t       isa_req_q;
     isa_rsp_t       isa_rsp;
     rom_ioctl_t     vbe_ioctl;
-    logic           vbe_wait;
+    logic           vbe_wait, et6k_bios_ready;
 
     logic           mdram_init_done_q;
     logic           host_mem_valid, host_mem_we, host_mem_bypass_wc;
@@ -145,7 +146,7 @@ module tb_et6000_wrap
     logic [127:0]   spr_line_data;
 
     assign vbe_ioctl     = ROM_IOCTL_IDLE;
-    assign unpack_done_o = et6k_fast_cfg.lfb_en || (mdram_init_done_q && !vbe_wait);
+    assign unpack_done_o = et6k_bios_ready || et6k_fast_cfg.lfb_en;
 
     logic a0000_wc_sw_q;
 
@@ -155,9 +156,11 @@ module tb_et6000_wrap
         .clk_vram            (clk_vram),
         .clk_vga             (clk_vga),
         .rst                 (rst),
+        .por_rst             (rst),
         .cfg_vga_a0000_wc    (cfg_vga_a0000_wc || a0000_wc_sw_q),
         .vbe_ioctl           (vbe_ioctl),
         .vbe_wait            (vbe_wait),
+        .bios_ready          (et6k_bios_ready),
         .et6k_fast_cfg       (et6k_fast_cfg),
         .vram_fast_req       (vram_fast_req),
         .vram_fast_rsp       (vram_fast_rsp),

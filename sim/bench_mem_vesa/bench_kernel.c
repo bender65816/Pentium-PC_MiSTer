@@ -19,9 +19,10 @@
 
 #define RAM_BUF_A   0x00100000u
 #define RAM_BUF_B   0x00120000u
-#define CHASE_L2    0x00180000u  // 64 KB (>16 KB L1D, <256 KB L2)
-#define CODE_SLED   0x001A0000u  // 32 KB (>16 KB L1I, <256 KB L2)
+#define CHASE_L2    0x00180000u  // 64 KB (>16/32 KB L1D, <256 KB L2)
+#define CODE_SLED   0x001A0000u  // 32/64 KB (>16/32 KB L1I, <256 KB L2)
 #define CHASE_DDR   0x00200000u  // 512 KB (>256 KB L2)
+#define ET6K_IO_BAR 0xD800u
 
 struct __attribute__((packed)) BenchTelem {
     uint32_t magic;
@@ -50,6 +51,7 @@ struct __attribute__((packed)) BenchTelem {
     uint64_t cyc_a0000_off_mov32;
     uint64_t cyc_a0000_wc_mov32;
     uint64_t cyc_a0000_wc_movq;
+    uint64_t cyc_lfb_read32;
 };
 
 static inline void outb(uint16_t port, uint8_t v) {
@@ -66,10 +68,23 @@ static inline void outl(uint16_t port, uint32_t v) {
     __asm__ volatile ("outl %0, %1" :: "a"(v), "Nd"(port) : "memory");
 }
 
+static inline uint32_t inl(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile ("inl %1, %0" : "=a"(v) : "Nd"(port) : "memory");
+    return v;
+}
+
 static inline uint64_t rdtsc64(void) {
     uint32_t lo, hi;
     __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
+}
+
+static uint32_t pci_cfg_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg) {
+    uint32_t addr = 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) |
+                    ((uint32_t)fn << 8) | (reg & 0xFCu);
+    outl(0x0CF8, addr);
+    return inl(0x0CFC);
 }
 
 static void pci_cfg_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t val) {
@@ -79,7 +94,34 @@ static void pci_cfg_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, u
     outl(0x0CFC, val);
 }
 
-static void init_matrox_lfb_640x480x8(void) {
+static uint32_t init_svga_lfb_640x480x8(int *is_et6000_out) {
+    uint32_t vid_did = pci_cfg_read32(0, 9, 0, 0x00);
+    if (vid_did == 0x3208100Cu) {
+        *is_et6000_out = 1;
+        // Program Tseng Labs ET6000 (00:09.0) BAR0 (16 MB MDRAM LFB) & BAR1 (256 B I/O)
+        pci_cfg_write32(0, 9, 0, 0x10, BAR0_BASE);
+        pci_cfg_write32(0, 9, 0, 0x14, ET6K_IO_BAR | 1u);
+        pci_cfg_write32(0, 9, 0, 0x04, 0x00000003u);
+
+        // Tseng KEY unlock + active 640x480x8 linear SVGA scanout
+        outb(0x3C2, 0x63);
+        outb(0x3BF, 0x03);
+        outb(0x3D8, 0xA0);
+        outb(0x3C4, 0x01); outb(0x3C5, 0x01);
+        outb(0x3C4, 0x04); outb(0x3C5, 0x0E);
+        outb(0x3CE, 0x05); outb(0x3CF, 0x40);
+        outb(0x3CE, 0x06); outb(0x3CF, 0x05);
+        outb(0x3D4, 0x01); outb(0x3D5, 79);   // HDisp = 80 chars = 640 px
+        outb(0x3D4, 0x12); outb(0x3D5, 0xDF); // VDisp = 480 lines
+        outb(0x3D4, 0x07); outb(0x3D5, 0x12);
+        outb(0x3D4, 0x13); outb(0x3D5, 40);   // 640-byte pitch
+        outb(0x3D4, 0x36); outb(0x3D5, 0x10); // CR36[4] = Linear aperture enable
+        outb(ET6K_IO_BAR + 0x40u, 0x01u);     // SYS_CONF[0] = LIN_EN
+        outb(ET6K_IO_BAR + 0x42u, 0x00u);     // 8bpp linear unpacker
+        return BAR0_BASE;
+    }
+
+    *is_et6000_out = 0;
     // Program Matrox MGA-2064W (00:09.0) BAR0, BAR1, and MSE
     pci_cfg_write32(0, 9, 0, 0x10, BAR0_BASE);
     pci_cfg_write32(0, 9, 0, 0x14, BAR1_BASE);
@@ -93,6 +135,7 @@ static void init_matrox_lfb_640x480x8(void) {
     outb(0x3D4, 0x13); outb(0x3D5, 40);
     // Enable MGA native linear mode (CRTCEXT3[7] = mgamode = 1)
     outb(0x3DE, 0x03); outb(0x3DF, 0x80);
+    return BAR1_BASE;
 }
 
 void bench_main(void);
@@ -115,7 +158,8 @@ void bench_main(void) {
     }
 
     outb(0x80, 0x10);
-    init_matrox_lfb_640x480x8();
+    int is_et6000 = 0;
+    const uint32_t lfb_base = init_svga_lfb_640x480x8(&is_et6000);
 
     const uint32_t LFB_BYTES = 8192u; // 8 KB per LFB sub-test
     t->lfb_bytes = LFB_BYTES;
@@ -127,11 +171,11 @@ void bench_main(void) {
     }
 
     // -------------------------------------------------------------------------
-    // 1. VESA LFB REP STOSD (8 KB -> BAR1 + 0x0000)
+    // 1. VESA LFB REP STOSD (8 KB -> lfb_base + 0x0000)
     // -------------------------------------------------------------------------
     outb(0x80, 0x11);
     {
-        uint32_t dst = BAR1_BASE + 0x0000u;
+        uint32_t dst = lfb_base + 0x0000u;
         uint32_t cnt = LFB_BYTES / 4u;
         uint32_t pat = 0x12345678u;
         uint64_t t0 = rdtsc64();
@@ -143,13 +187,13 @@ void bench_main(void) {
             : "memory"
         );
         // Include architectural LFB read sync so posted writes drain completely
-        (void)*(volatile uint32_t *)(BAR1_BASE + 0x0000u);
+        (void)*(volatile uint32_t *)(lfb_base + 0x0000u);
         uint64_t t1 = rdtsc64();
         t->cyc_lfb_stosd = t1 - t0;
     }
 
     // -------------------------------------------------------------------------
-    // 2. VESA LFB REP MOVSD (8 KB RAM_BUF_A warm in L1D -> BAR1 + 0x2000)
+    // 2. VESA LFB REP MOVSD (8 KB RAM_BUF_A warm in L1D -> lfb_base + 0x2000)
     // -------------------------------------------------------------------------
     outb(0x80, 0x12);
     {
@@ -159,7 +203,7 @@ void bench_main(void) {
         (void)acc;
 
         uint32_t src = RAM_BUF_A;
-        uint32_t dst = BAR1_BASE + 0x2000u;
+        uint32_t dst = lfb_base + 0x2000u;
         uint32_t cnt = LFB_BYTES / 4u;
         uint64_t t0 = rdtsc64();
         __asm__ volatile (
@@ -169,17 +213,17 @@ void bench_main(void) {
             :
             : "memory"
         );
-        (void)*(volatile uint32_t *)(BAR1_BASE + 0x2000u);
+        (void)*(volatile uint32_t *)(lfb_base + 0x2000u);
         uint64_t t1 = rdtsc64();
         t->cyc_lfb_movsd = t1 - t0;
     }
 
     // -------------------------------------------------------------------------
-    // 3. VESA LFB Unrolled 32-bit MOV (8 KB -> BAR1 + 0x4000)
+    // 3. VESA LFB Unrolled 32-bit MOV (8 KB -> lfb_base + 0x4000)
     // -------------------------------------------------------------------------
     outb(0x80, 0x13);
     {
-        uint32_t dst = BAR1_BASE + 0x4000u;
+        uint32_t dst = lfb_base + 0x4000u;
         uint32_t iters = LFB_BYTES / 64u;
         uint32_t pat = 0xCAFEBABEu;
         uint64_t t0 = rdtsc64();
@@ -208,18 +252,18 @@ void bench_main(void) {
             : "r"(pat)
             : "cc", "memory"
         );
-        (void)*(volatile uint32_t *)(BAR1_BASE + 0x4000u);
+        (void)*(volatile uint32_t *)(lfb_base + 0x4000u);
         uint64_t t1 = rdtsc64();
         t->cyc_lfb_mov32 = t1 - t0;
     }
 
     // -------------------------------------------------------------------------
-    // 4. VESA LFB Unrolled 64-bit MMX MOVQ (8 KB -> BAR1 + 0x6000)
+    // 4. VESA LFB Unrolled 64-bit MMX MOVQ (8 KB -> lfb_base + 0x6000)
     // -------------------------------------------------------------------------
     outb(0x80, 0x14);
     {
         static const uint64_t mmx_pat = 0x0123456789ABCDEFULL;
-        uint32_t dst = BAR1_BASE + 0x6000u;
+        uint32_t dst = lfb_base + 0x6000u;
         uint32_t iters = LFB_BYTES / 64u;
         uint64_t t0 = rdtsc64();
         __asm__ volatile (
@@ -241,9 +285,39 @@ void bench_main(void) {
             : "r"(&mmx_pat)
             : "cc", "memory"
         );
-        (void)*(volatile uint32_t *)(BAR1_BASE + 0x6000u);
+        (void)*(volatile uint32_t *)(lfb_base + 0x6000u);
         uint64_t t1 = rdtsc64();
         t->cyc_lfb_movq = t1 - t0;
+    }
+
+    // -------------------------------------------------------------------------
+    // 4b. VESA LFB Sequential Burst Read (8 KB from lfb_base + 0x2000 -> MDRAM Cache + BL=8 Prefetch)
+    // -------------------------------------------------------------------------
+    {
+        uint32_t src = lfb_base + 0x2000u;
+        uint32_t iters = LFB_BYTES / 32u;
+        uint32_t rsum = 0;
+        uint64_t t0 = rdtsc64();
+        __asm__ volatile (
+            "1:\n\t"
+            "addl  0(%0), %2\n\t"
+            "addl  4(%0), %2\n\t"
+            "addl  8(%0), %2\n\t"
+            "addl 12(%0), %2\n\t"
+            "addl 16(%0), %2\n\t"
+            "addl 20(%0), %2\n\t"
+            "addl 24(%0), %2\n\t"
+            "addl 28(%0), %2\n\t"
+            "addl $32, %0\n\t"
+            "decl %1\n\t"
+            "jnz 1b\n\t"
+            : "+r"(src), "+r"(iters), "+r"(rsum)
+            :
+            : "cc", "memory"
+        );
+        uint64_t t1 = rdtsc64();
+        if (rsum == 0) t->raw_err_cnt |= 128u;
+        t->cyc_lfb_read32 = t1 - t0;
     }
 
     // -------------------------------------------------------------------------
@@ -251,10 +325,10 @@ void bench_main(void) {
     // -------------------------------------------------------------------------
     outb(0x80, 0x15);
     {
-        volatile uint8_t  *lfb8  = (volatile uint8_t  *)(BAR1_BASE + 0x8000u);
-        volatile uint16_t *lfb16 = (volatile uint16_t *)(BAR1_BASE + 0x8000u);
-        volatile uint32_t *lfb32 = (volatile uint32_t *)(BAR1_BASE + 0x8000u);
-        uint32_t errs = 0;
+        volatile uint8_t  *lfb8  = (volatile uint8_t  *)(lfb_base + 0x8000u);
+        volatile uint16_t *lfb16 = (volatile uint16_t *)(lfb_base + 0x8000u);
+        volatile uint32_t *lfb32 = (volatile uint32_t *)(lfb_base + 0x8000u);
+        uint32_t errs = t->raw_err_cnt;
 
         // Write 16 vertical columns (stride 640 B = 160 dwords)
         for (uint32_t y = 0; y < 16; ++y) {
@@ -274,9 +348,12 @@ void bench_main(void) {
             if (lfb32[y * 160u + 0u] != (0x11223344u + y)) errs |= 4u;
             if (lfb32[y * 160u + 1u] != (0x55667788u + y)) errs |= 8u;
         }
-        // Also touch BAR0 HSTREG STATUS (0x1E14) right after an LFB write
         lfb32[3] = 0xDEAD1234u;
-        (void)*(volatile uint32_t *)(BAR0_BASE + 0x1E14u);
+        if (!is_et6000) {
+            (void)*(volatile uint32_t *)(BAR0_BASE + 0x1E14u);
+        } else {
+            (void)inb(ET6K_IO_BAR + 0x40u);
+        }
         if (lfb32[3] != 0xDEAD1234u) errs |= 16u;
         t->raw_err_cnt = errs;
     }
@@ -342,11 +419,11 @@ void bench_main(void) {
     }
 
     // -------------------------------------------------------------------------
-    // 8. L1I Miss -> L2 Hit Latency (32 KB = 1024 x 32B cache lines of NOPs + RET)
+    // 8. L1I Miss -> L2 Hit Latency (32/64 KB = 1024/2048 x 32B cache lines of JMP + RET)
     // -------------------------------------------------------------------------
     outb(0x80, 0x18);
     {
-        const uint32_t SLED_BYTES = 32768u; // 32 KB = 1024 lines (> 16 KB L1I, fits in 256 KB L2)
+        const uint32_t SLED_BYTES = is_et6000 ? 65536u : 32768u;
         t->l1i_sled_lines = SLED_BYTES / 32u;
         volatile uint8_t *sled = (volatile uint8_t *)CODE_SLED;
         // Build 32-byte lines: 8 x `incl %eax` (0x40) padded with 4-byte `leal 0(%esi),%esi` or `nop`
@@ -413,7 +490,7 @@ void bench_main(void) {
     outb(0x80, 0x1A);
     {
         const uint32_t L1_BYTES = 8192u;
-        const uint32_t L2_BYTES = 32768u;
+        const uint32_t L2_BYTES = is_et6000 ? 65536u : 32768u;
         t->ram_l1_bytes = L1_BYTES;
         t->ram_l2_bytes = L2_BYTES;
 
@@ -497,9 +574,16 @@ void bench_main(void) {
     // 11. Legacy VGA 0xA0000 Mode-13h (320x200x8 Chain-4) — OSD O[15] Off vs On
     // -------------------------------------------------------------------------
     {
-        // Program standard IBM VGA Mode 13h registers (CRTCEXT3=0x00, SR02=0x0F,
-        // SR04=0x08 Chain-4, GR01=0x00, GR03=0x00, GR05=0x40, GR06=0x05, GR08=0xFF)
-        outb(0x3DE, 0x03); outb(0x3DF, 0x00);
+        // Program standard IBM VGA Mode 13h registers (SR02=0x0F, SR04=0x08 Chain-4,
+        // GR01=0x00, GR03=0x00, GR05=0x40, GR06=0x05, GR08=0xFF)
+        if (is_et6000) {
+            outb(ET6K_IO_BAR + 0x40u, 0x00u);
+            outb(0x3D4, 0x36); outb(0x3D5, 0x00);
+            outb(0x3CD, 0x00);
+            outb(0x3CB, 0x00);
+        } else {
+            outb(0x3DE, 0x03); outb(0x3DF, 0x00);
+        }
         outb(0x3C4, 0x02); outb(0x3C5, 0x0F);
         outb(0x3C4, 0x04); outb(0x3C5, 0x08);
         outb(0x3CE, 0x01); outb(0x3CF, 0x00);
@@ -586,8 +670,13 @@ void bench_main(void) {
             outb(0x3C4, 0x02); outb(0x3C5, 0x0F);
         }
 
-        // Restore MGA native mode
-        outb(0x3DE, 0x03); outb(0x3DF, 0x80);
+        // Restore SVGA linear mode
+        if (is_et6000) {
+            outb(0x3D4, 0x36); outb(0x3D5, 0x10);
+            outb(ET6K_IO_BAR + 0x40u, 0x01u);
+        } else {
+            outb(0x3DE, 0x03); outb(0x3DF, 0x80);
+        }
     }
 
     t->magic  = 0xBEEF2064u;

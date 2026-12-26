@@ -184,7 +184,9 @@ module fpu_divsqrt
     wire signed [17:0] div_exp_b0_c  = div_ediff_c + 18'sd16382;
     wire signed [17:0] div_exp_b1_c  = div_ediff_c + 18'sd16383;
     wire [5:0]         run_iters     = (pc_q == PC_24) ? 6'd12 : ((pc_q == PC_53) ? 6'd27 : 6'd32);
-    wire [65:0]        den3_c    = {1'b0, den_q, 1'b0} + {2'b00, den_q};
+    wire [65:0]        den3_c        = {1'b0, den_q, 1'b0} + {2'b00, den_q};
+    (* keep *) wire [63:0] m3_dec_c  = m3_q[63:0] - 64'd1;
+    (* keep *) wire [63:0] m3_inc_c  = m3_q[63:0] + 64'd1;
 
     always_ff @(posedge clk_cpu) begin
         if ((DOS_ULTIMATE && (st_q == ST_CLASSIFY)) || (st_q == ST_SETUP)) begin
@@ -201,10 +203,10 @@ module fpu_divsqrt
                 m3_q <= is_sqrt_q ? 66'd4 : den3_c;
             end else if ((st_q == ST_RUN) && is_sqrt_q) begin
                 case (q_digit)
-                    2'd0: m3_q <= {m3_q[63:0], 2'b00} - 66'd3;
+                    2'd0: m3_q <= {m3_dec_c, 2'b01};
                     2'd1: m3_q <= {m3_q[63:0], 2'b00};
-                    2'd2: m3_q <= {m3_q[63:0], 2'b00} + 66'd3;
-                    2'd3: m3_q <= {m3_q[63:0], 2'b00} + 66'd6;
+                    2'd2: m3_q <= {m3_q[63:0], 2'b11};
+                    2'd3: m3_q <= {m3_inc_c, 2'b10};
                 endcase
             end
         end else begin

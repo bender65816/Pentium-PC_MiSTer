@@ -13,7 +13,9 @@
 //   3'd6:  95.000 MHz (N = 1, M = 19 [10+9 odd], VCO =  950 MHz, C0 = 10)
 //   3'd7: 105.000 MHz (N = 1, M = 21 [11+10 odd],VCO = 1050 MHz, C0 = 10)
 
-module cpu_pll_reconfig (
+module cpu_pll_reconfig #(
+    parameter logic [2:0] DEFAULT_FREQ_CODE = 3'd0
+) (
     input  logic        clk_50m,
     input  logic        rst,
     input  logic [2:0]  cfg_cpu_freq,
@@ -80,11 +82,11 @@ module cpu_pll_reconfig (
         lock_meta2_q <= lock_meta1_q;
 
         if (rst) begin
-            freq_prev_q     <= 3'd0;
-            freq_stable_q   <= 3'd0;
+            freq_prev_q     <= DEFAULT_FREQ_CODE;
+            freq_stable_q   <= DEFAULT_FREQ_CODE;
             freq_stab_cnt_q <= 3'd0;
-            cur_freq_q      <= 3'd0;
-            tgt_freq_q      <= 3'd0;
+            cur_freq_q      <= DEFAULT_FREQ_CODE;
+            tgt_freq_q      <= DEFAULT_FREQ_CODE;
             hold_cnt_q      <= 7'd0;
             reconfig_rst_q  <= 1'b0;
             mgmt_write_q    <= 1'b0;

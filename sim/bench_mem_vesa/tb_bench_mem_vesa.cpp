@@ -59,6 +59,7 @@ struct __attribute__((packed)) BenchTelem {
     uint64_t cyc_a0000_off_mov32;
     uint64_t cyc_a0000_wc_mov32;
     uint64_t cyc_a0000_wc_movq;
+    uint64_t cyc_lfb_read32;
 };
 
 struct CalibratedDdr3 {
@@ -160,9 +161,13 @@ static bool load_bin(const char* path, std::vector<uint8_t>& out) {
     return !out.empty();
 }
 
-static double mbs_80mhz(uint32_t bytes, uint64_t cycles) {
+static double mbs_at_mhz(uint32_t bytes, uint64_t cycles, double mhz) {
     if (cycles == 0) return 0.0;
-    return (double(bytes) * 80.0e6 / double(cycles)) / (1024.0 * 1024.0);
+    return (double(bytes) * (mhz * 1.0e6) / double(cycles)) / (1024.0 * 1024.0);
+}
+
+static double mbs_80mhz(uint32_t bytes, uint64_t cycles) {
+    return mbs_at_mhz(bytes, cycles, 80.0);
 }
 
 static int run_bench_pass(const char* label, bool realistic_ddr,
@@ -174,10 +179,17 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
 
     dut->clk_cpu = 0; dut->clk_aud = 0; dut->clk_audio = 0; dut->clk_sdram = 0; dut->clk_vga = 0;
     dut->rst = 1; dut->pc_rst = 1; dut->por_rst = 1;
-    dut->cfg_pci_div3 = 0; // 80 MHz CPU / 40 MHz PCI (2:1 default)
+#ifdef PENTIUM_VIDEO_ET6000
+    dut->cfg_cpu_freq = 2; // 90 MHz default (3:1 PCI)
+    dut->cfg_pci_div3 = 1;
+#else
+    dut->cfg_cpu_freq = 0; // 80 MHz CPU / 40 MHz PCI (2:1 default)
+    dut->cfg_pci_div3 = 0;
+#endif
     dut->cfg_id_440fx = 0; // 430TX
     dut->cfg_ram_sz   = 3; // 32 MB
     dut->aud_mode     = 3; // Audio off for clean measurement
+    dut->dbg_vram_baddr = 0;
     dut->hps_rtc[0] = 0; dut->hps_rtc[1] = 0; dut->hps_rtc[2] = 0;
     dut->ddr3_ready = 1; dut->ddr3_rvalid = 0; dut->ddr3_rdata = 0;
     dut->fdd0_mounted = 0; dut->fdd0_readonly = 0; dut->fdd0_size = 0;
@@ -194,6 +206,7 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
 
     uint64_t cyc = 0;
     uint64_t vga_acc = 0;
+    uint64_t vram_acc = 0;
 
     auto step_cycle = [&](bool force_fast_ddr) {
         bool use_real = realistic_ddr && !force_fast_ddr;
@@ -224,22 +237,49 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
         }
 
         bool step_vga = false;
+#ifdef PENTIUM_VIDEO_ET6000
+        vga_acc += 108;
+        if (vga_acc >= 90) {
+            vga_acc -= 90;
+            step_vga = true;
+        }
+        bool step_sdram = true;
+        bool extra_sdram = false;
+        vram_acc += 30;
+        if (vram_acc >= 90) {
+            vram_acc -= 90;
+            extra_sdram = true;
+        }
+#else
         vga_acc += 27;
         if (vga_acc >= 20) {
             vga_acc -= 20;
             step_vga = true;
         }
+        bool step_sdram = (dut->rst != 0) || (dut->pc_rst != 0);
+        bool extra_sdram = false;
+        (void)vram_acc;
+#endif
         bool step_other = (dut->rst != 0) || (dut->pc_rst != 0);
 
         dut->clk_cpu = 1;
         if (step_vga || step_other) dut->clk_vga = 1;
-        if (step_other) { dut->clk_sdram = 1; dut->clk_aud = 1; dut->clk_audio = 1; }
+        if (step_sdram) dut->clk_sdram = 1;
+        if (step_other) { dut->clk_aud = 1; dut->clk_audio = 1; }
         dut->eval();
 
         dut->clk_cpu = 0;
         if (step_vga || step_other) dut->clk_vga = 0;
-        if (step_other) { dut->clk_sdram = 0; dut->clk_aud = 0; dut->clk_audio = 0; }
+        if (step_sdram) dut->clk_sdram = 0;
+        if (step_other) { dut->clk_aud = 0; dut->clk_audio = 0; }
         dut->eval();
+
+        if (extra_sdram) {
+            dut->clk_sdram = 1;
+            dut->eval();
+            dut->clk_sdram = 0;
+            dut->eval();
+        }
 
         if (acc_now) {
             if (req_we) {
@@ -330,8 +370,8 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
         if (dut->port80_post == 0xFEu && dut->dbg_halted) break;
     }
 
-    // Drain a few cycles so any trailing DDR3 writes land
-    for (int i = 0; i < 64; ++i) step_cycle(false);
+    // Drain trailing DDR3/SDRAM WC writes before reading framebuffer backing store
+    for (int i = 0; i < 256; ++i) step_cycle(false);
 
     // Read BenchTelem struct from Main RAM @ 0x0000_8000 (memcpy avoids strict-aliasing UB)
     BenchTelem t{};
@@ -341,19 +381,29 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
     }
     std::memcpy(&t, raw_words, sizeof(BenchTelem));
 
-    // Verify WRAM framebuffer regions byte-for-byte!
+    auto vram_peek32 = [&](uint32_t byte_off) -> uint32_t {
+#ifdef PENTIUM_VIDEO_ET6000
+        dut->dbg_vram_baddr = byte_off;
+        dut->eval();
+        return dut->dbg_vram_rdata;
+#else
+        return ddr.wram_peek32(byte_off);
+#endif
+    };
+
+    // Verify framebuffer regions byte-for-byte!
     uint32_t wram_errs = 0;
     for (uint32_t i = 0; i < t.lfb_bytes / 4u; ++i) {
-        if (ddr.wram_peek32(0x0000u + i * 4u) != 0x12345678u) wram_errs++;
+        if (vram_peek32(0x0000u + i * 4u) != 0x12345678u) wram_errs++;
         uint32_t exp_movsd = 0xA5000000u ^ (i * 0x01010101u) ^ i;
-        if (ddr.wram_peek32(0x2000u + i * 4u) != exp_movsd) wram_errs++;
-        if (ddr.wram_peek32(0x4000u + i * 4u) != 0xCAFEBABEu) wram_errs++;
+        if (vram_peek32(0x2000u + i * 4u) != exp_movsd) wram_errs++;
+        if (vram_peek32(0x4000u + i * 4u) != 0xCAFEBABEu) wram_errs++;
         uint32_t exp_movq = (i & 1u) ? 0x01234567u : 0x89ABCDEFu;
-        if (ddr.wram_peek32(0x6000u + i * 4u) != exp_movq) wram_errs++;
-        if (ddr.wram_peek32(0xA000u + i * 4u) != 0x13572468u) wram_errs++;
-        if (ddr.wram_peek32(0xC000u + i * 4u) != 0x55AA33CCu) wram_errs++;
+        if (vram_peek32(0x6000u + i * 4u) != exp_movq) wram_errs++;
+        if (vram_peek32(0xA000u + i * 4u) != 0x13572468u) wram_errs++;
+        if (vram_peek32(0xC000u + i * 4u) != 0x55AA33CCu) wram_errs++;
         uint32_t exp_vga_movq = (i & 1u) ? 0xA1B2C3D4u : 0xE5F60718u;
-        if (ddr.wram_peek32(0xE000u + i * 4u) != exp_vga_movq) wram_errs++;
+        if (vram_peek32(0xE000u + i * 4u) != exp_vga_movq) wram_errs++;
     }
 
     std::printf("\n==============================================================================\n");
@@ -383,6 +433,18 @@ static int run_bench_pass(const char* label, bool realistic_ddr,
                 t.lfb_bytes, (unsigned long long)t.cyc_lfb_movq,
                 double(t.cyc_lfb_movq) / double(t.lfb_bytes / 8u),
                 mbs_80mhz(t.lfb_bytes, t.cyc_lfb_movq));
+    std::printf("  VESA LFB Burst Read32   (%u B): %5llu cyc (%5.2f cyc/dword) -> %7.2f MB/s @ 80 MHz\n",
+                t.lfb_bytes, (unsigned long long)t.cyc_lfb_read32,
+                double(t.cyc_lfb_read32) / double(t.lfb_bytes / 4u),
+                mbs_80mhz(t.lfb_bytes, t.cyc_lfb_read32));
+#ifdef PENTIUM_VIDEO_ET6000
+    std::printf("  [ET6000 @ 90 / 95 / 100 MHz] STOSD=%6.1f/%6.1f/%6.1f | MOVSD=%6.1f/%6.1f/%6.1f | MOV32=%6.1f/%6.1f/%6.1f | MOVQ=%6.1f/%6.1f/%6.1f | RD32=%6.1f/%6.1f/%6.1f MB/s\n",
+                mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_stosd,  90.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_stosd,  95.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_stosd,  100.0),
+                mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_movsd,  90.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_movsd,  95.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_movsd,  100.0),
+                mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_mov32,  90.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_mov32,  95.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_mov32,  100.0),
+                mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_movq,   90.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_movq,   95.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_movq,   100.0),
+                mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_read32, 90.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_read32, 95.0), mbs_at_mhz(t.lfb_bytes, t.cyc_lfb_read32, 100.0));
+#endif
     std::printf("------------------------------------------------------------------------------\n");
     std::printf("  Mode-13h A0000 MOV32 (WC=Off): %7llu cyc (%5.2f cyc/dword) -> %7.2f MB/s @ 80 MHz\n",
                 (unsigned long long)t.cyc_a0000_off_mov32,

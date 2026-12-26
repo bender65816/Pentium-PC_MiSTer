@@ -20,10 +20,12 @@ module et6000_top
     input  logic           clk_vram,
     input  logic           clk_vga,
     input  logic           rst,
+    input  logic           por_rst,
 
     input  logic           cfg_vga_a0000_wc,
     input  rom_ioctl_t     vbe_ioctl,
     output logic           vbe_wait,
+    output logic           bios_ready,
 
     // Direct 64-bit Host-Bus <-> MDRAM Fastpath (chipset_430tx_piix4, clk_cpu)
     output et6k_fast_cfg_t et6k_fast_cfg,
@@ -247,7 +249,8 @@ module et6000_top
     // PCI Target & Legacy ISA Address Decode
     // -------------------------------------------------------------------------
     wire bar0_mapped        = (bar0_hi_q != 8'h00) && (bar0_hi_q != 8'hFF);
-    wire bar1_mapped        = (bar1_hi16_q == 16'h0000) && (bar1_hi_q != 8'h00);
+    wire bar1_mapped        = pci_io_en_q && (bar1_hi16_q == 16'h0000) &&
+                              (bar1_hi_q != 8'h00) && (bar1_hi_q != 8'hFF);
     wire legacy_mmu_en      = io_40_q[2] || cr36_mmu_en;
     wire legacy_mmu_a8000   = legacy_mmu_en && (vmem_win_mode == 2'b10);
     wire lin_mmio_en        = io_40_q[1];
@@ -757,7 +760,8 @@ module et6000_top
     // host_mem_* natively maintains WC write-combining & RAW coherency inside
     // et6000_mdram_ctrl, while u_acl waits on wc_busy_i before SDRAM access.
     wire uncached_mem_req = !unpack_busy && (bus_vmem_exec || vbe_pend_q);
-    assign wc_flush_req   = bank_flush_pulse || bar0_flush_pulse_q || acl_start_flush;
+    assign wc_flush_req   = rst || bank_flush_pulse || bar0_flush_pulse_q || acl_start_flush;
+    assign bios_ready     = mdram_init_done && cfg_init_done_q && unpack_done;
 
     always_comb begin
         logic is_rom_k;
@@ -891,9 +895,11 @@ module et6000_top
     // -------------------------------------------------------------------------
     // Submodule Instantiations
     // -------------------------------------------------------------------------
+    wire rst_bios = por_rst || (rst && unpack_busy);
+
     et6000_bios_rom u_bios_rom (
         .clk_cpu         (clk_cpu),
-        .rst             (rst),
+        .rst             (rst_bios),
         .mdram_init_done (mdram_init_done),
         .unpack_busy     (unpack_busy),
         .unpack_done     (unpack_done),

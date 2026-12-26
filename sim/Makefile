@@ -21,6 +21,7 @@ RTL_SRCS := \
 	$(ROOT)/rtl/pll_sys.v \
 	$(ROOT)/rtl/pll_aud.v \
 	$(ROOT)/rtl/pll_vga.v \
+	$(ROOT)/rtl/pll_vram.v \
 	$(wildcard $(ROOT)/rtl/cpu/*.sv) \
 	$(wildcard $(ROOT)/rtl/cache/*.sv) \
 	$(wildcard $(ROOT)/rtl/fpu/*.sv) \
@@ -40,6 +41,9 @@ lint: lint-units
 	$(VERILATOR) $(VLINT_FLAGS) --top-module pentium_pc_top $(PKG_SRCS) $(RTL_SRCS)
 	$(VERILATOR) $(VLINT_FLAGS) -GENABLE_AWE32=0 -GENABLE_GUS=1 --top-module pentium_pc_top $(PKG_SRCS) $(RTL_SRCS)
 	$(VERILATOR) $(VLINT_FLAGS) -GENABLE_AWE32=0 -GENABLE_GUS=0 -GENABLE_ET6000=1 --top-module pentium_pc_top $(PKG_SRCS) $(RTL_SRCS)
+	$(VERILATOR) $(VLINT_FLAGS) --top-module tb_pentium_full_wrap $(PKG_SRCS) $(filter-out $(ROOT)/rtl/pll_%.v,$(RTL_SRCS)) tb_pentium_full_wrap.sv
+	$(VERILATOR) $(VLINT_FLAGS) -GENABLE_AWE32=0 -GENABLE_GUS=1 --top-module tb_pentium_full_wrap $(PKG_SRCS) $(filter-out $(ROOT)/rtl/pll_%.v,$(RTL_SRCS)) tb_pentium_full_wrap.sv
+	$(VERILATOR) $(VLINT_FLAGS) -GENABLE_AWE32=0 -GENABLE_GUS=0 -GENABLE_ET6000=1 --top-module tb_pentium_full_wrap $(PKG_SRCS) $(filter-out $(ROOT)/rtl/pll_%.v,$(RTL_SRCS)) tb_pentium_full_wrap.sv
 
 lint-units:
 	$(VERILATOR) $(VLINT_FLAGS) --top-module p1a_syn_top \
@@ -73,6 +77,10 @@ lint-units:
 		$(ROOT)/rtl/pkg/ddr3_map_pkg.sv $(ROOT)/rtl/pkg/pci_pkg.sv $(ROOT)/rtl/pkg/et6000_pkg.sv $(ROOT)/rtl/pkg/isa_pkg.sv \
 		$(wildcard $(ROOT)/rtl/video/*.sv) \
 		$(ROOT)/quartus_unit/p1e_syn/p1e_syn_top.sv
+	$(VERILATOR) $(VLINT_FLAGS) --top-module et6k_syn_top \
+		$(ROOT)/rtl/pkg/ddr3_map_pkg.sv $(ROOT)/rtl/pkg/pci_pkg.sv $(ROOT)/rtl/pkg/et6000_pkg.sv $(ROOT)/rtl/pkg/isa_pkg.sv \
+		$(wildcard $(ROOT)/rtl/video/et6000_*.sv) \
+		$(ROOT)/quartus_unit/et6k_syn/et6k_syn_top.sv
 	$(VERILATOR) $(VLINT_FLAGS) --top-module p1f_syn_top \
 		$(ROOT)/rtl/pkg/isa_pkg.sv $(ROOT)/rtl/pkg/aud_sdram_pkg.sv \
 		$(ROOT)/rtl/isa/sio_fifo_m10k.sv $(wildcard $(ROOT)/rtl/audio/*.sv) \
@@ -109,16 +117,31 @@ FULL_BUILD := build/full
 FULL_BIN   := $(FULL_BUILD)/Vtb_pentium_full_wrap
 FULL_SV    := $(PKG_SRCS) $(filter-out $(ROOT)/rtl/pll_%.v,$(RTL_SRCS)) tb_pentium_full_wrap.sv
 
-.PHONY: build-full test-full
+FULL_ARCH       ?= native
+FULL_ET6K_BUILD := build/full_et6000
+FULL_ET6K_BIN   := $(FULL_ET6K_BUILD)/Vtb_pentium_full_wrap
+
+.PHONY: build-full test-full build-full-et6000 test-full-et6000
 
 $(FULL_BIN): $(FULL_SV) tb_pentium_full.cpp
 	@mkdir -p $(FULL_BUILD) /tmp/pentium_shots
 	$(VERILATOR) --cc --exe --build -j 0 -O3 --threads 4 \
-		-CFLAGS "-O3 -march=native -std=c++17" \
-		-MAKEFLAGS 'OPT_FAST="-O3 -march=native" OPT_SLOW="-O2"' \
+		-CFLAGS "-O3 -march=$(FULL_ARCH) -std=c++17" \
+		-MAKEFLAGS 'OPT_FAST="-O3 -march=$(FULL_ARCH)" OPT_SLOW="-O2"' \
 		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
 		--x-assign 0 --x-initial 0 \
 		--Mdir $(FULL_BUILD) --top-module tb_pentium_full_wrap \
+		$(FULL_SV) tb_pentium_full.cpp
+
+$(FULL_ET6K_BIN): $(FULL_SV) tb_pentium_full.cpp
+	@mkdir -p $(FULL_ET6K_BUILD) /tmp/pentium_shots
+	$(VERILATOR) --cc --exe --build -j 0 -O3 --threads 4 \
+		-GENABLE_AWE32=0 -GENABLE_GUS=0 -GENABLE_ET6000=1 \
+		-CFLAGS "-O3 -march=$(FULL_ARCH) -std=c++17 -DPENTIUM_VIDEO_ET6000=1" \
+		-MAKEFLAGS 'OPT_FAST="-O3 -march=$(FULL_ARCH)" OPT_SLOW="-O2"' \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		--x-assign 0 --x-initial 0 \
+		--Mdir $(FULL_ET6K_BUILD) --top-module tb_pentium_full_wrap \
 		$(FULL_SV) tb_pentium_full.cpp
 
 build-full: $(FULL_BIN)
@@ -126,3 +149,9 @@ build-full: $(FULL_BIN)
 test-full: $(FULL_BIN)
 	@mkdir -p /tmp/pentium_shots
 	./$(FULL_BIN) $(FULL_ARGS)
+
+build-full-et6000: $(FULL_ET6K_BIN)
+
+test-full-et6000: $(FULL_ET6K_BIN)
+	@mkdir -p /tmp/pentium_shots
+	./$(FULL_ET6K_BIN) $(FULL_ARGS)

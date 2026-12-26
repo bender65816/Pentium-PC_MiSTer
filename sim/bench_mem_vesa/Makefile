@@ -35,9 +35,13 @@ RTL_SRCS := \
 
 CFLAGS_X86 := -m32 -march=pentium-mmx -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -Wall -Wextra
 
-.PHONY: all run clean
+OBJ_ET6K := build_et6000
+
+.PHONY: all run all-et6000 run-et6000 clean
 
 all: $(OBJ)/Vtb_pentium_full_wrap rom_boot.bin bench_kernel.bin
+
+all-et6000: $(OBJ_ET6K)/Vtb_pentium_full_wrap rom_boot.bin bench_kernel.bin
 
 rom_boot.o: rom_boot.S
 	$(AS) --32 -o $@ $<
@@ -66,8 +70,21 @@ $(OBJ)/Vtb_pentium_full_wrap: $(PKG_SRCS) $(RTL_SRCS) tb_bench_mem_vesa.cpp
 		--Mdir $(OBJ) --top-module tb_pentium_full_wrap \
 		$(PKG_SRCS) $(RTL_SRCS) tb_bench_mem_vesa.cpp
 
+$(OBJ_ET6K)/Vtb_pentium_full_wrap: $(PKG_SRCS) $(RTL_SRCS) tb_bench_mem_vesa.cpp
+	@mkdir -p $(OBJ_ET6K)
+	$(VERILATOR) --cc --exe --build -j 0 -O3 \
+		-GENABLE_AWE32=0 -GENABLE_GUS=0 -GENABLE_ET6000=1 \
+		-CFLAGS "-O3 -std=c++17 -DPENTIUM_VIDEO_ET6000=1" \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		--x-assign 0 --x-initial 0 \
+		--Mdir $(OBJ_ET6K) --top-module tb_pentium_full_wrap \
+		$(PKG_SRCS) $(RTL_SRCS) tb_bench_mem_vesa.cpp
+
 run: all
 	./$(OBJ)/Vtb_pentium_full_wrap rom_boot.bin bench_kernel.bin
 
+run-et6000: all-et6000
+	./$(OBJ_ET6K)/Vtb_pentium_full_wrap rom_boot.bin bench_kernel.bin
+
 clean:
-	rm -rf $(OBJ) *.o *.elf *.bin
+	rm -rf $(OBJ) $(OBJ_ET6K) *.o *.elf *.bin

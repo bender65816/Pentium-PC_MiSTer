@@ -71,7 +71,7 @@ module et6k_syn_top
     logic [127:0]   spr_line_data;
     assign {scan_fifo_rdata, scan_fifo_not_empty, spr_line_data} = vga_sr_q;
 
-    logic           vbe_wait;
+    logic           vbe_wait, bios_ready_unused;
     et6k_fast_cfg_t et6k_fast_cfg;
     vram_fast_rsp_t vram_fast_rsp;
     pci_t2m_t       pci_t2m;
@@ -100,9 +100,11 @@ module et6k_syn_top
         .clk_vram            (clk_vram),
         .clk_vga             (clk_vga),
         .rst                 (rst),
+        .por_rst             (rst),
         .cfg_vga_a0000_wc    (cfg_vga_a0000_wc),
         .vbe_ioctl           (vbe_ioctl),
         .vbe_wait            (vbe_wait),
+        .bios_ready          (bios_ready_unused),
         .et6k_fast_cfg       (et6k_fast_cfg),
         .vram_fast_req       (vram_fast_req),
         .vram_fast_rsp       (vram_fast_rsp),

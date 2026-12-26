@@ -29,12 +29,53 @@ assign LED_DISK  = {1'b1, (|sd_rd) | (|sd_wr)};
 assign BUTTONS   = 2'b00;
 assign USER_OUT  = {6'h3F, midi_txd};
 
-`ifdef PENTIUM_SOUND_GUS
-localparam bit CFG_ENABLE_AWE32 = 1'b0;
-localparam bit CFG_ENABLE_GUS   = 1'b1;
+`ifdef PENTIUM_VIDEO_ET6000
+localparam bit CFG_ENABLE_AWE32  = 1'b0;
+localparam bit CFG_ENABLE_GUS    = 1'b0;
+localparam bit CFG_ENABLE_ET6000 = 1'b1;
+
+`ifndef PENTIUM_ET6K_DEF_MHZ
+`define PENTIUM_ET6K_DEF_MHZ 90
+`endif
+
+localparam int CFG_DEF_CPU_MHZ = `PENTIUM_ET6K_DEF_MHZ;
+localparam logic [2:0] CFG_DEF_FREQ_CODE =
+    (CFG_DEF_CPU_MHZ == 100) ? 3'd3 :
+    (CFG_DEF_CPU_MHZ == 95)  ? 3'd6 : 3'd2;
+localparam PLL_SYS_OUT_STR =
+    (CFG_DEF_CPU_MHZ == 100) ? "100.000000 MHz" :
+    (CFG_DEF_CPU_MHZ == 95)  ? "95.000000 MHz"  : "90.000000 MHz";
+localparam PLL_SYS_VCO_STR =
+    (CFG_DEF_CPU_MHZ == 100) ? "1000.0 MHz" :
+    (CFG_DEF_CPU_MHZ == 95)  ? "950.0 MHz"  : "900.0 MHz";
+localparam int PLL_SYS_M_HI =
+    (CFG_DEF_CPU_MHZ == 100) ? 10 :
+    (CFG_DEF_CPU_MHZ == 95)  ? 10 : 9;
+localparam int PLL_SYS_M_LO =
+    (CFG_DEF_CPU_MHZ == 100) ? 10 :
+    (CFG_DEF_CPU_MHZ == 95)  ? 9  : 9;
+localparam PLL_SYS_M_ODD_STR =
+    (CFG_DEF_CPU_MHZ == 95)  ? "true" : "false";
+`elsif PENTIUM_SOUND_GUS
+localparam bit CFG_ENABLE_AWE32  = 1'b0;
+localparam bit CFG_ENABLE_GUS    = 1'b1;
+localparam bit CFG_ENABLE_ET6000 = 1'b0;
+localparam logic [2:0] CFG_DEF_FREQ_CODE = 3'd0;
+localparam PLL_SYS_OUT_STR   = "80.000000 MHz";
+localparam PLL_SYS_VCO_STR   = "800.0 MHz";
+localparam int PLL_SYS_M_HI  = 8;
+localparam int PLL_SYS_M_LO  = 8;
+localparam PLL_SYS_M_ODD_STR = "false";
 `else
-localparam bit CFG_ENABLE_AWE32 = 1'b1;
-localparam bit CFG_ENABLE_GUS   = 1'b0;
+localparam bit CFG_ENABLE_AWE32  = 1'b1;
+localparam bit CFG_ENABLE_GUS    = 1'b0;
+localparam bit CFG_ENABLE_ET6000 = 1'b0;
+localparam logic [2:0] CFG_DEF_FREQ_CODE = 3'd0;
+localparam PLL_SYS_OUT_STR   = "80.000000 MHz";
+localparam PLL_SYS_VCO_STR   = "800.0 MHz";
+localparam int PLL_SYS_M_HI  = 8;
+localparam int PLL_SYS_M_LO  = 8;
+localparam PLL_SYS_M_ODD_STR = "false";
 `endif
 
 `include "build_id.v"
@@ -48,6 +89,21 @@ localparam CONF_STR = {
     "SC4,ISOCUEBINCHD,IDE 1 Master (CD-ROM);",
     "SC5,VHDIMG,IDE 1 Slave (HDD);",
     "-;",
+`ifdef PENTIUM_VIDEO_ET6000
+    "O[1],Audio Card,SB16 + OPL3,Off;",
+    (CFG_DEF_CPU_MHZ == 100) ?
+        "O[18:16],CPU Frequency,100 MHz,105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz,90 MHz,95 MHz;" :
+    (CFG_DEF_CPU_MHZ == 95) ?
+        "O[18:16],CPU Frequency,95 MHz,100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz,90 MHz;" :
+        "O[18:16],CPU Frequency,90 MHz,95 MHz (Turbo),100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz;",
+    "O[23:21],CPU Throttle,Full Speed,486DX2-66,486DX-33,386DX-25,XT 4.77 MHz;",
+    "O[6:4],Memory,256MB,128MB,64MB,32MB,16MB;",
+    "O[3],Chipset ID,440FX (1237),430TX (7100);",
+    "O[7],PCI Ratio,2:1 (Auto),Force 3:1;",
+    "O[15],Fast VGA A0000 WC,Off,On;",
+    "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
+    "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
+`else
 `ifdef PENTIUM_SOUND_GUS
     "O[2:1],Audio Card,GUS + SB16,GUS Only,SB16 + OPL3 Only,Off;",
 `else
@@ -61,6 +117,7 @@ localparam CONF_STR = {
     "O[12:10],Ethernet Link,Shared (eth0),Off,Dedicated (eth1),MACVLAN,TAP;",
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
+`endif
     "-;",
     "T[0],Reset PC;",
     "V,v",`BUILD_DATE
@@ -74,11 +131,18 @@ wire        clk_vga;
 wire        pll_sys_locked;
 wire        pll_aud_locked;
 wire        pll_vga_locked;
+wire        pll_vram_locked;
 wire [63:0] pll_sys_reconfig_to;
 wire [63:0] pll_sys_reconfig_from;
 wire        pll_reconfig_rst;
 
-pll_sys pll_sys_inst (
+pll_sys #(
+    .OUT_FREQ_STR (PLL_SYS_OUT_STR),
+    .VCO_FREQ_STR (PLL_SYS_VCO_STR),
+    .M_HI         (PLL_SYS_M_HI),
+    .M_LO         (PLL_SYS_M_LO),
+    .M_ODD_STR    (PLL_SYS_M_ODD_STR)
+) pll_sys_inst (
     .refclk            (CLK_50M),
     .rst               (1'b0),
     .reconfig_to_pll   (pll_sys_reconfig_to),
@@ -94,6 +158,30 @@ pll_vga pll_vga_inst (
     .locked   (pll_vga_locked)
 );
 
+`ifdef PENTIUM_VIDEO_ET6000
+wire aud_sdram_unused1, aud_sdram_unused2;
+
+pll_aud #(
+    .ENABLE_SDRAM_CLK (1'b0)
+) pll_aud_inst (
+    .refclk   (clk_vga),
+    .rst      (~pll_vga_locked),
+    .outclk_0 (clk_aud),
+    .outclk_1 (aud_sdram_unused1),
+    .outclk_2 (aud_sdram_unused2),
+    .locked   (pll_aud_locked)
+);
+
+pll_vram pll_vram_inst (
+    .refclk   (CLK_50M),
+    .rst      (1'b0),
+    .outclk_0 (clk_sdram),
+    .outclk_1 (sdram_clk_pin),
+    .locked   (pll_vram_locked)
+);
+`else
+assign pll_vram_locked = 1'b1;
+
 pll_aud pll_aud_inst (
     .refclk   (clk_vga),
     .rst      (~pll_vga_locked),
@@ -102,6 +190,7 @@ pll_aud pll_aud_inst (
     .outclk_2 (sdram_clk_pin),
     .locked   (pll_aud_locked)
 );
+`endif
 
 assign SDRAM_CLK = sdram_clk_pin;
 assign CLK_VIDEO = clk_vga;
@@ -237,10 +326,70 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hp
     .ioctl_wait         (ioctl_wait)
 );
 
-wire [2:0] cfg_cpu_freq = {1'b0, status[14:13]};
-wire       cfg_pci_div3 = status[7] | (cfg_cpu_freq >= 3'd2);
+logic [2:0] cfg_cpu_freq;
+logic [2:0] cfg_cpu_throttle;
+aud_mode_e  cfg_aud_mode;
 
-cpu_pll_reconfig u_cpu_pll_reconfig (
+`ifdef PENTIUM_VIDEO_ET6000
+always_comb begin
+    if (CFG_DEF_CPU_MHZ == 100) begin
+        case (status[18:16])
+            3'd0: cfg_cpu_freq = 3'd3; // 100 MHz (default)
+            3'd1: cfg_cpu_freq = 3'd7; // 105 MHz
+            3'd2: cfg_cpu_freq = 3'd4; // 110 MHz
+            3'd3: cfg_cpu_freq = 3'd5; // 120 MHz
+            3'd4: cfg_cpu_freq = 3'd0; //  80 MHz
+            3'd5: cfg_cpu_freq = 3'd1; //  85 MHz
+            3'd6: cfg_cpu_freq = 3'd2; //  90 MHz
+            3'd7: cfg_cpu_freq = 3'd6; //  95 MHz
+        endcase
+    end else if (CFG_DEF_CPU_MHZ == 95) begin
+        case (status[18:16])
+            3'd0: cfg_cpu_freq = 3'd6; //  95 MHz (default)
+            3'd1: cfg_cpu_freq = 3'd3; // 100 MHz
+            3'd2: cfg_cpu_freq = 3'd7; // 105 MHz
+            3'd3: cfg_cpu_freq = 3'd4; // 110 MHz
+            3'd4: cfg_cpu_freq = 3'd5; // 120 MHz
+            3'd5: cfg_cpu_freq = 3'd0; //  80 MHz
+            3'd6: cfg_cpu_freq = 3'd1; //  85 MHz
+            3'd7: cfg_cpu_freq = 3'd2; //  90 MHz
+        endcase
+    end else begin
+        case (status[18:16])
+            3'd0: cfg_cpu_freq = 3'd2; //  90 MHz (default)
+            3'd1: cfg_cpu_freq = 3'd6; //  95 MHz
+            3'd2: cfg_cpu_freq = 3'd3; // 100 MHz
+            3'd3: cfg_cpu_freq = 3'd7; // 105 MHz
+            3'd4: cfg_cpu_freq = 3'd4; // 110 MHz
+            3'd5: cfg_cpu_freq = 3'd5; // 120 MHz
+            3'd6: cfg_cpu_freq = 3'd0; //  80 MHz
+            3'd7: cfg_cpu_freq = 3'd1; //  85 MHz
+        endcase
+    end
+
+    case (status[23:21])
+        3'd0:    cfg_cpu_throttle = 3'd0; // Full Speed (8/8)
+        3'd1:    cfg_cpu_throttle = 3'd3; // 486DX2-66  (5/8)
+        3'd2:    cfg_cpu_throttle = 3'd5; // 486DX-33   (3/8)
+        3'd3:    cfg_cpu_throttle = 3'd6; // 386DX-25   (2/8)
+        default: cfg_cpu_throttle = 3'd7; // XT 4.77 MHz (1/8)
+    endcase
+
+    cfg_aud_mode = status[1] ? AUD_OFF : AUD_AWE32;
+end
+`else
+always_comb begin
+    cfg_cpu_freq     = {1'b0, status[14:13]};
+    cfg_cpu_throttle = 3'd0;
+    cfg_aud_mode     = aud_mode_e'(status[2:1]);
+end
+`endif
+
+wire cfg_pci_div3 = status[7] | (cfg_cpu_freq >= 3'd2);
+
+cpu_pll_reconfig #(
+    .DEFAULT_FREQ_CODE (CFG_DEF_FREQ_CODE)
+) u_cpu_pll_reconfig (
     .clk_50m           (CLK_50M),
     .rst               (RESET),
     .cfg_cpu_freq      (cfg_cpu_freq),
@@ -250,7 +399,7 @@ cpu_pll_reconfig u_cpu_pll_reconfig (
     .reconfig_rst      (pll_reconfig_rst)
 );
 
-wire  raw_async_rst = RESET | ~pll_sys_locked | ~pll_aud_locked | ~pll_vga_locked | pll_reconfig_rst;
+wire  raw_async_rst = RESET | ~pll_sys_locked | ~pll_aud_locked | ~pll_vga_locked | ~pll_vram_locked | pll_reconfig_rst;
 logic rst_sync_meta1_q, rst_sync_meta2_q;
 logic por_sync_meta1_q, por_sync_meta2_q;
 always_ff @(posedge clk_cpu) begin
@@ -292,6 +441,19 @@ assign soc_ddr3_rsp.ready  = ~DDRAM_BUSY;
 assign soc_ddr3_rsp.rvalid = DDRAM_DOUT_READY;
 assign soc_ddr3_rsp.rdata  = DDRAM_DOUT;
 
+`ifdef PENTIUM_VIDEO_ET6000
+assign rom_ioctl.download = ioctl_download && (ioctl_index[7:0] == 8'h00);
+assign rom_ioctl.index    = ioctl_index[7:0];
+assign rom_ioctl.wr       = ioctl_wr && (ioctl_index[7:0] == 8'h00);
+assign rom_ioctl.addr     = ioctl_addr[24:0];
+assign rom_ioctl.dout     = ioctl_dout;
+
+assign aud_ioctl_rom.download  = 1'b0;
+assign aud_ioctl_rom.wr        = 1'b0;
+assign aud_ioctl_rom.byte_addr = 20'd0;
+assign aud_ioctl_rom.wdata     = 16'd0;
+assign aud_ioctl_rom.wide_16   = 1'b1;
+`else
 assign rom_ioctl.download = ioctl_download && ((ioctl_index[7:0] == 8'h00) || (ioctl_index[7:0] == 8'h40));
 assign rom_ioctl.index    = ioctl_index[7:0];
 assign rom_ioctl.wr       = ioctl_wr && ((ioctl_index[7:0] == 8'h00) || (ioctl_index[7:0] == 8'h40));
@@ -303,11 +465,13 @@ assign aud_ioctl_rom.wr        = ioctl_wr && (ioctl_index[7:0] == 8'h80);
 assign aud_ioctl_rom.byte_addr = ioctl_addr[19:0];
 assign aud_ioctl_rom.wdata     = ioctl_dout;
 assign aud_ioctl_rom.wide_16   = 1'b1;
+`endif
 
 pentium_pc_top #(
-    .L2_SIZE_KB   (256),
-    .ENABLE_AWE32 (CFG_ENABLE_AWE32),
-    .ENABLE_GUS   (CFG_ENABLE_GUS)
+    .L2_SIZE_KB    (256),
+    .ENABLE_AWE32  (CFG_ENABLE_AWE32),
+    .ENABLE_GUS    (CFG_ENABLE_GUS),
+    .ENABLE_ET6000 (CFG_ENABLE_ET6000)
 ) u_pentium_pc (
     .clk_cpu       (clk_cpu),
     .clk_aud       (clk_aud),
@@ -317,12 +481,12 @@ pentium_pc_top #(
     .pc_rst        (pc_rst),
     .por_rst       (por_rst),
     .cfg_cpu_freq     (cfg_cpu_freq),
-    .cfg_cpu_throttle (3'd0),
+    .cfg_cpu_throttle (cfg_cpu_throttle),
     .cfg_pci_div3     (cfg_pci_div3),
     .cfg_vga_a0000_wc (status[15]),
     .cfg_id_440fx     (~status[3]),
     .cfg_ram_sz    (status[6:4]),
-    .aud_mode      (aud_mode_e'(status[2:1])),
+    .aud_mode      (cfg_aud_mode),
     .hps_rtc       (hps_rtc),
 
     .ddr3_req      (soc_ddr3_req),
@@ -385,7 +549,9 @@ pentium_pc_top #(
 
 assign SDRAM_DQ = sdram_dq_oe ? sdram_dq_o : 16'hZZZZ;
 
-`ifdef PENTIUM_SOUND_GUS
+`ifdef PENTIUM_VIDEO_ET6000
+wire aud_card_off = status[1];
+`elsif PENTIUM_SOUND_GUS
 wire aud_card_off = (status[2:1] == 2'd3);
 `else
 wire aud_card_off = (status[2:1] >= 2'd2);

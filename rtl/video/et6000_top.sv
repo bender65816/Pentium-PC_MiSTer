@@ -286,7 +286,7 @@ module et6000_top
                               rom_en_q && (rombase_q != 16'd0) &&
                               (pci_m2t.addr[31:16] == rombase_q);
     wire pci_c0000_rom_hit  = pci_m2t.valid && (pci_m2t.space == PCI_MEM) && !pci_m2t.we &&
-                              opt_vgaen_q && sr07_rom_en &&
+                              pci_mem_en_q && opt_vgaen_q && sr07_rom_en &&
                               (pci_m2t.addr[31:15] == 17'h0_0018); // 0x000C_0000..0x000C_7FFF
     wire pci_rom_hit        = pci_rom_bar_hit || pci_c0000_rom_hit;
 
@@ -343,8 +343,8 @@ module et6000_top
                               (isa_req.ior || isa_req.iow) &&
                               is_vga_io_addr(isa_req.addr[15:0], vga_io_color_sel);
 
-    wire isa_c0000_rom_hit  = opt_vgaen_q && sr07_rom_en && !isa_req.aen && isa_req.memr &&
-                              (isa_req.addr[23:15] == 9'h018);
+    wire isa_c0000_rom_hit  = pci_mem_en_q && opt_vgaen_q && sr07_rom_en && !isa_req.aen &&
+                              isa_req.memr && (isa_req.addr[23:15] == 9'h018);
     wire isa_leg_mmu_hit    = !isa_c0000_rom_hit && opt_vgaen_q && vmem_ram_en &&
                               !isa_req.aen && (isa_req.memr || isa_req.memw) &&
                               addr_in_legacy_mmu({8'd0, isa_req.addr[23:15]});

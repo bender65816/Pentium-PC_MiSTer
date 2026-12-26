@@ -152,7 +152,12 @@ module tb_pentium_full_wrap
     output logic [7:0]  dbg_drb5,
     output logic        dbg_vs_raw,
     input  logic [22:0] dbg_vram_baddr,
-    output logic [31:0] dbg_vram_rdata
+    output logic [31:0] dbg_vram_rdata,
+    output logic        dbg_et6k_pci_io_en,
+    output logic        dbg_et6k_pci_mem_en,
+    output logic        dbg_et6k_lfb_en,
+    output logic [7:0]  dbg_et6k_bar0_hi,
+    output logic [7:0]  dbg_et6k_bar1_hi
 );
 
     ddr3_req_t        soc_ddr3_req;
@@ -457,11 +462,21 @@ module tb_pentium_full_wrap
             assign dbg_vram_rdata = {vram_mem[{dbg_vram_baddr[22:2], 1'b1}],
                                      vram_mem[{dbg_vram_baddr[22:2], 1'b0}]};
             assign dbg_vs_raw     = u_soc.gen_et6000.u_et6000.u_scanout.vga_vs_int_q;
+            assign dbg_et6k_pci_io_en  = u_soc.gen_et6000.u_et6000.pci_io_en_q;
+            assign dbg_et6k_pci_mem_en = u_soc.gen_et6000.u_et6000.pci_mem_en_q;
+            assign dbg_et6k_lfb_en     = u_soc.gen_et6000.u_et6000.et6k_fast_cfg.lfb_en;
+            assign dbg_et6k_bar0_hi    = u_soc.gen_et6000.u_et6000.bar0_hi_q;
+            assign dbg_et6k_bar1_hi    = u_soc.gen_et6000.u_et6000.bar1_hi_q;
         end else begin : gen_no_et6k_sdram
             wire _unused_dbg_baddr = &{1'b0, dbg_vram_baddr};
             assign sdram_dq_model  = 16'd0;
             assign dbg_vram_rdata  = 32'd0;
             assign dbg_vs_raw      = u_soc.u_matrox.u_scanout.vga_vs_int_q;
+            assign dbg_et6k_pci_io_en  = 1'b0;
+            assign dbg_et6k_pci_mem_en = 1'b0;
+            assign dbg_et6k_lfb_en     = 1'b0;
+            assign dbg_et6k_bar0_hi    = 8'h00;
+            assign dbg_et6k_bar1_hi    = 8'h00;
         end
     endgenerate
 

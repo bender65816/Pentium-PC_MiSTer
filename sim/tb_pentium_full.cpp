@@ -1132,8 +1132,15 @@ int main(int argc, char** argv) {
         if (!sim.optrom_banner_txt.empty()) {
             std::printf("    [ET6000 OPTROM BANNER]\n%s", sim.optrom_banner_txt.c_str());
         }
-        sim.check(slog.find("100c:3208") != std::string::npos && sim.saw_vga_optrom,
-                  "A1: PCI Bus 0 enumerated Tseng Labs ET6000 (100C:3208) & executed baked 32 KB retail VBE 2.0 BIOS");
+        std::printf("    [ET6000 PCI] io_en=%u mem_en=%u lfb_en=%u BAR0=0x%02X000008 BAR1=0x00%02X01\n",
+                    unsigned(sim.dut.dbg_et6k_pci_io_en),
+                    unsigned(sim.dut.dbg_et6k_pci_mem_en),
+                    unsigned(sim.dut.dbg_et6k_lfb_en),
+                    unsigned(sim.dut.dbg_et6k_bar0_hi),
+                    unsigned(sim.dut.dbg_et6k_bar1_hi));
+        sim.check(slog.find("100c:3208") != std::string::npos && sim.saw_vga_optrom &&
+                  sim.dut.dbg_et6k_pci_io_en && sim.dut.dbg_et6k_pci_mem_en && sim.dut.dbg_et6k_lfb_en,
+                  "A1: PCI Bus 0 enumerated Tseng Labs ET6000 (100C:3208, IO_EN|MEM_EN|LFB_EN=1) & executed baked 32 KB retail VBE 2.0 BIOS");
         sim.check(sim.optrom_banner_txt.find("4.00 MB") != std::string::npos,
                   "A1: Baked retail ET6000 PCI BIOS detected 4.00 MB MDRAM display memory with 0 external boot1.rom");
         sim.check(slog.find("10ec:8029") == std::string::npos,
@@ -1459,13 +1466,20 @@ int main(int argc, char** argv) {
         if (!sim.optrom_banner_txt.empty()) {
             std::printf("    [AWARD ET6000 OPTROM BANNER]\n%s", sim.optrom_banner_txt.c_str());
         }
+        std::printf("    [AWARD ET6000 PCI] io_en=%u mem_en=%u lfb_en=%u BAR0=0x%02X000008 BAR1=0x00%02X01\n",
+                    unsigned(sim.dut.dbg_et6k_pci_io_en),
+                    unsigned(sim.dut.dbg_et6k_pci_mem_en),
+                    unsigned(sim.dut.dbg_et6k_lfb_en),
+                    unsigned(sim.dut.dbg_et6k_bar0_hi),
+                    unsigned(sim.dut.dbg_et6k_bar1_hi));
 #endif
 
         sim.check(sim.saw_pam_unlock,
                   "B: Award 4.51PG unlocked 430TX PAM shadow RAM & decompressed LZH BIOS");
 #ifdef PENTIUM_VIDEO_ET6000
-        sim.check(sim.saw_vga_optrom && sim.optrom_banner_txt.find("4.00 MB") != std::string::npos,
-                  "B: Award 4.51PG initialized baked 32 KB retail ET6000 VBE 2.0 Option ROM ('4.00 MB', 0 external boot1.rom)");
+        sim.check(sim.saw_vga_optrom && sim.optrom_banner_txt.find("4.00 MB") != std::string::npos &&
+                  sim.dut.dbg_et6k_pci_io_en && sim.dut.dbg_et6k_pci_mem_en && sim.dut.dbg_et6k_lfb_en,
+                  "B: Award 4.51PG initialized baked 32 KB retail ET6000 VBE 2.0 Option ROM ('4.00 MB', IO_EN|MEM_EN|LFB_EN=1)");
 #else
         sim.check(sim.saw_vga_optrom,
                   "B: Award 4.51PG initialized retail Matrox MGA-2064W VBE 2.0 Option ROM");

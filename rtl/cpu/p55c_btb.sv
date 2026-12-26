@@ -18,6 +18,7 @@ module p55c_btb #(
     input  logic [$clog2(ENTRIES/2)-1:0] inv_one_idx,
     input  logic                 inv_dma_en,
     input  logic [$clog2(ENTRIES/2)-1:0] inv_dma_base_idx,
+    output logic                 dma_busy,
 
     // F1 lookup
     input  logic        lookup_en,
@@ -91,9 +92,11 @@ module p55c_btb #(
     logic [1:0]          epoch_q;
     logic                sweeping_q;
     logic [IDX_BITS-1:0] sweep_idx_q;
-    logic [1:0]          dma_inv_cnt_q;
+    logic [2:0]          dma_inv_cnt_q;
     logic [IDX_BITS-1:0] dma_inv_idx_q;
     logic                repl_rr_q;
+
+    assign dma_busy = (dma_inv_cnt_q != 3'd0);
 
     // Stage U1 (Cycle T+1): decode branch geometry & launch synchronous dir_ram M10K read.
     wire [4:0]          u1_end5_c    = {1'b0, upd_pc[3:0]} + {1'b0, upd_len4};
@@ -180,7 +183,7 @@ module p55c_btb #(
         end
     end
 
-    wire                clr_both_c    = sweeping_q || inv_one_en || (dma_inv_cnt_q != 2'd0);
+    wire                clr_both_c    = sweeping_q || inv_one_en || (dma_inv_cnt_q != 3'd0);
     wire [IDX_BITS-1:0] clr_idx_c     = sweeping_q ? sweep_idx_q :
                                         inv_one_en ? inv_one_idx : dma_inv_idx_q;
     wire [71:0]         u2_wdata_c    = {u2_end4_q, epoch_q, upd_bht_c, u2_is_tail_q, u2_cs_d_q,
@@ -240,7 +243,7 @@ module p55c_btb #(
             epoch_q        <= 2'd1;
             sweeping_q     <= 1'b1;
             sweep_idx_q    <= '0;
-            dma_inv_cnt_q  <= 2'd0;
+            dma_inv_cnt_q  <= 3'd0;
             dma_inv_idx_q  <= '0;
             repl_rr_q      <= 1'b0;
             spec_ras_tos_q <= 4'd0;
@@ -279,12 +282,14 @@ module p55c_btb #(
         end else begin
             ras_wr_en_q <= 1'b0;
 
-            if (inv_dma_en) begin
-                dma_inv_cnt_q <= 2'd3;
-                dma_inv_idx_q <= inv_dma_base_idx;
-            end else if (!sweeping_q && !inv_one_en && (dma_inv_cnt_q != 2'd0)) begin
-                dma_inv_cnt_q <= dma_inv_cnt_q - 2'd1;
-                dma_inv_idx_q <= dma_inv_idx_q + IDX_BITS'(1);
+            if (sweeping_q || flush_all) begin
+                dma_inv_cnt_q <= 3'd0;
+            end else if (inv_dma_en) begin
+                dma_inv_cnt_q <= BIG_BTB ? 3'd6 : 3'd3;
+                dma_inv_idx_q <= BIG_BTB ? {1'b0, inv_dma_base_idx[IDX_BITS-2:0]} : inv_dma_base_idx;
+            end else if (!inv_one_en && (dma_inv_cnt_q != 3'd0)) begin
+                dma_inv_cnt_q <= dma_inv_cnt_q - 3'd1;
+                dma_inv_idx_q <= dma_inv_idx_q + ((BIG_BTB && (dma_inv_cnt_q == 3'd4)) ? IDX_BITS'(254) : IDX_BITS'(1));
             end
 
             // Architectural + speculative RAS management (survives targeted set invalidations).

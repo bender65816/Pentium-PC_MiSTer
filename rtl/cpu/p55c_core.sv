@@ -89,6 +89,7 @@ module p55c_core
     logic        init_prev_n_q;
     logic        intr_in_q;
     logic        smc_flush_q;
+    logic        wb_smc_trig;
     logic        wb_smc_wait_q;
     logic        wb_in_uops_q;
 
@@ -173,8 +174,11 @@ module p55c_core
 
     logic        btb_stale_flush, btb_stale_flush_q;
     logic [BTB_IDX_W-1:0] btb_stale_idx_q;
+    logic        dma_snoop_act_q;
     logic        dma_btb_flush_q;
     logic [BTB_IDX_W-1:0] dma_btb_idx_q;
+    logic        btb_dma_busy;
+    snoop_rsp_t  l1d_snoop_rsp;
     logic        f1_seq_fall_q;
     logic        btb_f2_hold;
     logic [BTB_IDX_W-1:0] f2b_btb_idx_q, f2_pkt_btb_idx_q, iq_pred_btb_idx_q;
@@ -250,14 +254,18 @@ module p55c_core
         if (hard_rst) begin
             btb_stale_flush_q <= 1'b0;
             btb_upd_valid_q   <= 1'b0;
+            dma_snoop_act_q   <= 1'b0;
             dma_btb_flush_q   <= 1'b0;
         end else begin
             btb_stale_flush_q <= btb_stale_flush;
             btb_upd_valid_q   <= btb_upd_valid;
-            dma_btb_flush_q   <= snoop_req.valid && snoop_req.inv;
+            dma_snoop_act_q   <= snoop_req.valid;
+            dma_btb_flush_q   <= snoop_req.valid && snoop_req.inv && !dma_snoop_act_q;
         end
         btb_stale_idx_q   <= wb_stale_tail13_c[4 +: BTB_IDX_W];
-        dma_btb_idx_q     <= {snoop_req.addr[5 +: (BTB_IDX_W - 1)], 1'b0};
+        if (snoop_req.valid && !dma_snoop_act_q) begin
+            dma_btb_idx_q <= {snoop_req.addr[5 +: (BTB_IDX_W - 1)], 1'b0};
+        end
         btb_upd_pc_q      <= btb_upd_pc;
         btb_upd_cs_d_q    <= default_32;
         btb_upd_target_q  <= btb_upd_target;
@@ -272,11 +280,12 @@ module p55c_core
     ) u_btb (
         .clk_cpu          (clk_cpu),
         .rst              (hard_rst),
-        .flush_all        (tlb_flush_all || invlpg_pulse || l1i_inv_all || smc_flush_q || btb_cs_flush_q),
+        .flush_all        (tlb_flush_all || invlpg_pulse || l1i_inv_all || smc_flush_q || wb_smc_trig || btb_cs_flush_q),
         .inv_one_en       (dec_btb_recover || btb_stale_flush_q),
         .inv_one_idx      (dec_btb_recover ? iq_pred_btb_idx_q : btb_stale_idx_q),
         .inv_dma_en       (dma_btb_flush_q),
         .inv_dma_base_idx (dma_btb_idx_q),
+        .dma_busy         (btb_dma_busy),
         .lookup_en        (btb_lookup_en),
         .f2_hold          (btb_f2_hold),
         .lookup_pc        (btb_lookup_pc),
@@ -436,8 +445,13 @@ module p55c_core
         .host_req         (host_req),
         .host_rsp         (host_rsp),
         .snoop_req        (snoop_req),
-        .snoop_rsp        (snoop_rsp)
+        .snoop_rsp        (l1d_snoop_rsp)
     );
+
+    always_comb begin
+        snoop_rsp       = l1d_snoop_rsp;
+        snoop_rsp.ready = l1d_snoop_rsp.ready && !dma_btb_flush_q && !btb_dma_busy;
+    end
 
     // =========================================================================
     // Stage F1 -> F2A (ITLB + BTB Resolve & L1I Launch) -> F2B (L1I Tag Match) -> f2_pkt_q
@@ -500,7 +514,7 @@ module p55c_core
                                  f2_itlb_hit_ok && !l1i_f1_busy;
     wire        f2a_go_pf_c    = f2a_val_q && !f2a_gp_act_c && !f2b_val_q && f2_pkt_free &&
                                  f2_itlb_hit && f2_itlb_perm_fault;
-    wire        f2a_go_ptw_c   = f2a_val_q && !f2a_gp_act_c && !f2b_val_q && !f2_itlb_hit &&
+    wire        f2a_go_ptw_c   = f2a_val_q && !f2a_gp_act_c && !f2b_val_q && f2_pkt_free && !f2_itlb_hit &&
                                  (DOS_ULTIMATE ? 1'b1 : (!ptw_busy && !m1_needs_ptw));
     wire        f2a_go_gp_c    = f2a_val_q && f2a_gp_act_c && !f2b_val_q && f2_pkt_free;
     assign      btb_f2_hold    = f2a_val_q && !f2a_go_f2b_c && !f2a_go_pf_c && !f2a_go_ptw_c && !f2a_go_gp_c;
@@ -4519,7 +4533,7 @@ module p55c_core
     assign wb_any_async_c = init_pend_q ||
                             (!in_smm_q && !ss_shadow_q && (smi_pend_q || tf_trap_pend_q || (nmi_pend_q && !nmi_masked_q))) ||
                             (intr_in_q && eflags_if_fast_q && !int_shadow_q);
-    wire wb_smc_trig = (smc_flush_q || (smc_hit_pulse && !in_exc_deliv_q)) && !wb_in_uops_q;
+    assign wb_smc_trig = (smc_flush_q || (smc_hit_pulse && !in_exc_deliv_q)) && !wb_in_uops_q;
     assign wb_async_pend = !urom_active_q && !fstr_active_q && wb_any_async_c;
 
     // 1-M10K (128 x 32-bit = 4,096 4KB pages) inclusive L1I code-residence bitmap filter.

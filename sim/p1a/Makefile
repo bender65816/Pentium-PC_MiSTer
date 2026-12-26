@@ -9,8 +9,9 @@ LD        ?= ld
 OBJCOPY   ?= objcopy
 CXX       ?= g++
 
-ROOT := ../..
-OBJ  := obj_dir
+ROOT    := ../..
+OBJ     := obj_dir
+OBJ_DOS := obj_dir_dos
 
 RTL_SRCS := \
 	$(ROOT)/rtl/pkg/ddr3_map_pkg.sv \
@@ -36,7 +37,7 @@ VFLAGS := --cc --exe --build -j 0 -O3 -Wall \
 	$(VFLAGS_EXTRA) \
 	--top-module tb_p55c_int
 
-.PHONY: all test rom clean
+.PHONY: all test test-std test-dos rom clean
 
 all: test
 
@@ -52,10 +53,18 @@ test_p55c.bin: test_p55c.elf
 	$(OBJCOPY) -O binary $< $@
 
 $(OBJ)/Vtb_p55c_int: $(RTL_SRCS) tb_p55c_int.cpp
-	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) tb_p55c_int.cpp
+	$(VERILATOR) $(VFLAGS) --Mdir $(OBJ) $(RTL_SRCS) tb_p55c_int.cpp
 
-test: $(OBJ)/Vtb_p55c_int test_p55c.bin
+$(OBJ_DOS)/Vtb_p55c_int: $(RTL_SRCS) tb_p55c_int.cpp
+	$(VERILATOR) $(VFLAGS) -GDOS_ULTIMATE=1 --Mdir $(OBJ_DOS) $(RTL_SRCS) tb_p55c_int.cpp
+
+test-std: $(OBJ)/Vtb_p55c_int test_p55c.bin
 	./$(OBJ)/Vtb_p55c_int test_p55c.bin
 
+test-dos: $(OBJ_DOS)/Vtb_p55c_int test_p55c.bin
+	./$(OBJ_DOS)/Vtb_p55c_int test_p55c.bin
+
+test: test-std test-dos
+
 clean:
-	rm -rf $(OBJ) test_p55c.o test_p55c.elf test_p55c.bin
+	rm -rf $(OBJ) $(OBJ_DOS) test_p55c.o test_p55c.elf test_p55c.bin

@@ -1397,12 +1397,248 @@ test10_start:
     jne fail_t10
 
     PASS 10
-    /* Signal all tests complete! */
-    PASS 0xFFFF
-1:  jmp 1b
+    jmp test11_start
 
 fail_t10:
     FAIL 0x000A
+
+    /* ------------------------------------------------------------------------
+     * Test 11: Demand-Paged F2A ITLB Walk vs Unconsumed f2_pkt_q, Single-Uop
+     *          SMC BTB Flush, and VA[12] != PA[12] BTB DMA Snoop Invalidation
+     * ------------------------------------------------------------------------ */
+test11_start:
+    POST 0x0B
+
+    /* (a) Unconsumed 16B f2_pkt_q (iq_cnt > 10) at 0x0041_0FF0..0FFF ending in RET
+     *     immediately before not-present (PTE.P=0) page 0x0041_1000:
+     *     F2A must stall on !f2_pkt_free rather than clobbering f2_pkt_q with #PF. */
+    movl $0x000C0007, 0x0002A040    /* PT1[0x10]: VA 0x0041_0000 -> PA 0x000C_0000 */
+    movl $0x000C1007, 0x0002A044    /* PT1[0x11]: VA 0x0041_1000 -> PA 0x000C_1000 (warm-up) */
+
+    movl $0x000C0000, %edi
+    movl $0x90909090, %eax
+    movl $1024, %ecx
+    cld
+    rep stosl
+    movb $0xC3, 0x000C1000
+
+    movb $0xF7, 0x000C0FD8          /* divl %ecx (36-cycle EX stall fills IQ > 10 bytes) */
+    movb $0xF1, 0x000C0FD9
+    movb $0x31, 0x000C0FDA          /* xorl %edx, %edx */
+    movb $0xD2, 0x000C0FDB
+    movb $0xF7, 0x000C0FDC          /* divl %ecx */
+    movb $0xF1, 0x000C0FDD
+    movb $0xBB, 0x000C0FF0          /* movl $0xCAFEBEEF, %ebx */
+    movl $0xCAFEBEEF, 0x000C0FF1
+    movb $0xC3, 0x000C0FFF          /* ret at last byte of present page */
+
+    movl $0x00028000, %eax
+    movl %eax, %cr3
+    movl %cr0, %eax
+    orl  $0x80000000, %eax
+    movl %eax, %cr0
+    jmp  1f
+1:
+    /* Warm L1I on PA 0x000C_0FD0..0FFF */
+    xorl %edx, %edx
+    movl $100, %eax
+    movl $3, %ecx
+    movl $0x00410FD0, %esi
+    call *%esi
+
+    /* Unmap VA 0x0041_1000 (PTE.P=0) and flush its ITLB entry */
+    movl $0x00000000, 0x0002A044
+    invlpg 0x00411000
+
+    movl $0, exc_seen_vec
+    movl $0x0002A044, pf_fix_pte_addr
+    movl $0x000C1007, pf_fix_pte_val
+    xorl %ebx, %ebx
+    xorl %edx, %edx
+    movl $100, %eax
+    movl $3, %ecx
+    movl $0x00410FD0, %esi
+    call *%esi
+
+    movl $0, pf_fix_pte_addr
+    cmpl $0, exc_seen_vec
+    jne  fail_t11
+    cmpl $0xCAFEBEEF, %ebx
+    jne  fail_t11
+
+    /* (b) Single-uop SMC store flushing stale BTB entry (JMP rel8 -> LOOP rel8 with ECX=1) */
+    movl $0x000C2800, %edi
+    movl $0x90909090, %eax
+    movl $32, %ecx
+    rep stosl
+    movw $0x20EB, 0x000C2800        /* jmp +0x20 -> 0x000C2822 */
+    movb $0xBB,   0x000C2802        /* fallthrough: movl $0x11B0600D, %ebx; ret */
+    movl $0x11B0600D, 0x000C2803
+    movb $0xC3,   0x000C2807
+    movb $0xBB,   0x000C2822        /* jump target: movl $0xBAD011B0, %ebx; ret */
+    movl $0xBAD011B0, 0x000C2823
+    movb $0xC3,   0x000C2827
+
+    call 0x000C2800
+    cmpl $0xBAD011B0, %ebx
+    jne  fail_t11
+    call 0x000C2800
+    cmpl $0xBAD011B0, %ebx
+    jne  fail_t11
+
+    movw $0x20E2, 0x000C2800        /* single-uop store: loop +0x20 */
+    movl $1, %ecx                   /* ECX=1 -> decrements to 0, branch not taken */
+    xorl %ebx, %ebx
+    call 0x000C2800
+    testl %ecx, %ecx
+    jnz  fail_t11
+    cmpl $0x11B0600D, %ebx
+    jne  fail_t11
+
+    /* (c) VA[12] != PA[12] BTB DMA write invalidation (single line, back-to-back 2-line burst,
+     *     and 7'h7F page-end 16B-straddling tail entry):
+     *     Map VA 0x0041_3000 (VA[12]=1) -> PA 0x000C_4000 (PA[12]=0) and
+     *     VA 0x0041_4000 (VA[12]=0) -> PA 0x000C_6000 (PA[12]=0). */
+    movl $0x000C4007, 0x0002A04C
+    movl $0x000C6007, 0x0002A050
+    invlpg 0x00413000
+    invlpg 0x00414000
+
+    movl $0x000C4000, %edi
+    movl $0x90909090, %eax
+    movl $1024, %ecx
+    rep stosl
+    movl $0x000C6000, %edi
+    movl $64, %ecx
+    rep stosl
+
+    /* Stub 1 at VA 0x0041_3100 (PA 0x000C_4100) */
+    movl $0x909020EB, 0x000C4100    /* jmp +0x20 -> 0x0041_3122 */
+    movb $0xBB,       0x000C4104
+    movl $0x600DC101, 0x000C4105
+    movb $0xC3,       0x000C4109
+    movb $0xBB,       0x000C4122
+    movl $0xBAC1DEAD, 0x000C4123
+    movb $0xC3,       0x000C4127
+
+    /* Stubs 2A & 2B at VA 0x0041_3200 & 0x0041_3220 (PA 0x000C_4200 & 0x000C_4220) */
+    movl $0x909010EB, 0x000C4200    /* jmp +0x10 -> 0x0041_3212 */
+    movb $0xBB,       0x000C4204
+    movl $0x600DC102, 0x000C4205
+    movb $0xC3,       0x000C4209
+    movb $0xBB,       0x000C4212
+    movl $0xBAC2DEAD, 0x000C4213
+    movb $0xC3,       0x000C4217
+
+    movl $0x909010EB, 0x000C4220    /* jmp +0x10 -> 0x0041_3232 */
+    movb $0xBB,       0x000C4224
+    movl $0x600DC103, 0x000C4225
+    movb $0xC3,       0x000C4229
+    movb $0xBB,       0x000C4232
+    movl $0xBAC3DEAD, 0x000C4233
+    movb $0xC3,       0x000C4237
+
+    /* Stub 3 straddling VA 0x0041_3FFF..0x0041_4000 (PA 0x000C_4FFF + PA 0x000C_6000) */
+    movb $0xEB,       0x000C4FFF    /* 2B jmp +0x20 straddling into 0x0041_4000 -> 0x0041_4021 */
+    movb $0x20,       0x000C6000
+    movb $0xBB,       0x000C6001
+    movl $0x600DC104, 0x000C6002
+    movb $0xC3,       0x000C6006
+    movb $0xBB,       0x000C6021
+    movl $0xBAC4DEAD, 0x000C6022
+    movb $0xC3,       0x000C6026
+
+    /* Commit dirty setup lines to backing RAM before warming L1I + BTB */
+    wbinvd
+
+    call 0x00413100
+    call 0x00413100
+    cmpl $0xBAC1DEAD, %ebx
+    jne  fail_t11
+
+    call 0x00413200
+    call 0x00413200
+    cmpl $0xBAC2DEAD, %ebx
+    jne  fail_t11
+
+    call 0x00413220
+    call 0x00413220
+    cmpl $0xBAC3DEAD, %ebx
+    jne  fail_t11
+
+    call 0x00413FF0
+    call 0x00413FF0
+    cmpl $0xBAC4DEAD, %ebx
+    jne  fail_t11
+
+    /* DMA write 1: PA 0x000C_4100 <- E2 20 90 90 (loop +0x20) */
+    movl $0x000C4100, %eax
+    outl %eax, $0xE4
+    movl $0x909020E2, %eax
+    outl %eax, $0xE6
+    movl $3, %eax
+    outl %eax, $0xE0
+1:  inl  $0xE0, %eax
+    testl $0x100, %eax
+    jnz  1b
+
+    /* DMA write 2: back-to-back 2-line burst on PA 0x000C_4200 & 0x000C_4220 <- E2 10 90 90 */
+    movl $0x000C4200, %eax
+    outl %eax, $0xE4
+    movl $0x909010E2, %eax
+    outl %eax, $0xE6
+    movl $7, %eax
+    outl %eax, $0xE0
+2:  inl  $0xE0, %eax
+    testl $0x100, %eax
+    jnz  2b
+
+    /* DMA write 3: PA 0x000C_4FFC <- 90 90 90 E2 (patches straddling 0x0041_3FFF to loop +0x20) */
+    movl $0x000C4FFC, %eax
+    outl %eax, $0xE4
+    movl $0xE2909090, %eax
+    outl %eax, $0xE6
+    movl $3, %eax
+    outl %eax, $0xE0
+3:  inl  $0xE0, %eax
+    testl $0x100, %eax
+    jnz  3b
+
+    movl $1, %ecx
+    xorl %ebx, %ebx
+    call 0x00413100
+    cmpl $0x600DC101, %ebx
+    jne  fail_t11
+
+    movl $1, %ecx
+    xorl %ebx, %ebx
+    call 0x00413200
+    cmpl $0x600DC102, %ebx
+    jne  fail_t11
+
+    movl $1, %ecx
+    xorl %ebx, %ebx
+    call 0x00413220
+    cmpl $0x600DC103, %ebx
+    jne  fail_t11
+
+    movl $1, %ecx
+    xorl %ebx, %ebx
+    call 0x00413FF0
+    cmpl $0x600DC104, %ebx
+    jne  fail_t11
+
+    movl %cr0, %eax
+    andl $0x7FFFFFFF, %eax
+    movl %eax, %cr0
+
+    PASS 11
+    /* Signal all tests complete! */
+    PASS 0xFFFF
+4:  jmp 4b
+
+fail_t11:
+    FAIL 0x000B
 
 /* ============================================================================
  * Protected-Mode Setup Helpers, GDT, IDT & Exception/IRQ Handlers

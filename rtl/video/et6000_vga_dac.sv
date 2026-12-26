@@ -1270,7 +1270,7 @@ module et6000_vga_dac
         scan_cfg_c.vga_wrap_mode = (is_svga || (cr33_q[3:0] != 4'd0) ||
                                     (wr_bank_o != 6'd0) || (rd_bank_o != 6'd0))
                                    ? 2'b00
-                                   : ((vm_is_chain4 || vm_is_text_oe) ? 2'b11 : 2'b01);
+                                   : ((vm_is_chain4 || (vm_is_text_oe && (scan_cfg_c.scan_fmt == ET6K_SCAN_TEXT))) ? 2'b11 : 2'b01);
         scan_cfg_c.double_horiz  = (scan_cfg_c.scan_fmt == ET6K_SCAN_VGA256);
         scan_cfg_c.double_scan   = cr09_q[7];
         scan_cfg_c.interlace_en  = cr35_q[7];

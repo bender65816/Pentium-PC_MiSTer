@@ -818,6 +818,27 @@ module et6000_top
     wire allow_fast = !unpack_busy && !vbe_pend_q && !vga_mem_valid && !uncached_mem_req &&
                       !acl_busy && (rd_owner_q == HOWN_NONE);
 
+    // 1-stage registered request slice decoupling u_et6000 arbiter from u_et6000_mdram MLAB tag lookup
+    logic        hm_valid_q, hm_we_q, hm_bypass_q;
+    logic [22:3] hm_qw_addr_q;
+    logic [63:0] hm_wdata_q;
+    logic [7:0]  hm_be_q;
+
+    logic           hm_req_valid, hm_req_we, hm_req_bypass;
+    logic [22:3]    hm_req_qw_addr;
+    logic [63:0]    hm_req_wdata;
+    logic [7:0]     hm_req_be;
+    host_rd_owner_e hm_req_owner;
+
+    wire hm_can_load = !hm_valid_q || host_mem_ready;
+
+    assign host_mem_valid     = hm_valid_q;
+    assign host_mem_we        = hm_we_q;
+    assign host_mem_bypass_wc = hm_bypass_q;
+    assign host_mem_qw_addr   = hm_qw_addr_q;
+    assign host_mem_wdata     = hm_wdata_q;
+    assign host_mem_be        = hm_be_q;
+
     always_comb begin
         rom_mem_ready  = 1'b0;
         rom_mem_rvalid = (rd_owner_q == HOWN_ROM) && host_mem_rvalid;
@@ -831,42 +852,68 @@ module et6000_top
         vram_fast_rsp.rvalid = (rd_owner_q == HOWN_FAST) && host_mem_rvalid;
         vram_fast_rsp.rdata  = host_mem_rdata;
 
+        hm_req_valid   = 1'b0;
+        hm_req_we      = 1'b0;
+        hm_req_bypass  = 1'b0;
+        hm_req_qw_addr = 20'd0;
+        hm_req_wdata   = 64'd0;
+        hm_req_be      = 8'h00;
+        hm_req_owner   = HOWN_NONE;
+
         if (unpack_busy) begin
-            host_mem_valid     = rom_mem_valid && !rd_busy_other_for_rom;
-            host_mem_we        = rom_mem_we;
-            host_mem_bypass_wc = 1'b1;
-            host_mem_qw_addr   = rom_mem_qw_addr;
-            host_mem_wdata     = rom_mem_wdata;
-            host_mem_be        = rom_mem_be;
-            rom_mem_ready      = host_mem_ready && !rd_busy_other_for_rom;
+            hm_req_valid   = rom_mem_valid && !rd_busy_other_for_rom;
+            hm_req_we      = rom_mem_we;
+            hm_req_bypass  = 1'b1;
+            hm_req_qw_addr = rom_mem_qw_addr;
+            hm_req_wdata   = rom_mem_wdata;
+            hm_req_be      = rom_mem_be;
+            hm_req_owner   = HOWN_ROM;
+            rom_mem_ready  = hm_can_load && !rd_busy_other_for_rom;
         end else if (vga_mem_valid) begin
-            host_mem_valid     = !rd_busy_other_for_vga && (rd_owner_q == HOWN_NONE || vga_mem_we);
-            host_mem_we        = vga_mem_we;
-            host_mem_bypass_wc = vga_mem_bypass_wc;
-            host_mem_qw_addr   = vga_mem_qw_addr;
-            host_mem_wdata     = vga_mem_wdata;
-            host_mem_be        = vga_mem_be;
-            vga_mem_ready      = host_mem_ready && !rd_busy_other_for_vga &&
-                                 (rd_owner_q == HOWN_NONE || vga_mem_we);
+            hm_req_valid   = !rd_busy_other_for_vga && (rd_owner_q == HOWN_NONE || vga_mem_we);
+            hm_req_we      = vga_mem_we;
+            hm_req_bypass  = vga_mem_bypass_wc;
+            hm_req_qw_addr = vga_mem_qw_addr;
+            hm_req_wdata   = vga_mem_wdata;
+            hm_req_be      = vga_mem_be;
+            hm_req_owner   = HOWN_VGA;
+            vga_mem_ready  = hm_can_load && !rd_busy_other_for_vga &&
+                             (rd_owner_q == HOWN_NONE || vga_mem_we);
         end else begin
-            host_mem_valid     = vram_fast_req.valid && allow_fast;
-            host_mem_we        = vram_fast_req.we;
-            host_mem_bypass_wc = 1'b0;
-            host_mem_qw_addr   = {1'b0, vram_fast_req.qw_addr};
-            host_mem_wdata     = vram_fast_req.wdata;
-            host_mem_be        = vram_fast_req.be;
-            vram_fast_rsp.ready= host_mem_ready && allow_fast;
+            hm_req_valid        = vram_fast_req.valid && allow_fast;
+            hm_req_we           = vram_fast_req.we;
+            hm_req_bypass       = 1'b0;
+            hm_req_qw_addr      = {1'b0, vram_fast_req.qw_addr};
+            hm_req_wdata        = vram_fast_req.wdata;
+            hm_req_be           = vram_fast_req.be;
+            hm_req_owner        = HOWN_FAST;
+            vram_fast_rsp.ready = hm_can_load && allow_fast;
         end
     end
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            rd_owner_q <= HOWN_NONE;
+            rd_owner_q   <= HOWN_NONE;
+            hm_valid_q   <= 1'b0;
+            hm_we_q      <= 1'b0;
+            hm_bypass_q  <= 1'b0;
+            hm_qw_addr_q <= 20'd0;
+            hm_wdata_q   <= 64'd0;
+            hm_be_q      <= 8'h00;
         end else begin
-            if (host_mem_valid && host_mem_ready && !host_mem_we) begin
-                if (unpack_busy)        rd_owner_q <= HOWN_ROM;
-                else if (vga_mem_valid) rd_owner_q <= HOWN_VGA;
-                else                    rd_owner_q <= HOWN_FAST;
+            if (hm_can_load) begin
+                hm_valid_q <= hm_req_valid;
+                if (hm_req_valid) begin
+                    hm_we_q      <= hm_req_we;
+                    hm_bypass_q  <= hm_req_bypass;
+                    hm_qw_addr_q <= hm_req_qw_addr;
+                    hm_wdata_q   <= hm_req_wdata;
+                    hm_be_q      <= hm_req_be;
+                end
+            end
+
+            if (hm_req_valid && hm_can_load && !hm_req_we) begin
+                rd_owner_q <= hm_req_owner;
             end else if (host_mem_rvalid) begin
                 rd_owner_q <= HOWN_NONE;
             end
@@ -1050,7 +1097,7 @@ module et6000_top
         .mmu_apt_o          (mmu_apt),
         .acl_busy_o         (acl_busy),
         .acl_start_flush_o  (acl_start_flush),
-        .wc_busy_i          (wc_busy),
+        .wc_busy_i          (wc_busy || hm_valid_q),
         .acl_irq_o          (acl_irq),
         .acl_mem_valid      (acl_mem_valid),
         .acl_mem_we         (acl_mem_we),

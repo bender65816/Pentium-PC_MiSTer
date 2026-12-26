@@ -168,6 +168,7 @@ module l2_cache
     logic                  mrsp_rvalid_q;
     logic [63:0]           mrsp_rdata_q;
     logic                  mrsp_ken_n_q;
+    (* preserve *) logic [63:0] hit_rd_data_q;
     (* maxfan = 64 *) logic [2:0]            beat_q;
     (* maxfan = 64 *) logic [1:0]            active_way_q;
     logic [TAG_BITS-1:0]   evict_tag_q;
@@ -487,10 +488,19 @@ module l2_cache
             end
 
             ST_HIT_RD: begin
-                cpu_rsp.rvalid = 1'b1;
-                cpu_rsp.rdata  = data_rdata_q;
-                cpu_rsp.ken_n  = 1'b0;
-                data_addr      = {active_way_q, req_set, req_qw ^ (beat_q[1:0] + 2'd1)};
+                if (DOS_ULTIMATE) begin
+                    if (beat_q != 3'd0) begin
+                        cpu_rsp.rvalid = 1'b1;
+                        cpu_rsp.rdata  = hit_rd_data_q;
+                        cpu_rsp.ken_n  = 1'b0;
+                    end
+                    data_addr = {active_way_q, req_set, req_qw ^ (beat_q[1:0] + 2'd1)};
+                end else begin
+                    cpu_rsp.rvalid = 1'b1;
+                    cpu_rsp.rdata  = data_rdata_q;
+                    cpu_rsp.ken_n  = 1'b0;
+                    data_addr      = {active_way_q, req_set, req_qw ^ (beat_q[1:0] + 2'd1)};
+                end
             end
 
             ST_HIT_WR: begin
@@ -881,8 +891,14 @@ module l2_cache
                 end
 
                 ST_HIT_RD: begin
-                    if (!req_q.burst4 || beat_q == 3'd3) state_q <= ST_IDLE;
-                    else                                 beat_q  <= beat_q + 3'd1;
+                    if (DOS_ULTIMATE) begin
+                        hit_rd_data_q <= data_rdata_q;
+                        if ((!req_q.burst4 && beat_q == 3'd1) || beat_q == 3'd4) state_q <= ST_IDLE;
+                        else                                                      beat_q  <= beat_q + 3'd1;
+                    end else begin
+                        if (!req_q.burst4 || beat_q == 3'd3) state_q <= ST_IDLE;
+                        else                                 beat_q  <= beat_q + 3'd1;
+                    end
                 end
 
                 ST_HIT_WR: begin

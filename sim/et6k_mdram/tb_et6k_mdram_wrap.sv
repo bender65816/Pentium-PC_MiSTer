@@ -71,12 +71,17 @@ module tb_et6k_mdram_wrap
 );
 
     wire clk_vram;
+    wire clk_vram_cap;
+    wire unused_vga_clk;
+    wire _unused_pll_ok = &{1'b0, unused_vga_clk};
 
     pll_vram u_pll_vram (
         .refclk   (clk_vram_ref),
         .rst      (1'b0),
         .outclk_0 (clk_vram),
         .outclk_1 (sdram_clk_out),
+        .outclk_2 (unused_vga_clk),
+        .outclk_3 (clk_vram_cap),
         .locked   (pll_locked)
     );
 
@@ -87,6 +92,7 @@ module tb_et6k_mdram_wrap
     ) u_dut (
         .clk_cpu             (clk_cpu),
         .clk_vram            (clk_vram),
+        .clk_vram_cap        (clk_vram_cap),
         .clk_vga             (clk_vga),
         .rst                 (rst),
         .init_done           (init_done),

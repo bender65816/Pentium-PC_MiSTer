@@ -17,6 +17,7 @@ module pentium_pc_top
     input  logic             clk_cpu,
     input  logic             clk_aud,
     input  logic             clk_sdram,
+    input  logic             clk_sdram_cap,
     input  logic             clk_vga,
     input  logic             rst,
     input  logic             pc_rst,
@@ -593,9 +594,12 @@ module pentium_pc_top
                 .vga_de              (vga_de_et6k)
             );
 
-            et6000_mdram_ctrl u_et6000_mdram (
+            et6000_mdram_ctrl #(
+                .REF_PERIOD_CLKS     (840)
+            ) u_et6000_mdram (
                 .clk_cpu             (clk_cpu),
                 .clk_vram            (clk_sdram),
+                .clk_vram_cap        (clk_sdram_cap),
                 .clk_vga             (clk_vga),
                 .rst                 (rst),
                 .init_done           (et6k_mdram_init_done),

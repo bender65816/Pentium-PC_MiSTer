@@ -246,6 +246,7 @@ module tb_motherboard_wrap
         .clk_cpu       (clk_cpu),
         .clk_aud       (clk_aud),
         .clk_sdram     (clk_sdram),
+        .clk_sdram_cap (clk_sdram),
         .clk_vga       (clk_vga),
         .rst           (rst),
         .pc_rst        (1'b0),

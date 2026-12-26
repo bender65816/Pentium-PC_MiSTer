@@ -2695,7 +2695,7 @@ module p55c_core
                         m1_m2_q      <= m1_out_c;
                         m1_m2_mask_q <= dst_mask16(m1_out_c.valid_ok, m1_out_c.dst_id);
                     end else if (!(m2_need_hit && (!l1d_m1_hit || m2_st_fwd_hazard))) begin
-                        m1_m2_mask_q <= dst_mask16(m1_out_c.valid_ok, m1_out_c.dst_id);
+                        m1_m2_mask_q <= a1_m1_mask_q;
                     end
                     m1_st_q       <= M1_NORM;
                     m1_in_b2_q    <= 1'b0;
@@ -2732,7 +2732,7 @@ module p55c_core
                     if (m2_need_hit && (!l1d_m1_hit || m2_st_fwd_hazard)) begin
                         m2a_hold_q <= 1'b1;
                         if (!m1_stall && a1_m1_q.valid) begin
-                            m2a_skid_mask_q <= dst_mask16(m1_out_c.valid_ok, m1_out_c.dst_id);
+                            m2a_skid_mask_q <= a1_m1_mask_q;
                         end else begin
                             m2a_skid_q.valid       <= 1'b0;
                             m2a_skid_q.valid_ok    <= 1'b0;

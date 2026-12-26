@@ -35,27 +35,37 @@ localparam bit CFG_ENABLE_GUS    = 1'b0;
 localparam bit CFG_ENABLE_ET6000 = 1'b1;
 
 `ifndef PENTIUM_ET6K_DEF_MHZ
-`define PENTIUM_ET6K_DEF_MHZ 90
+`define PENTIUM_ET6K_DEF_MHZ 80
 `endif
 
 localparam int CFG_DEF_CPU_MHZ = `PENTIUM_ET6K_DEF_MHZ;
 localparam logic [2:0] CFG_DEF_FREQ_CODE =
     (CFG_DEF_CPU_MHZ == 100) ? 3'd3 :
-    (CFG_DEF_CPU_MHZ == 95)  ? 3'd6 : 3'd2;
+    (CFG_DEF_CPU_MHZ == 95)  ? 3'd6 :
+    (CFG_DEF_CPU_MHZ == 90)  ? 3'd2 :
+    (CFG_DEF_CPU_MHZ == 85)  ? 3'd1 : 3'd0;
 localparam PLL_SYS_OUT_STR =
     (CFG_DEF_CPU_MHZ == 100) ? "100.000000 MHz" :
-    (CFG_DEF_CPU_MHZ == 95)  ? "95.000000 MHz"  : "90.000000 MHz";
+    (CFG_DEF_CPU_MHZ == 95)  ? "95.000000 MHz"  :
+    (CFG_DEF_CPU_MHZ == 90)  ? "90.000000 MHz"  :
+    (CFG_DEF_CPU_MHZ == 85)  ? "85.000000 MHz"  : "80.000000 MHz";
 localparam PLL_SYS_VCO_STR =
     (CFG_DEF_CPU_MHZ == 100) ? "1000.0 MHz" :
-    (CFG_DEF_CPU_MHZ == 95)  ? "950.0 MHz"  : "900.0 MHz";
+    (CFG_DEF_CPU_MHZ == 95)  ? "950.0 MHz"  :
+    (CFG_DEF_CPU_MHZ == 90)  ? "900.0 MHz"  :
+    (CFG_DEF_CPU_MHZ == 85)  ? "850.0 MHz"  : "800.0 MHz";
 localparam int PLL_SYS_M_HI =
     (CFG_DEF_CPU_MHZ == 100) ? 10 :
-    (CFG_DEF_CPU_MHZ == 95)  ? 10 : 9;
+    (CFG_DEF_CPU_MHZ == 95)  ? 10 :
+    (CFG_DEF_CPU_MHZ == 90)  ? 9  :
+    (CFG_DEF_CPU_MHZ == 85)  ? 9  : 8;
 localparam int PLL_SYS_M_LO =
     (CFG_DEF_CPU_MHZ == 100) ? 10 :
-    (CFG_DEF_CPU_MHZ == 95)  ? 9  : 9;
+    (CFG_DEF_CPU_MHZ == 95)  ? 9  :
+    (CFG_DEF_CPU_MHZ == 90)  ? 9  :
+    (CFG_DEF_CPU_MHZ == 85)  ? 8  : 8;
 localparam PLL_SYS_M_ODD_STR =
-    (CFG_DEF_CPU_MHZ == 95)  ? "true" : "false";
+    (CFG_DEF_CPU_MHZ == 95 || CFG_DEF_CPU_MHZ == 85) ? "true" : "false";
 `elsif PENTIUM_SOUND_GUS
 localparam bit CFG_ENABLE_AWE32  = 1'b0;
 localparam bit CFG_ENABLE_GUS    = 1'b1;
@@ -95,7 +105,11 @@ localparam CONF_STR = {
         "O[18:16],CPU Frequency,100 MHz,105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz,90 MHz,95 MHz;" :
     (CFG_DEF_CPU_MHZ == 95) ?
         "O[18:16],CPU Frequency,95 MHz,100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz,90 MHz;" :
-        "O[18:16],CPU Frequency,90 MHz,95 MHz (Turbo),100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz;",
+    (CFG_DEF_CPU_MHZ == 90) ?
+        "O[18:16],CPU Frequency,90 MHz,95 MHz (Turbo),100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz,85 MHz;" :
+    (CFG_DEF_CPU_MHZ == 85) ?
+        "O[18:16],CPU Frequency,85 MHz,90 MHz (Turbo),95 MHz (Turbo),100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo),80 MHz;" :
+        "O[18:16],CPU Frequency,80 MHz,85 MHz (Turbo),90 MHz (Turbo),95 MHz (Turbo),100 MHz (Turbo),105 MHz (Turbo),110 MHz (Turbo),120 MHz (Turbo);",
     "O[23:21],CPU Throttle,Full Speed,486DX2-66,486DX-33,386DX-25,XT 4.77 MHz;",
     "O[6:4],Memory,256MB,128MB,64MB,32MB,16MB;",
     "O[3],Chipset ID,440FX (1237),430TX (7100);",
@@ -126,6 +140,7 @@ localparam CONF_STR = {
 wire        clk_cpu;
 wire        clk_aud;
 wire        clk_sdram;
+wire        clk_sdram_cap;
 wire        sdram_clk_pin;
 wire        clk_vga;
 wire        pll_sys_locked;
@@ -151,15 +166,28 @@ pll_sys #(
     .locked            (pll_sys_locked)
 );
 
-pll_vga pll_vga_inst (
-    .refclk   (CLK_50M),
-    .rst      (1'b0),
-    .outclk_0 (clk_vga),
-    .locked   (pll_vga_locked)
-);
-
 `ifdef PENTIUM_VIDEO_ET6000
 wire aud_sdram_unused1, aud_sdram_unused2;
+
+// Single 50 MHz -> 1080 MHz VCO integer PLL for 108 MHz SDRAM (+180 deg altddio_out SDRAM_CLK,
+// 0 deg dedicated DQ IOE capture clock outclk_3) + 108 MHz VGA (5/6 PLLs). 108.0 MHz (9.259 ns > 9.01 ns
+// Cyclone V I7 4-corner round-trip window at -max 6.35/-min 2.95 ns) closes all 4 corners cleanly.
+pll_vram #(
+    .FREQ_MHZ           ("108.000000 MHz"),
+    .PHASE_SHIFT_PS     ("4630 ps"),
+    .CAP_PHASE_SHIFT_PS ("0 ps"),
+    .ENABLE_DDIO        (1'b1),
+    .ENABLE_VGA_CLK     (1'b1)
+) pll_vram_inst (
+    .refclk   (CLK_50M),
+    .rst      (1'b0),
+    .outclk_0 (clk_sdram),
+    .outclk_1 (sdram_clk_pin),
+    .outclk_2 (clk_vga),
+    .outclk_3 (clk_sdram_cap),
+    .locked   (pll_vram_locked)
+);
+assign pll_vga_locked = pll_vram_locked;
 
 pll_aud #(
     .ENABLE_SDRAM_CLK (1'b0)
@@ -171,16 +199,15 @@ pll_aud #(
     .outclk_2 (aud_sdram_unused2),
     .locked   (pll_aud_locked)
 );
-
-pll_vram pll_vram_inst (
+`else
+pll_vga pll_vga_inst (
     .refclk   (CLK_50M),
     .rst      (1'b0),
-    .outclk_0 (clk_sdram),
-    .outclk_1 (sdram_clk_pin),
-    .locked   (pll_vram_locked)
+    .outclk_0 (clk_vga),
+    .locked   (pll_vga_locked)
 );
-`else
 assign pll_vram_locked = 1'b1;
+assign clk_sdram_cap   = clk_sdram;
 
 pll_aud pll_aud_inst (
     .refclk   (clk_vga),
@@ -354,7 +381,7 @@ always_comb begin
             3'd6: cfg_cpu_freq = 3'd1; //  85 MHz
             3'd7: cfg_cpu_freq = 3'd2; //  90 MHz
         endcase
-    end else begin
+    end else if (CFG_DEF_CPU_MHZ == 90) begin
         case (status[18:16])
             3'd0: cfg_cpu_freq = 3'd2; //  90 MHz (default)
             3'd1: cfg_cpu_freq = 3'd6; //  95 MHz
@@ -364,6 +391,28 @@ always_comb begin
             3'd5: cfg_cpu_freq = 3'd5; // 120 MHz
             3'd6: cfg_cpu_freq = 3'd0; //  80 MHz
             3'd7: cfg_cpu_freq = 3'd1; //  85 MHz
+        endcase
+    end else if (CFG_DEF_CPU_MHZ == 85) begin
+        case (status[18:16])
+            3'd0: cfg_cpu_freq = 3'd1; //  85 MHz (default)
+            3'd1: cfg_cpu_freq = 3'd2; //  90 MHz
+            3'd2: cfg_cpu_freq = 3'd6; //  95 MHz
+            3'd3: cfg_cpu_freq = 3'd3; // 100 MHz
+            3'd4: cfg_cpu_freq = 3'd7; // 105 MHz
+            3'd5: cfg_cpu_freq = 3'd4; // 110 MHz
+            3'd6: cfg_cpu_freq = 3'd5; // 120 MHz
+            3'd7: cfg_cpu_freq = 3'd0; //  80 MHz
+        endcase
+    end else begin
+        case (status[18:16])
+            3'd0: cfg_cpu_freq = 3'd0; //  80 MHz (default)
+            3'd1: cfg_cpu_freq = 3'd1; //  85 MHz
+            3'd2: cfg_cpu_freq = 3'd2; //  90 MHz
+            3'd3: cfg_cpu_freq = 3'd6; //  95 MHz
+            3'd4: cfg_cpu_freq = 3'd3; // 100 MHz
+            3'd5: cfg_cpu_freq = 3'd7; // 105 MHz
+            3'd6: cfg_cpu_freq = 3'd4; // 110 MHz
+            3'd7: cfg_cpu_freq = 3'd5; // 120 MHz
         endcase
     end
 
@@ -476,6 +525,7 @@ pentium_pc_top #(
     .clk_cpu       (clk_cpu),
     .clk_aud       (clk_aud),
     .clk_sdram     (clk_sdram),
+    .clk_sdram_cap (clk_sdram_cap),
     .clk_vga       (clk_vga),
     .rst           (hard_rst),
     .pc_rst        (pc_rst),

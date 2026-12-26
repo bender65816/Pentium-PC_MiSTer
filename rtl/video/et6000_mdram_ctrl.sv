@@ -24,6 +24,7 @@ module et6000_mdram_ctrl
 ) (
     input  logic         clk_cpu,
     input  logic         clk_vram,
+    input  logic         clk_vram_cap,
     input  logic         clk_vga,
     input  logic         rst,
     output logic         init_done,
@@ -95,8 +96,8 @@ module et6000_mdram_ctrl
     // Mode Register: A9=1 (WB=1 single-location write), A[6:4]=CL, A3=0 (Seq), A[2:0]=011 (BL=8)
     localparam logic [12:0] MODE_REG = {3'b000, 1'b1, 2'b00, CAS_LATENCY[2:0], 1'b0, 3'b011};
 
-    // Read capture tap aligned to dq_in_q (FAST_INPUT_REGISTER captures at clk_vram edge CL + 2)
-    localparam int unsigned RD_PIPE_TAP = CAS_LATENCY + 2;
+    // Read capture tap aligned to dq_in_fab_q (launch FF + IOE out + CL + IOE in + cap FF + sync FF)
+    localparam int unsigned RD_PIPE_TAP = CAS_LATENCY + 5;
     localparam int unsigned RD_PIPE_LEN = RD_PIPE_TAP + 1;
 
     // -------------------------------------------------------------------------
@@ -981,7 +982,7 @@ module et6000_mdram_ctrl
     logic [1:0]  bank_trp_q      [0:3];
     logic [3:0]  bank_pre_wait_q [0:3];
     logic        trrd_cnt_q;
-    logic [3:0]  rd_to_wr_wait_q;
+    logic [4:0]  rd_to_wr_wait_q;
     logic        wr_to_rd_wait_q;
 
     // Refresh timer & debt counter
@@ -1042,7 +1043,22 @@ module et6000_mdram_ctrl
     logic        wc_wt_pend_q;
     logic [9:0]  wc_wt_idx_q;
 
-    // IOE pad registers (pure unconditional posedge clk_vram FFs -> 100% IOE packing)
+    // Fabric launch & 2-stage capture FFs (same-clock cross-die hop on clk_vram_cap -> local CDC to clk_vram)
+    (* preserve *) logic [15:0] dq_in_cap_q;
+    (* preserve *) logic [15:0] dq_in_fab_q;
+    (* preserve *) logic        cmd_cke_q;
+    (* preserve *) logic [12:0] cmd_a_q;
+    (* preserve *) logic [1:0]  cmd_ba_q;
+    (* preserve *) logic [15:0] cmd_dq_o_q;
+    (* preserve *) logic        cmd_dq_oe_q;
+    (* preserve *) logic        cmd_dqml_q;
+    (* preserve *) logic        cmd_dqmh_q;
+    (* preserve *) logic        cmd_ncs_q;
+    (* preserve *) logic        cmd_nras_q;
+    (* preserve *) logic        cmd_ncas_q;
+    (* preserve *) logic        cmd_nwe_q;
+
+    // IOE pad registers (pure FF -> IOE pad transfer, 100% IOE packing)
     (* altera_attribute = "-name FAST_INPUT_REGISTER ON" *)         logic [15:0] dq_in_q;
     (* altera_attribute = "-name FAST_OUTPUT_REGISTER ON" *)        logic        cke_q;
     (* altera_attribute = "-name FAST_OUTPUT_REGISTER ON" *)        logic [12:0] a_q;
@@ -1066,19 +1082,36 @@ module et6000_mdram_ctrl
     logic        nxt_ncs;
     logic [2:0]  nxt_ras_cas;
 
+    always_ff @(posedge clk_vram_cap) begin
+        dq_in_q     <= sdram_dq_i;
+        dq_in_cap_q <= dq_in_q;
+    end
+
     always_ff @(posedge clk_vram) begin
-        dq_in_q <= sdram_dq_i;
-        cke_q   <= nxt_cke;
-        a_q     <= nxt_a;
-        ba_q    <= nxt_ba;
-        dq_o_q  <= nxt_dq_o;
-        dq_oe_q <= nxt_dq_oe;
-        dqml_q  <= nxt_dqml;
-        dqmh_q  <= nxt_dqmh;
-        ncs_q   <= nxt_ncs;
-        nras_q  <= nxt_ras_cas[2];
-        ncas_q  <= nxt_ras_cas[1];
-        nwe_q   <= nxt_ras_cas[0];
+        cmd_cke_q   <= nxt_cke;
+        cmd_a_q     <= nxt_a;
+        cmd_ba_q    <= nxt_ba;
+        cmd_dq_o_q  <= nxt_dq_o;
+        cmd_dq_oe_q <= nxt_dq_oe;
+        cmd_dqml_q  <= nxt_dqml;
+        cmd_dqmh_q  <= nxt_dqmh;
+        cmd_ncs_q   <= nxt_ncs;
+        cmd_nras_q  <= nxt_ras_cas[2];
+        cmd_ncas_q  <= nxt_ras_cas[1];
+        cmd_nwe_q   <= nxt_ras_cas[0];
+
+        dq_in_fab_q <= dq_in_cap_q;
+        cke_q       <= cmd_cke_q;
+        a_q         <= cmd_a_q;
+        ba_q        <= cmd_ba_q;
+        dq_o_q      <= cmd_dq_o_q;
+        dq_oe_q     <= cmd_dq_oe_q;
+        dqml_q      <= cmd_dqml_q;
+        dqmh_q      <= cmd_dqmh_q;
+        ncs_q       <= cmd_ncs_q;
+        nras_q      <= cmd_nras_q;
+        ncas_q      <= cmd_ncas_q;
+        nwe_q       <= cmd_nwe_q;
     end
 
     assign sdram_cke   = cke_q;
@@ -1117,9 +1150,9 @@ module et6000_mdram_ctrl
     wire req_ref_urg = (ref_pend_q >= 4'd4);
     wire req_ref_any = (ref_pend_q != 4'd0);
 
-    // Read return tap output (`dq_in_q` valid here!)
+    // Read return tap output (`dq_in_fab_q` valid here!)
     wire rd_tap_valid = rd_pipe_q[RD_PIPE_TAP].valid;
-    wire [63:0] rd_assembled_qw = {dq_in_q, rd_asm48_q};
+    wire [63:0] rd_assembled_qw = {dq_in_fab_q, rd_asm48_q};
 
     // Port B write multiplex for 8x M10K MDRAM cache (mutually exclusive: RD tap vs WC write-through)
     wire mdram_rd_fill_we = rd_tap_valid &&
@@ -1127,7 +1160,7 @@ module et6000_mdram_ctrl
                             (rd_pipe_q[RD_PIPE_TAP].beat[1:0] == 2'd3) &&
                             rd_pipe_q[RD_PIPE_TAP].keep_qw;
 
-    wire do_wc_wt_now     = (rd_to_wr_wait_q == 4'd0) && !mdram_rd_fill_we && wc_wt_pend_q;
+    wire do_wc_wt_now     = (rd_to_wr_wait_q == 5'd0) && !mdram_rd_fill_we && wc_wt_pend_q;
 
     always_comb begin
         if (mdram_rd_fill_we) begin
@@ -1164,9 +1197,9 @@ module et6000_mdram_ctrl
         nxt_cke         = !rst_vram;
         nxt_ncs         = 1'b0;
         nxt_ras_cas     = RAS_CAS_NOP;
-        nxt_a           = {2'b00, a_q[10:0]};
-        nxt_ba          = ba_q;
-        nxt_dq_o        = dq_o_q;
+        nxt_a           = {2'b00, cmd_a_q[10:0]};
+        nxt_ba          = cmd_ba_q;
+        nxt_dq_o        = cmd_dq_o_q;
         nxt_dq_oe       = 1'b0;
         nxt_dqml        = 1'b0;
         nxt_dqmh        = 1'b0;
@@ -1413,7 +1446,7 @@ module et6000_mdram_ctrl
                     automatic logic [8:0] wcol = {wc_cur_vram_qw_q[11:8], wc_cur_vram_qw_q[5:3], hw};
 
                     for (int b = 0; b < 4; b = b + 1) begin
-                        if ((w_ba == 2'(b)) && (bank_trcd_q[b] == 2'd0) && (rd_to_wr_wait_q == 4'd0)) begin
+                        if ((w_ba == 2'(b)) && (bank_trcd_q[b] == 2'd0) && (rd_to_wr_wait_q == 5'd0)) begin
                             cmd_bank_wr[b] = 1'b1;
                         end
                     end
@@ -1495,7 +1528,7 @@ module et6000_mdram_ctrl
                 bank_pre_wait_q[b] <= 4'd0;
             end
             trrd_cnt_q           <= 1'b0;
-            rd_to_wr_wait_q      <= 4'd0;
+            rd_to_wr_wait_q      <= 5'd0;
             wr_to_rd_wait_q      <= 1'b0;
 
             ref_timer_q          <= 12'd0;
@@ -1563,7 +1596,7 @@ module et6000_mdram_ctrl
             end
             trrd_cnt_q      <= 1'b0;
             wr_to_rd_wait_q <= 1'b0;
-            if (rd_to_wr_wait_q != 4'd0) rd_to_wr_wait_q <= rd_to_wr_wait_q - 4'd1;
+            if (rd_to_wr_wait_q != 5'd0) rd_to_wr_wait_q <= rd_to_wr_wait_q - 5'd1;
 
             // Apply per-bank state transitions from issued SDRAM commands (zero cross-bank muxing)
             for (int b = 0; b < 4; b = b + 1) begin
@@ -1593,7 +1626,7 @@ module et6000_mdram_ctrl
                 end
             end
             if (cmd_do_act) trrd_cnt_q      <= 1'b1; // tRRD = 2 clks
-            if (cmd_do_rd)  rd_to_wr_wait_q <= 4'(CAS_LATENCY + 9);
+            if (cmd_do_rd)  rd_to_wr_wait_q <= 5'(CAS_LATENCY + 12);
             if (cmd_do_wr)  wr_to_rd_wait_q <= 1'b1;
 
             // Clear pending write-through flag once Port B writes mdram_b0..b7
@@ -1716,9 +1749,9 @@ module et6000_mdram_ctrl
             // Capture incoming 16-bit SDRAM DQ words at RD_PIPE_TAP
             if (rd_tap_valid) begin
                 case (rd_pipe_q[RD_PIPE_TAP].beat[1:0])
-                    2'd0: rd_asm48_q[15:0]  <= dq_in_q;
-                    2'd1: rd_asm48_q[31:16] <= dq_in_q;
-                    2'd2: rd_asm48_q[47:32] <= dq_in_q;
+                    2'd0: rd_asm48_q[15:0]  <= dq_in_fab_q;
+                    2'd1: rd_asm48_q[31:16] <= dq_in_fab_q;
+                    2'd2: rd_asm48_q[47:32] <= dq_in_fab_q;
                     2'd3: begin
                         if (rd_pipe_q[RD_PIPE_TAP].dst == RD_DST_SPR) begin
                             if (!rd_pipe_q[RD_PIPE_TAP].beat[2]) begin

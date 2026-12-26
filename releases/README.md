@@ -1,6 +1,40 @@
 # Pentium-PC MiSTer Beta Releases
 
-This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `Pentium-PC_MiSTer`. Both audio variants are compiled from **100% identical RTL** using Quartus Prime `17.0.2 Build 602` and pass **172 / 172** 4-corner TimeQuest STA checks (`TNS = 0.000`) at `80.0 MHz`.
+This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `Pentium-PC_MiSTer`. All three variants are compiled from **100% unified RTL** using Quartus Prime `17.0.2 Build 602` and pass **172 / 172** 4-corner TimeQuest STA checks (`TNS = 0.000`) at `80.0 MHz` default (`85..100 MHz` Turbo on Matrox variants; `85..120 MHz` Turbo on `Pentium-PC_ET6000`).
+
+---
+
+## 2026-12-26 Beta Release (ET6000 DOS Performance Edition, Deep IPC/Fmax Uplift & Second Reality VGA Fix)
+
+- **Release Date**: `2026-12-26`
+- **Source Commit**: `e2cfecc1306812acf3477e243166bec5cc9407ae`
+- **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
+
+### Release Files & Checksums
+
+| File | Video & Audio Configuration | Seed | Size | MD5 | SHA-256 |
+|---|---|---:|---:|---|---|
+| `Pentium-PC-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `40` | `4,605,304` B | `7090ec121cbb27959c35d170050e24c8` | `24a1b3794d39befa1176abd1e95145906bb7ff588ab73ce9578d38a7bf55a5e3` |
+| `Pentium-PC_GUS-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `60` | `4,581,856` B | `95029b25c0db07c6f8201fd32b9c454a` | `eff938a38d15b64a6253aa7b2a6bfe8e049d76ee2c74197dfc1545b2da67a129` |
+| `Pentium-PC_ET6000-bender-beta_20261226.rbf` | **DOS Performance Edition**: Tseng Labs `ET6000` (`4 MB` `108 MHz` SDRAM MDRAM + built-in `32 KB` VBE 2.0 ROM) + `SB16` + `OPL3` + `32 KB`/`32 KB` L1 + `1024`-BTB | `9` | `4,607,028` B | `28f503382491cec68e378ba8907d65a5` | `926c4f2dfc6f580c1a8722ebd10654c2a59763f02c3c46584db0e472065bdacc` |
+
+### Cyclone V Fit & 4-Corner TimeQuest STA Summary (`80.0 MHz` Default `clk_cpu`)
+
+| Variant | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | Block Mem Bits (`/ 5,662,720`) | DSPs (`/ 112`) | PLLs (`/ 6`) | `clk_cpu` Setup WNS | `pll_hdmi` Setup WNS | Worst Hold WNS | 4-Corner STA |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Pentium-PC` (AWE32, Seed 40) | `40,779` (`97%`) | `38,128` | `539` (`97%`, `0` drops) | `3,865,711` (`68%`) | `51` (`46%`) | `5` (`83%`) | `+0.135 ns` *(Slow 100C; `+0.139 ns` Slow -40C)* | `+0.124 ns` *(Slow 100C; `+0.029 ns` Slow -40C)* | `+0.109 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_GUS` (GUS, Seed 60) | `39,984` (`95%`) | `37,408` | `533` (`96%`, `0` drops) | `3,831,799` (`68%`) | `43` (`38%`) | `5` (`83%`) | `+0.053 ns` *(Slow 100C; `+0.125 ns` Slow -40C)* | `+0.368 ns` *(Slow 100C; `+0.055 ns` Slow -40C)* | `+0.117 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_ET6000` (ET6000, Seed 9) | `41,053` (`98%`) | `40,267` | `539` (`97%`, `0` drops) | `4,179,687` (`74%`) | `39` (`35%`) | `5` (`83%`) | `+0.375 ns` *(Slow 100C; `+0.568 ns` Slow -40C)* | `+0.212 ns` *(Slow 100C; `+0.273 ns` Slow -40C)* | `+0.059 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+
+### Highlights & Changelog
+
+- **New `Pentium-PC_ET6000` DOS Performance Edition**:
+  - Clean-sheet Tseng Labs `ET6000` PCI (`100C:3208`) graphics accelerator with `4 MB` MDRAM backed by dedicated `108.0 MHz` 4-bank interleaved external GPIO SDRAM (`100%` IOE pad registers) and a `12`-M10K on-chip MoSys MDRAM cache / 64-bit write-combining ring / dual-clock scanout engine, `ACL` 2D blitter, `135 MHz` integrated CLKDAC (`8/15/16/24/32 bpp`, `64x64x2` sprite), and a built-in `32 KB` retail VBE 2.0 Option ROM unpacked into SDRAM before CPU reset release (`boot1.rom` and `boot2.rom` are ignored automatically).
+  - Expanded `32 KB` L1I + `32 KB` VIPT L1D caches, `1024`-entry BTB, `256 KB` L2 hardware next-line stream prefetcher, extra `M2A -> M2B` pipeline stage + 5-DSP x87/MMX pipeline, `80..120 MHz` OSD Turbo presets, OSD `CPU Throttle` (`Full Speed` down to `XT 4.77 MHz`), boot-active `SB16 + OPL3` PnP (`CTL0028`), and a direct zero-arbiter `L2 -> DDR3` memory path (`RTL8029AS` omitted).
+- **Deep P55C / x87 / Chipset / VESA Performance Optimization (All 3 Variants)**:
+  - `1`-M10K SMC physical-page filter, `CMP`/`TEST + Jcc` macro-fusion, `1`-cycle overlapped x87/MMX launch + fast `FDIV`/`FDIVP`, `512`-entry EIP-offset M10K BTB (`1024`-entry on ET6000), fast posted PCI MMIO writes (`>2x` faster Matrox VESA LFB; `3.88x` faster ET6000 VESA LFB), optional `Fast VGA A0000 WC` OSD toggle, and Cyclone V DSP offloads reclaiming `>2,500` ALMs.
+- **Hardware-Accurate VGA Scanout & *Second Reality* Fixes (All 3 Variants)**:
+  - Implemented `AR13[3:0]` Pel Panning, `CR08` Preset Row Scan & Byte Panning, `start_addr[0]` half-qword Mode-X offset, `CR09[4:0]`/`CR09[7]` graphics + text multi-scan, legacy VGA `Line Compare` + `AR10[5]` `PPM` split-screen, and 16-bit `MA[15:0]` address wraparound.
 
 ---
 

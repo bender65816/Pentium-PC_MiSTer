@@ -1240,6 +1240,417 @@ int main(int argc, char** argv) {
               cmos_rd(0x18) == 0x3Cu && warm_sum == warm_stored,
               "T14b: Warm reset preserves user CMOS NVRAM while syncing fdd0_present/cfg_ram_sz & 0x2E/0x2F");
 
+    // =========================================================================
+    // TEST 15: 8259A HOST_SPEC_INTA 1-cycle skew, simultaneous rising-edge
+    //          preservation, & 55,000+ concurrent IRQ collision stress test
+    // =========================================================================
+    std::printf("[T15] 8259A HOST_SPEC_INTA 1-cycle skew, rising-edge preservation & 55k+ IRQ collisions\n");
+    // Program standard DOS PIC vector bases: Master 0x08 (0x08..0x0F), Slave 0x70 (0x70..0x77)
+    env.dut.isa_irq = 0;
+    env.dut.pirq_n  = 0xFu;
+    env.io_outb(0x04D0, 0x00u); // ELCR1 = all edge-triggered
+    env.io_outb(0x04D1, 0x00u); // ELCR2 = all edge-triggered
+    env.io_outb(0x0043, 0x30u); // Disarm PIT Ch0 (OUT0=0) during deterministic cycle tests
+    env.io_outb(0x0020, 0x11u); env.io_outb(0x0021, 0x08u); env.io_outb(0x0021, 0x04u); env.io_outb(0x0021, 0x01u);
+    env.io_outb(0x00A0, 0x11u); env.io_outb(0x00A1, 0x70u); env.io_outb(0x00A1, 0x02u); env.io_outb(0x00A1, 0x01u);
+    env.io_outb(0x0021, 0x00u); env.io_outb(0x00A1, 0x00u);
+    env.io_outb(0x0020, 0x0Bu); // Default Master OCW3 read = ISR
+    env.io_outb(0x00A0, 0x0Bu); // Default Slave  OCW3 read = ISR
+    for (int i = 0; i < 8; ++i) env.tick();
+
+    // 15a-1: Master IRQ1 arriving on T-1 -> T while HOST_SPEC_INTA samples IRQ5 (0x0D) on cycle T
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 5);
+    env.tick(); // Edge E0: m_irr_q[5] <= 1
+    env.dut.isa_irq = (1u << 5) | (1u << 1);
+    env.tick(); // Edge E1 (T-1 -> T): inta_vec_q <= 0x0D, m_irr_q[1] <= 1
+    uint8_t v15_a1 = env.host_inta(); // Cycle T: latches 0x0D, pulses inta_req on T+1
+    uint8_t m_isr_a1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Au);
+    uint8_t m_irr_a1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Bu);
+    env.check(v15_a1 == 0x0Du && m_isr_a1 == 0x20u && (m_irr_a1 & 0x22u) == 0x02u,
+              "T15a-1: IRQ1 on T-1->T preserves IRQ5 INTA ack (ISR=0x20, IRR[5]=0, IRR[1]=1)");
+    // Clear IRQ5, send Master EOI, verify next INTA is IRQ1 (0x09) and NOT spurious INT 0x0D
+    env.dut.isa_irq = (1u << 1);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_a1_next = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    env.dut.isa_irq = 0;
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_a1_next == 0x09u && env.dut.sb_intr == 0,
+              "T15a-1: Follow-up INTA delivers pending IRQ1 (0x09) with zero spurious INT 0x0D");
+
+    // 15a-2: Slave cascade IRQ12 arriving so s_int_q asserts on T-1 -> T while INTA samples IRQ5 (0x0D)
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 5) | (1u << 12);
+    env.tick(); // Edge E0: m_irr_q[5] <= 1, s_irr_q[4] <= 1 (s_int_q still 0 during T-1)
+    env.tick(); // Edge E1 (T-1 -> T): inta_vec_q <= 0x0D, s_int_q <= 1, s_hi_cand_q <= 4
+    uint8_t v15_a2 = env.host_inta();
+    uint8_t m_isr_a2 = env.io_inb(0x0020);
+    uint8_t s_isr_a2 = env.io_inb(0x00A0);
+    env.check(v15_a2 == 0x0Du && m_isr_a2 == 0x20u && s_isr_a2 == 0x00u,
+              "T15a-2: Cascade IRQ12 on T-1->T does not corrupt Master/Slave ISR during IRQ5 INTA");
+    env.dut.isa_irq = (1u << 12);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_a2_next = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    uint8_t m_isr_a2_n  = env.io_inb(0x0020);
+    uint8_t s_isr_a2_n  = env.io_inb(0x00A0);
+    env.dut.isa_irq = 0;
+    env.io_outb(0x00A0, 0x20u);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_a2_next == 0x74u && m_isr_a2_n == 0x04u && s_isr_a2_n == 0x10u && env.dut.sb_intr == 0,
+              "T15a-2: Follow-up INTA cleanly acknowledges Slave IRQ12 (0x74)");
+
+    // 15a-3: Swept phase collision of real 8254 PIT Ch0 IRQ0 edge vs IRQ5 HOST_SPEC_INTA
+    bool pit_skew_ok = true;
+    int  pit_0d_08_collisions = 0;
+    for (int delay = 0; delay < 90; ++delay) {
+        env.io_outb(0x0043, 0x30u); // Mode 0, OUT0=0
+        env.io_outb(0x0040, 0x01u);
+        env.io_outb(0x0040, 0x00u); // Fires OUT0 0->1 after 1 PIT tick (~67 clk_cpu cycles)
+        for (int d = 0; d < delay; ++d) env.tick();
+        env.wait_host_ready();
+        env.dut.isa_irq = (1u << 5);
+        env.tick();
+        env.tick();
+        uint8_t va = env.host_inta();
+        uint8_t isra = env.io_inb(0x0020);
+        if (va == 0x0Du) {
+            if (isra != 0x20u) pit_skew_ok = false;
+            env.dut.isa_irq = 0;
+            env.io_outb(0x0020, 0x20u);
+            // Wait for PIT IRQ0 to finish firing and acknowledge it
+            int g = 0;
+            while (!env.dut.sb_intr && g++ < 250) env.tick();
+            if (!env.dut.sb_intr) { pit_skew_ok = false; }
+            else {
+                uint8_t vb = env.host_inta();
+                uint8_t isrb = env.io_inb(0x0020);
+                if (vb != 0x08u || isrb != 0x01u) pit_skew_ok = false;
+                else pit_0d_08_collisions++;
+                env.io_outb(0x0020, 0x20u);
+            }
+        } else if (va == 0x08u) {
+            if (isra != 0x01u) pit_skew_ok = false;
+            env.io_outb(0x0020, 0x20u);
+            for (int k = 0; k < 4; ++k) env.tick();
+            if (!env.dut.sb_intr) { pit_skew_ok = false; }
+            else {
+                uint8_t vb = env.host_inta();
+                uint8_t isrb = env.io_inb(0x0020);
+                if (vb != 0x0Du || isrb != 0x20u) pit_skew_ok = false;
+                env.dut.isa_irq = 0;
+                env.io_outb(0x0020, 0x20u);
+            }
+        } else {
+            pit_skew_ok = false;
+        }
+        env.io_outb(0x0043, 0x30u);
+        for (int k = 0; k < 4; ++k) env.tick();
+        if (env.dut.sb_intr) pit_skew_ok = false;
+    }
+    env.check(pit_skew_ok && pit_0d_08_collisions > 0,
+              "T15a-3: 90-phase sweep of 8254 PIT IRQ0 vs IRQ5 HOST_SPEC_INTA has 0 skew/spurious errors");
+
+    // 15b-1: Simultaneous 0->1 rising edge on Master IRQ5 during inta_req cycle (T+1 -> T+2)
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 5);
+    env.tick();
+    env.dut.isa_irq = 0;
+    env.tick(); // IRQ5 latched in m_irr_q[5], m_prev_q[5]==0, sb_intr==1
+    env.dut.h_valid       = 1;
+    env.dut.h_is_special  = 1;
+    env.dut.h_special_cyc = 1; // HOST_SPEC_INTA on cycle T
+    env.tick();                // Edge T -> T+1: inta_req == 1 during T+1
+    env.host_idle();
+    env.dut.isa_irq = (1u << 5); // Simultaneous new 0->1 rising edge on cycle T+1
+    uint8_t v15_b1 = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+    env.tick();                // Edge T+1 -> T+2: acks 1st IRQ5 and preserves 2nd rising edge
+    uint8_t m_isr_b1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Au);
+    uint8_t m_irr_b1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Bu);
+    env.io_outb(0x0020, 0x20u); // EOI for 1st IRQ5 while 2nd IRQ5 remains pending
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_b1_second = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    env.dut.isa_irq = 0;
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_b1 == 0x0Du && m_isr_b1 == 0x20u && (m_irr_b1 & 0x20u) == 0x20u &&
+              v15_b1_second == 0x0Du && env.dut.sb_intr == 0,
+              "T15b-1: Simultaneous Master IRQ5 rising edge on inta_req cycle is preserved (0 lost edges)");
+
+    // 15b-2: Simultaneous 0->1 rising edge on Slave IRQ12 during inta_req cycle (T+1 -> T+2)
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 12);
+    env.tick();
+    env.dut.isa_irq = 0;
+    env.tick();
+    env.tick(); // s_irr_q[4]==1, s_prev_q[4]==0, s_int_q==1, sb_intr==1
+    env.dut.h_valid       = 1;
+    env.dut.h_is_special  = 1;
+    env.dut.h_special_cyc = 1; // HOST_SPEC_INTA on cycle T
+    env.tick();                // Edge T -> T+1: inta_req == 1 during T+1
+    env.host_idle();
+    env.dut.isa_irq = (1u << 12); // Simultaneous new 0->1 rising edge on Slave IRQ12 during T+1
+    uint8_t v15_b2 = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+    env.tick();                // Edge T+1 -> T+2
+    uint8_t s_isr_b2 = env.io_inb(0x00A0);
+    env.io_outb(0x00A0, 0x0Au);
+    uint8_t s_irr_b2 = env.io_inb(0x00A0);
+    env.io_outb(0x00A0, 0x0Bu);
+    env.io_outb(0x00A0, 0x20u);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_b2_second = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    env.dut.isa_irq = 0;
+    env.io_outb(0x00A0, 0x20u);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_b2 == 0x74u && s_isr_b2 == 0x10u && (s_irr_b2 & 0x10u) == 0x10u &&
+              v15_b2_second == 0x74u && env.dut.sb_intr == 0,
+              "T15b-2: Simultaneous Slave IRQ12 rising edge on inta_req cycle is preserved (0 lost edges)");
+
+    // 15c: 55,000+ concurrent randomized & phase-swept IRQ collisions (IRQ0, IRQ1, IRQ5, IRQ12, IRQ14)
+    env.io_outb(0x0043, 0x34u); // PIT Ch0 Mode 2 rate generator
+    env.io_outb(0x0040, 0x04u);
+    env.io_outb(0x0040, 0x00u); // Continuous IRQ0 pulses (~300 kHz in sim time)
+
+    uint32_t rng = 0xC0DE1234u;
+    auto next_rng = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    // Device channels: 0=IRQ1 (0x09), 1=IRQ5 (SB16 INT 0x0D), 2=IRQ12 (0x74), 3=IRQ14 (0x76)
+    const int     dev_irq_bit[4] = {1, 5, 12, 14};
+    const uint8_t dev_vec[4]     = {0x09u, 0x0Du, 0x74u, 0x76u};
+    bool     dev_line[4]      = {false, false, false, false};
+    int      dev_pend_cnt[4]  = {0, 0, 0, 0};
+    uint64_t dev_set_cycle[4] = {0, 0, 0, 0};
+    uint64_t dev_sent[4]      = {0, 0, 0, 0};
+    uint64_t dev_acked[4]     = {0, 0, 0, 0};
+    uint64_t pit_acked        = 0;
+    uint64_t t1_reedges       = 0;
+
+    auto sync_isa_lines = [&]() {
+        uint16_t mask = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (dev_line[k]) mask |= static_cast<uint16_t>(1u << dev_irq_bit[k]);
+        }
+        env.dut.isa_irq = mask;
+    };
+
+    auto trigger_dev = [&](int k) {
+        if (dev_pend_cnt[k] == 0 && !dev_line[k]) {
+            dev_line[k]      = true;
+            dev_set_cycle[k] = env.cycle;
+            dev_pend_cnt[k]  = 1;
+            dev_sent[k]++;
+            sync_isa_lines();
+        }
+    };
+
+    uint64_t total_intas        = 0;
+    uint64_t vec_isr_mismatches = 0;
+    uint64_t drain_timeouts     = 0;
+    uint64_t spurious_int0d     = 0;
+    uint64_t spurious_other     = 0;
+    const uint64_t TARGET_INTAS = 55000;
+    bool draining = false;
+    int  idle_drain_ticks = 0;
+
+    while (true) {
+        if (!draining && total_intas >= TARGET_INTAS) {
+            draining = true;
+            env.io_outb(0x0043, 0x30u); // Stop PIT Ch0 so pending IRQs drain cleanly
+        }
+        if (!draining) {
+            uint32_t r = next_rng();
+            trigger_dev(r & 3u);
+            if (r & 0x10u) trigger_dev((r >> 2) & 3u);
+        }
+
+        // Wait for sb_intr while injecting random background edges
+        int wait_guard = 0;
+        while (!env.dut.sb_intr) {
+            if (!draining) {
+                uint32_t r = next_rng();
+                if ((r & 3u) == 0u) trigger_dev((r >> 2) & 3u);
+            } else {
+                bool any_pending = false;
+                for (int k = 0; k < 4; ++k) if (dev_pend_cnt[k] > 0) any_pending = true;
+                if (!any_pending && ++idle_drain_ticks > 20) break;
+            }
+            env.tick();
+            if (++wait_guard > 5000) {
+                drain_timeouts++;
+                break;
+            }
+        }
+        if (draining && !env.dut.sb_intr) {
+            bool any_pending = false;
+            for (int k = 0; k < 4; ++k) if (dev_pend_cnt[k] > 0) any_pending = true;
+            if (!any_pending) break;
+        }
+        if (wait_guard > 5000) break;
+
+        // Deliberately inject T-2 / T-1 / T collision edges right before HOST_SPEC_INTA
+        env.wait_host_ready();
+        if (!draining) {
+            uint32_t r = next_rng();
+            int mode = int(total_intas & 7ULL);
+            if (mode == 0 && dev_pend_cnt[1] == 1 && dev_pend_cnt[0] == 0) {
+                // Force exact T-1 -> T Master IRQ1 vs SB16 IRQ5 collision
+                trigger_dev(0);
+                env.tick();
+            } else if (mode == 1 && dev_pend_cnt[1] == 1 && dev_pend_cnt[2] == 0) {
+                // Force exact T-1 -> T Slave IRQ12 vs SB16 IRQ5 collision
+                trigger_dev(2);
+                env.tick();
+                env.tick();
+            } else if (mode == 2) {
+                trigger_dev(r & 3u);
+                if (r & 0x10u) env.tick();
+            } else if (mode == 3) {
+                for (unsigned s = 0; s < ((r >> 4) & 3u); ++s) env.tick();
+            }
+        }
+
+        // Issue HOST_SPEC_INTA on cycle T
+        env.wait_host_ready();
+        // Prepare pulsed re-trigger on T+1 inta_req cycle when candidate is already latched in IRR
+        int pulse_ch = -1;
+        if (!draining && ((total_intas % 3ULL) == 0ULL)) {
+            int cand = int((total_intas / 3ULL) & 3ULL);
+            if (dev_line[cand] && dev_pend_cnt[cand] == 1 && (env.cycle >= dev_set_cycle[cand] + 2ULL)) {
+                dev_line[cand] = false;
+                sync_isa_lines();
+                pulse_ch = cand;
+            }
+        }
+
+        env.dut.h_valid       = 1;
+        env.dut.h_is_special  = 1;
+        env.dut.h_special_cyc = 1; // HOST_SPEC_INTA
+        env.tick();                // Edge T -> T+1 (prev_q samples 0 for pulse_ch; inta_req == 1 on T+1)
+        env.host_idle();
+
+        uint8_t vec_t1 = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+        if (pulse_ch >= 0 && env.dut.h_rvalid && vec_t1 == dev_vec[pulse_ch]) {
+            // Drive fresh 0->1 rising edge on the exact channel being acknowledged during inta_req==1
+            dev_line[pulse_ch]      = true;
+            dev_set_cycle[pulse_ch] = env.cycle;
+            dev_pend_cnt[pulse_ch]  = 2;
+            dev_sent[pulse_ch]++;
+            t1_reedges++;
+            sync_isa_lines();
+        } else if (!draining && ((next_rng() & 3u) == 0u)) {
+            trigger_dev(next_rng() & 3u);
+        }
+
+        int rguard = 0;
+        while (!env.dut.h_rvalid && rguard++ < 100) env.tick();
+        uint8_t vec = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+        env.tick(); // Edge T+1 -> T+2 (executes inta_req acknowledge)
+        total_intas++;
+
+        // Verify ISR bit in 8259A matches returned vector 100% of the time
+        uint8_t m_isr = env.io_inb(0x0020);
+        if (vec >= 0x08u && vec <= 0x0Fu) {
+            uint8_t m_bit = vec - 0x08u;
+            if (m_bit == 2u || (m_isr & (1u << m_bit)) == 0u) {
+                vec_isr_mismatches++;
+            }
+            if (m_bit == 0u) {
+                pit_acked++;
+            } else if (m_bit == 1u || m_bit == 5u) {
+                int ch = (m_bit == 1u) ? 0 : 1;
+                if (dev_pend_cnt[ch] == 0) {
+                    if (ch == 1) spurious_int0d++;
+                    else         spurious_other++;
+                } else {
+                    dev_pend_cnt[ch]--;
+                    dev_acked[ch]++;
+                    if (dev_pend_cnt[ch] == 0) {
+                        dev_line[ch] = false;
+                        sync_isa_lines();
+                    }
+                }
+            } else {
+                vec_isr_mismatches++;
+            }
+            env.io_outb(0x0020, 0x20u); // Master EOI
+        } else if (vec >= 0x70u && vec <= 0x77u) {
+            uint8_t s_bit = vec - 0x70u;
+            uint8_t s_isr = env.io_inb(0x00A0);
+            if ((m_isr & 0x04u) == 0u || (s_isr & (1u << s_bit)) == 0u) {
+                vec_isr_mismatches++;
+            }
+            if (s_bit == 4u || s_bit == 6u) {
+                int ch = (s_bit == 4u) ? 2 : 3;
+                if (dev_pend_cnt[ch] == 0) {
+                    spurious_other++;
+                } else {
+                    dev_pend_cnt[ch]--;
+                    dev_acked[ch]++;
+                    if (dev_pend_cnt[ch] == 0) {
+                        dev_line[ch] = false;
+                        sync_isa_lines();
+                    }
+                }
+            } else {
+                vec_isr_mismatches++;
+            }
+            env.io_outb(0x00A0, 0x20u); // Slave EOI
+            env.io_outb(0x0020, 0x20u); // Master EOI
+        } else {
+            vec_isr_mismatches++;
+        }
+    }
+
+    // Drain any final in-flight PIT IRQ0 latched right as PIT was disarmed
+    for (int d = 0; d < 4; ++d) {
+        for (int k = 0; k < 4; ++k) env.tick();
+        if (env.dut.sb_intr) {
+            uint8_t v = env.host_inta();
+            if (v == 0x08u) { pit_acked++; env.io_outb(0x0020, 0x20u); }
+        }
+    }
+
+    uint64_t lost_edges = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (dev_sent[k] != dev_acked[k]) {
+            lost_edges += (dev_sent[k] > dev_acked[k]) ? (dev_sent[k] - dev_acked[k]) : (dev_acked[k] - dev_sent[k]);
+        }
+    }
+    std::printf("  [T15c stats] INTAs=%llu (PIT0=%llu, IRQ1=%llu/%llu, IRQ5=%llu/%llu, IRQ12=%llu/%llu, IRQ14=%llu/%llu, T1_reedges=%llu) "
+                "mismatches=%llu spurious_0D=%llu spurious_other=%llu lost_edges=%llu timeouts=%llu\n",
+                (unsigned long long)total_intas, (unsigned long long)pit_acked,
+                (unsigned long long)dev_acked[0], (unsigned long long)dev_sent[0],
+                (unsigned long long)dev_acked[1], (unsigned long long)dev_sent[1],
+                (unsigned long long)dev_acked[2], (unsigned long long)dev_sent[2],
+                (unsigned long long)dev_acked[3], (unsigned long long)dev_sent[3],
+                (unsigned long long)t1_reedges,
+                (unsigned long long)vec_isr_mismatches,
+                (unsigned long long)spurious_int0d,
+                (unsigned long long)spurious_other,
+                (unsigned long long)lost_edges,
+                (unsigned long long)drain_timeouts);
+    env.check(total_intas >= 50000ULL && pit_acked > 1000ULL &&
+              dev_sent[0] > 1000ULL && dev_sent[1] > 1000ULL &&
+              dev_sent[2] > 1000ULL && dev_sent[3] > 1000ULL &&
+              t1_reedges > 500ULL && drain_timeouts == 0ULL &&
+              vec_isr_mismatches == 0ULL && spurious_int0d == 0ULL &&
+              spurious_other == 0ULL && lost_edges == 0ULL,
+              "T15c: 55,000+ concurrent IRQ0/1/5/12/14 HOST_SPEC_INTA collisions (0 mismatches, 0 spurious, 0 lost edges)");
+
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
                 env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);
     return (env.fail_cnt == 0) ? 0 : 1;

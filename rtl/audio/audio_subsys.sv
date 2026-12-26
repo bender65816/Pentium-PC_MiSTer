@@ -399,7 +399,7 @@ module audio_subsys
     // ------------------------------------------------------------------------
     // clk_cpu <-> clk_aud 3-Channel DMA Bridge (0=SB8, 1=SB16, 2=GF1)
     // ------------------------------------------------------------------------
-    logic [2:0]  aud_dma_req;
+    logic [2:0]  aud_dma_req, aud_dma_req_q;
     logic [2:0]  aud_dma_req_meta1, aud_dma_req_meta2;
     logic [2:0]  dma_req_tog_cpu_q;
     logic [2:0]  dma_ack_meta1, dma_ack_meta2;
@@ -407,13 +407,14 @@ module audio_subsys
     logic [2:0]  dma_tc_cpu_q;
 
     logic [2:0]  dma_req_meta1, dma_req_meta2;
-    logic [2:0]  dma_ack_aud_q, dma_ack_d1_q, dma_ack_d2_q;
+    logic [2:0]  dma_ack_aud_q, dma_ack_d1_q, dma_ack_d2_q, dma_ack_d3_q;
     logic [2:0]  dma_ack_pulse;
 
     // Active DMA & IRQ channel numbers synchronized from clk_aud -> clk_cpu
     logic [2:0]  sb_dma8_ch_aud, sb_dma16_ch_aud, gf1_dma_ch_aud;
     logic [3:0]  sb_irq_num_aud, gf1_irq_num_aud;
-    logic        sb_irq_pend_aud, gf1_irq_pend_aud;
+    logic        sb_irq_pend_aud, sb_irq_pend_aud_q;
+    logic        gf1_irq_pend_aud, gf1_irq_pend_aud_q;
     logic        sb_dma8_is_rd_aud, gf1_dma_is_rd_aud, gf1_dma_is16_aud;
     logic [7:0]  sb_dma8_rdata_aud;
     logic [15:0] gf1_dma_rdata_aud;
@@ -433,17 +434,17 @@ module audio_subsys
     wire [2:0] eff_sb_dma16 = (en_pnp_cpu && pnp_dma16_ovr) ? pnp_dma16 : sb_dma16_ch_meta2;
 
     always_ff @(posedge clk_cpu) begin
-        aud_dma_req_meta1 <= aud_dma_req;
+        aud_dma_req_meta1 <= aud_dma_req_q;
         aud_dma_req_meta2 <= aud_dma_req_meta1;
-        dma_ack_meta1     <= dma_ack_d2_q;
+        dma_ack_meta1     <= dma_ack_d3_q;
         dma_ack_meta2     <= dma_ack_meta1;
         sb_dma8_ch_meta1  <= sb_dma8_ch_aud;  sb_dma8_ch_meta2  <= sb_dma8_ch_meta1;
         sb_dma16_ch_meta1 <= sb_dma16_ch_aud; sb_dma16_ch_meta2 <= sb_dma16_ch_meta1;
         gf1_dma_ch_meta1  <= gf1_dma_ch_aud;  gf1_dma_ch_meta2  <= gf1_dma_ch_meta1;
         sb_irq_num_meta1  <= sb_irq_num_aud;  sb_irq_num_meta2  <= sb_irq_num_meta1;
         gf1_irq_num_meta1 <= gf1_irq_num_aud; gf1_irq_num_meta2 <= gf1_irq_num_meta1;
-        sb_irq_meta1      <= sb_irq_pend_aud; sb_irq_meta2      <= sb_irq_meta1;
-        gf1_irq_meta1     <= gf1_irq_pend_aud; gf1_irq_meta2    <= gf1_irq_meta1;
+        sb_irq_meta1      <= sb_irq_pend_aud_q; sb_irq_meta2    <= sb_irq_meta1;
+        gf1_irq_meta1     <= gf1_irq_pend_aud_q; gf1_irq_meta2  <= gf1_irq_meta1;
         mfben_meta1       <= awe_mfben_aud;   mfben_meta2       <= mfben_meta1;
 
         if (dev_rst_cpu) begin
@@ -554,12 +555,16 @@ module audio_subsys
         dma_req_meta2 <= dma_req_meta1;
 
         if (dev_rst_aud) begin
+            aud_dma_req_q      <= 3'd0;
+            sb_irq_pend_aud_q  <= 1'b0;
+            gf1_irq_pend_aud_q <= 1'b0;
             io_ack_aud_q       <= 1'b0;
             io_servicing_aud_q <= 1'b0;
             io_rdata_aud_q     <= 16'd0;
             dma_ack_aud_q      <= 3'd0;
             dma_ack_d1_q       <= 3'd0;
             dma_ack_d2_q       <= 3'd0;
+            dma_ack_d3_q       <= 3'd0;
             dma_ack_pulse      <= 3'd0;
             sb_reg_rd          <= 1'b0;
             sb_reg_wr          <= 1'b0;
@@ -568,6 +573,9 @@ module audio_subsys
             emu_reg_req        <= 1'b0;
             gf1_reg_req        <= 1'b0;
         end else begin
+            aud_dma_req_q      <= aud_dma_req;
+            sb_irq_pend_aud_q  <= sb_irq_pend_aud;
+            gf1_irq_pend_aud_q <= gf1_irq_pend_aud;
             sb_reg_rd     <= 1'b0;
             sb_reg_wr     <= 1'b0;
             opl_reg_rd    <= 1'b0;
@@ -576,9 +584,10 @@ module audio_subsys
             gf1_reg_req   <= 1'b0;
             dma_ack_pulse <= 3'd0;
 
-            // DMA acknowledge pulses in clk_aud (delay ack toggle 2 cycles so aud_dma_req settles first)
+            // DMA acknowledge pulses in clk_aud (delay ack toggle 3 cycles so aud_dma_req_q settles 1 cycle ahead)
             dma_ack_d1_q <= dma_ack_aud_q;
             dma_ack_d2_q <= dma_ack_d1_q;
+            dma_ack_d3_q <= dma_ack_d2_q;
             for (int k = 0; k < 3; k++) begin
                 if (dma_req_meta2[k] != dma_ack_aud_q[k]) begin
                     dma_ack_aud_q[k] <= dma_req_meta2[k];

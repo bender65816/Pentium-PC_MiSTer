@@ -504,7 +504,7 @@ module sb16_dsp #(
         dfifo_push_ev_c = 1'b0;
         dfifo_wval_c    = 16'd0;
         if (dma8_ack) begin
-            if (!e2_dma_pend_q) begin
+            if (!e2_dma_pend_q && dma_run_q) begin
                 if (dma_is16_q && dma16_folded) begin
                     if (fold_hi_q) begin
                         dfifo_push_ev_c = 1'b1;
@@ -515,7 +515,7 @@ module sb16_dsp #(
                     dfifo_wval_c    = {8'h00, dma8_wdata};
                 end
             end
-        end else if (dma16_ack) begin
+        end else if (dma16_ack && dma_run_q) begin
             dfifo_push_ev_c = 1'b1;
             dfifo_wval_c    = dma16_wdata;
         end
@@ -855,7 +855,8 @@ module sb16_dsp #(
                     8'hD4, 8'hD6: dma_paused_q    <= 1'b0;
                     8'hD1:        spkr_on_q       <= 1'b1;
                     8'hD3:        spkr_on_q       <= 1'b0;
-                    8'hD9, 8'hDA: dma_exit_auto_q <= 1'b1;
+                    8'hD9:        if (dma_is16_q)  dma_exit_auto_q <= 1'b1;
+                    8'hDA:        if (!dma_is16_q) dma_exit_auto_q <= 1'b1;
                     8'hE1:        e1_pend_q       <= 1'b1;
                     8'hE2: begin
                         e2_val_q      <= e2_calc(e2_val_q, a0, e2_cnt_q);
@@ -877,7 +878,7 @@ module sb16_dsp #(
             if (dma8_ack) begin
                 if (e2_dma_pend_q) begin
                     e2_dma_pend_q <= 1'b0;
-                end else if (dma_is16_q && dma16_folded) begin
+                end else if (dma_run_q && dma_is16_q && dma16_folded) begin
                     if (!fold_hi_q) begin
                         fold_lo_q <= dma8_wdata;
                         fold_hi_q <= 1'b1;

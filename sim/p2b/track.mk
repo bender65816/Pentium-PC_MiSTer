@@ -3,8 +3,10 @@
 #
 # Track P2B full-motherboard integrated Verilator simulation rules.
 
-P2B_BUILD := build/p2b
-P2B_BIN   := $(P2B_BUILD)/Vtb_motherboard_wrap
+P2B_BUILD      := build/p2b
+P2B_BIN        := $(P2B_BUILD)/Vtb_motherboard_wrap
+P2B_ET6K_BUILD := build/p2b_et6000
+P2B_ET6K_BIN   := $(P2B_ET6K_BUILD)/Vtb_motherboard_wrap
 
 P2B_SV := \
 	$(ROOT)/rtl/pkg/ddr3_map_pkg.sv \
@@ -51,6 +53,13 @@ P2B_SV := \
 	$(ROOT)/rtl/isa/kbc_8042.sv \
 	$(ROOT)/rtl/isa/mpu401_game_lm78.sv \
 	$(ROOT)/rtl/isa/superio_w83977tf.sv \
+	$(ROOT)/rtl/video/et6000_00_pkg.sv \
+	$(ROOT)/rtl/video/et6000_acl.sv \
+	$(ROOT)/rtl/video/et6000_bios_rom.sv \
+	$(ROOT)/rtl/video/et6000_mdram_ctrl.sv \
+	$(ROOT)/rtl/video/et6000_scanout.sv \
+	$(ROOT)/rtl/video/et6000_top.sv \
+	$(ROOT)/rtl/video/et6000_vga_dac.sv \
 	$(ROOT)/rtl/video/mga2064w_00_pkg.sv \
 	$(ROOT)/rtl/video/mga2064w_vga_dac.sv \
 	$(ROOT)/rtl/video/mga2064w_scanout.sv \
@@ -71,7 +80,7 @@ P2B_SV := \
 	$(ROOT)/rtl/pentium_pc_top.sv \
 	p2b/tb_motherboard_wrap.sv
 
-.PHONY: test-p2b
+.PHONY: test-p2b test-p2b-et6000
 
 $(P2B_BIN): $(P2B_SV) p2b/tb_motherboard_soc.cpp
 	@mkdir -p $(P2B_BUILD) /tmp/pentium_shots
@@ -81,6 +90,21 @@ $(P2B_BIN): $(P2B_SV) p2b/tb_motherboard_soc.cpp
 		--Mdir $(P2B_BUILD) --top-module tb_motherboard_wrap \
 		$(P2B_SV) p2b/tb_motherboard_soc.cpp
 
-test-p2b: $(P2B_BIN)
+$(P2B_ET6K_BIN): $(P2B_SV) p2b/tb_motherboard_soc.cpp
+	@mkdir -p $(P2B_ET6K_BUILD) /tmp/pentium_shots
+	$(VERILATOR) --cc --exe --build -j 0 -O3 \
+		-GENABLE_AWE32=0 -GENABLE_GUS=0 -GENABLE_ET6000=1 \
+		-CFLAGS "-DPENTIUM_VIDEO_ET6000=1" \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		--x-assign 0 --x-initial 0 \
+		--Mdir $(P2B_ET6K_BUILD) --top-module tb_motherboard_wrap \
+		$(P2B_SV) p2b/tb_motherboard_soc.cpp
+
+test-p2b-et6000: $(P2B_ET6K_BIN)
+	@mkdir -p /tmp/pentium_shots
+	./$(P2B_ET6K_BIN)
+
+test-p2b: $(P2B_BIN) $(P2B_ET6K_BIN)
 	@mkdir -p /tmp/pentium_shots
 	./$(P2B_BIN)
+	./$(P2B_ET6K_BIN)

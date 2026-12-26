@@ -186,6 +186,16 @@ set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "em
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio"
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio|*"
 
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029|*"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029|*"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029|*"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|rtl8029_pci:u_rtl8029"
+
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio|*"
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"

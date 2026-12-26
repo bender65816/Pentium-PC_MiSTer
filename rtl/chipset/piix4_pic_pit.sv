@@ -113,22 +113,55 @@ module piix4_pic_pit #(
     assign nmi_out     = iochk_lat_q && !nmi_mask_70;
 
     // -------------------------------------------------------------------------
-    // 8254 3-Channel PIT (0x40..0x43): 16x16 M10K (Port A R/W + Port B RO)
+    // 8254 3-Channel PIT (0x40..0x43): 16x16 RAM (Port A R/W + Port B RO)
     //   0..2: cnt[0..2], 4..6: reload[0..2], 8..10: latch[0..2], 12..14: {stat, wr_lsb}
     // -------------------------------------------------------------------------
-    (* ramstyle = "M10K" *) logic [15:0] pit_ram [0:15];
     logic [3:0]  pit_a_addr, pit_b_addr;
     logic        pit_a_we;
     logic [15:0] pit_a_wdata, pit_rdata_a_q, pit_rdata_b_q;
 
-    always_ff @(posedge clk_cpu) begin
-        if (pit_a_we) pit_ram[pit_a_addr] <= pit_a_wdata;
-        pit_rdata_a_q <= pit_ram[pit_a_addr];
-    end
+    generate
+        if (!DOS_ULTIMATE) begin : gen_pit_m10k
+            (* ramstyle = "M10K" *) logic [15:0] pit_ram [0:15];
 
-    always_ff @(posedge clk_cpu) begin
-        pit_rdata_b_q <= pit_ram[pit_b_addr];
-    end
+            always_ff @(posedge clk_cpu) begin
+                if (pit_a_we) pit_ram[pit_a_addr] <= pit_a_wdata;
+                pit_rdata_a_q <= pit_ram[pit_a_addr];
+            end
+
+            always_ff @(posedge clk_cpu) begin
+                pit_rdata_b_q <= pit_ram[pit_b_addr];
+            end
+        end else begin : gen_pit_mlab
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] pit_ram_a [0:15];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] pit_ram_b [0:15];
+            logic        pit_wp_q;
+            logic [3:0]  pit_wa_q;
+            logic [15:0] pit_wd_q;
+
+            always_ff @(posedge clk_cpu) begin
+                if (pit_wp_q) begin
+                    pit_ram_a[pit_wa_q] <= pit_wd_q;
+                    pit_ram_b[pit_wa_q] <= pit_wd_q;
+                end
+                if (pit_a_we) begin
+                    pit_wa_q <= pit_a_addr;
+                    pit_wd_q <= pit_a_wdata;
+                end
+                pit_rdata_a_q <= pit_a_we ? pit_a_wdata :
+                                 (pit_wp_q && (pit_wa_q == pit_a_addr)) ? pit_wd_q :
+                                                                          pit_ram_a[pit_a_addr];
+                pit_rdata_b_q <= (pit_a_we && (pit_a_addr == pit_b_addr)) ? pit_a_wdata :
+                                 (pit_wp_q && (pit_wa_q   == pit_b_addr)) ? pit_wd_q    :
+                                                                            pit_ram_b[pit_b_addr];
+            end
+
+            always_ff @(posedge clk_cpu) begin
+                if (rst) pit_wp_q <= 1'b0;
+                else     pit_wp_q <= pit_a_we;
+            end
+        end
+    endgenerate
 
     logic [2:0]  pit_latched_q;
     logic [2:0]  pit_stat_lat_q;

@@ -100,8 +100,7 @@ module mpu401_game_lm78 #(
     logic [7:0] c2h_cnt_q;
     logic [7:0] active_tracks_q;
 
-    // 8 play tracks in reset-free 8x10 M10K ({dlen[1:0], cnt[7:0]}) + conductor + overflow.
-    (* ramstyle = "M10K" *) logic [9:0] trk_ram [0:7];
+    // 8 play tracks in reset-free 8x10 RAM ({dlen[1:0], cnt[7:0]}) + conductor + overflow.
     logic [9:0] trk_ram_q;
     logic [2:0] trk_raddr_c, trk_waddr_c;
     logic       trk_we_c;
@@ -354,60 +353,71 @@ module mpu401_game_lm78 #(
         MC_AF    = 5'd16, MC_B8    = 5'd17, MC_BA    = 5'd18, MC_D0D7  = 5'd19,
         MC_DF    = 5'd20, MC_PARAM = 5'd21, MC_TB    = 5'd22;
 
-    (* romstyle = "M10K" *) logic [7:0] mpu_lm78_rom [0:511];
+    function automatic logic [7:0] mpu_cmd_rom_fn(input logic [7:0] b);
+        logic [4:0] act;
+        logic       clr_t;
+        act   = MC_NONE;
+        clr_t = 1'b0;
+        case (b)
+            8'hFF: begin act = MC_FF; clr_t = 1'b1; end
+            8'h3F: act = MC_3F;
+            8'h05: act = MC_05;
+            8'h0A: begin act = MC_0A; clr_t = 1'b1; end
+            8'h0B: act = MC_0B;
+            8'h22: act = MC_22;
+            8'h11, 8'h12: act = MC_REC0;
+            8'h8E: act = MC_8E;
+            8'h8F: act = MC_8F;
+            8'h94: act = MC_94;
+            8'h95: act = MC_95;
+            8'hA0, 8'hA1, 8'hA2, 8'hA3,
+            8'hA4, 8'hA5, 8'hA6, 8'hA7: act = MC_A0A7;
+            8'hAB: act = MC_AB;
+            8'hAC: act = MC_AC;
+            8'hAD: act = MC_AD;
+            8'hAF: act = MC_AF;
+            8'hB8: begin act = MC_B8; clr_t = 1'b1; end
+            8'hBA: act = MC_BA;
+            8'hD0, 8'hD1, 8'hD2, 8'hD3,
+            8'hD4, 8'hD5, 8'hD6, 8'hD7: act = MC_D0D7;
+            8'hDF: act = MC_DF;
+            8'hE0, 8'hE1, 8'hE2, 8'hE4, 8'hE6,
+            8'hE7, 8'hEC, 8'hED, 8'hEE, 8'hEF: act = MC_PARAM;
+            default: if ((b >= 8'hC2) && (b <= 8'hC8)) act = MC_TB;
+        endcase
+        return {2'b00, clr_t, act};
+    endfunction
+
     logic [7:0] lm78_rom_q, mpu_cmd_dec_q;
 
-    initial begin
-        for (int i = 0; i < 512; i = i + 1) mpu_lm78_rom[i] = 8'h00;
-        mpu_lm78_rom[9'h020] = 8'hAF; mpu_lm78_rom[9'h021] = 8'h9C;
-        mpu_lm78_rom[9'h022] = 8'hCE; mpu_lm78_rom[9'h023] = 8'hBA;
-        mpu_lm78_rom[9'h024] = 8'hBC; mpu_lm78_rom[9'h025] = 8'h48;
-        mpu_lm78_rom[9'h026] = 8'h78; mpu_lm78_rom[9'h027] = 8'h23;
-        mpu_lm78_rom[9'h028] = 8'hE1; mpu_lm78_rom[9'h029] = 8'hE1;
-        mpu_lm78_rom[9'h02A] = 8'hFF; mpu_lm78_rom[9'h049] = 8'h40;
-
-        for (int i = 0; i < 256; i = i + 1) begin
-            logic [7:0] b;
-            logic [4:0] act;
-            logic       clr_t;
-            b     = i[7:0];
-            act   = MC_NONE;
-            clr_t = 1'b0;
-            case (b)
-                8'hFF: begin act = MC_FF; clr_t = 1'b1; end
-                8'h3F: act = MC_3F;
-                8'h05: act = MC_05;
-                8'h0A: begin act = MC_0A; clr_t = 1'b1; end
-                8'h0B: act = MC_0B;
-                8'h22: act = MC_22;
-                8'h11, 8'h12: act = MC_REC0;
-                8'h8E: act = MC_8E;
-                8'h8F: act = MC_8F;
-                8'h94: act = MC_94;
-                8'h95: act = MC_95;
-                8'hA0, 8'hA1, 8'hA2, 8'hA3,
-                8'hA4, 8'hA5, 8'hA6, 8'hA7: act = MC_A0A7;
-                8'hAB: act = MC_AB;
-                8'hAC: act = MC_AC;
-                8'hAD: act = MC_AD;
-                8'hAF: act = MC_AF;
-                8'hB8: begin act = MC_B8; clr_t = 1'b1; end
-                8'hBA: act = MC_BA;
-                8'hD0, 8'hD1, 8'hD2, 8'hD3,
-                8'hD4, 8'hD5, 8'hD6, 8'hD7: act = MC_D0D7;
-                8'hDF: act = MC_DF;
-                8'hE0, 8'hE1, 8'hE2, 8'hE4, 8'hE6,
-                8'hE7, 8'hEC, 8'hED, 8'hEE, 8'hEF: act = MC_PARAM;
-                default: if ((b >= 8'hC2) && (b <= 8'hC8)) act = MC_TB;
-            endcase
-            mpu_lm78_rom[{1'b1, b}] = {2'b00, clr_t, act};
+    generate
+        if (!USE_MLAB) begin : gen_mpu_lm78_rom
+            (* romstyle = "M10K" *) logic [7:0] mpu_lm78_rom [0:511];
+            initial begin
+                for (int i = 0; i < 256; i = i + 1) mpu_lm78_rom[i] = 8'h00;
+                mpu_lm78_rom[9'h020] = 8'hAF; mpu_lm78_rom[9'h021] = 8'h9C;
+                mpu_lm78_rom[9'h022] = 8'hCE; mpu_lm78_rom[9'h023] = 8'hBA;
+                mpu_lm78_rom[9'h024] = 8'hBC; mpu_lm78_rom[9'h025] = 8'h48;
+                mpu_lm78_rom[9'h026] = 8'h78; mpu_lm78_rom[9'h027] = 8'h23;
+                mpu_lm78_rom[9'h028] = 8'hE1; mpu_lm78_rom[9'h029] = 8'hE1;
+                mpu_lm78_rom[9'h02A] = 8'hFF; mpu_lm78_rom[9'h049] = 8'h40;
+                for (int i = 0; i < 256; i = i + 1) mpu_lm78_rom[{1'b1, i[7:0]}] = mpu_cmd_rom_fn(i[7:0]);
+            end
+            always_ff @(posedge clk_cpu) begin
+                lm78_rom_q    <= mpu_lm78_rom[{1'b0, lm78_idx_q}];
+                mpu_cmd_dec_q <= mpu_lm78_rom[{1'b1, io_wdata}];
+            end
+        end else begin : gen_mpu_only_rom
+            (* romstyle = "M10K" *) logic [7:0] mpu_lm78_rom [0:255];
+            initial begin
+                for (int i = 0; i < 256; i = i + 1) mpu_lm78_rom[i] = mpu_cmd_rom_fn(i[7:0]);
+            end
+            assign lm78_rom_q = 8'hFF;
+            always_ff @(posedge clk_cpu) begin
+                mpu_cmd_dec_q <= mpu_lm78_rom[io_wdata];
+            end
         end
-    end
-
-    always_ff @(posedge clk_cpu) begin
-        lm78_rom_q    <= mpu_lm78_rom[{1'b0, lm78_idx_q}];
-        mpu_cmd_dec_q <= mpu_lm78_rom[{1'b1, io_wdata}];
-    end
+    endgenerate
 
     wire [4:0] mpu_cmd_act = mpu_cmd_dec_q[4:0];
     wire       mpu_cmd_clr = mpu_cmd_dec_q[5];
@@ -419,10 +429,10 @@ module mpu401_game_lm78 #(
     wire [7:0] lm78_rdata = io_addr_lsb ? lm78_data_val : lm78_idx_q;
 
     always_comb begin
-        if (io_sel_mpu)       io_rdata = mpu_rdata;
-        else if (io_sel_game) io_rdata = game_rdata;
-        else if (io_sel_lm78) io_rdata = lm78_rdata;
-        else                  io_rdata = 8'hFF;
+        if (io_sel_mpu)                      io_rdata = mpu_rdata;
+        else if (io_sel_game)                io_rdata = game_rdata;
+        else if (!USE_MLAB && io_sel_lm78)   io_rdata = lm78_rdata;
+        else                                 io_rdata = 8'hFF;
     end
 
     wire [1:0] cur_stat_dlen  = midi_data_len(mpu_wr_byte_q);
@@ -486,10 +496,36 @@ module mpu401_game_lm78 #(
         end
     end
 
-    always_ff @(posedge clk_cpu) begin
-        if (trk_we_c) trk_ram[trk_waddr_c] <= trk_wdata_c;
-        trk_ram_q <= trk_ram[trk_raddr_c];
-    end
+    generate
+        if (!USE_MLAB) begin : gen_trk_m10k
+            (* ramstyle = "M10K" *) logic [9:0] trk_ram [0:7];
+            always_ff @(posedge clk_cpu) begin
+                if (trk_we_c) trk_ram[trk_waddr_c] <= trk_wdata_c;
+                trk_ram_q <= trk_ram[trk_raddr_c];
+            end
+        end else begin : gen_trk_mlab
+            (* ramstyle = "MLAB, no_rw_check" *) logic [9:0] trk_ram [0:7];
+            logic       trk_wp_q;
+            logic [2:0] trk_wa_q;
+            logic [9:0] trk_wd_q;
+
+            always_ff @(posedge clk_cpu) begin
+                if (trk_wp_q) trk_ram[trk_wa_q] <= trk_wd_q;
+                if (trk_we_c) begin
+                    trk_wa_q <= trk_waddr_c;
+                    trk_wd_q <= trk_wdata_c;
+                end
+                trk_ram_q <= (trk_we_c && (trk_waddr_c == trk_raddr_c)) ? trk_wdata_c :
+                             (trk_wp_q && (trk_wa_q    == trk_raddr_c)) ? trk_wd_q    :
+                                                                          trk_ram[trk_raddr_c];
+            end
+
+            always_ff @(posedge clk_cpu) begin
+                if (rst) trk_wp_q <= 1'b0;
+                else     trk_wp_q <= trk_we_c;
+            end
+        end
+    endgenerate
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
@@ -874,7 +910,7 @@ module mpu401_game_lm78 #(
             end
 
             // ---- LM78 Hardware Monitor Stub (0x295/0x296) ----
-            if (pci_ce && io_sel_lm78 && io_wr) begin
+            if (!USE_MLAB && pci_ce && io_sel_lm78 && io_wr) begin
                 if (!io_addr_lsb) begin
                     lm78_idx_q <= io_wdata;
                 end else begin

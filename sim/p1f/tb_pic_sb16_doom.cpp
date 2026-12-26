@@ -14,7 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -305,6 +307,86 @@ int main(int argc, char** argv) {
     uint8_t vmaj = env.io_inb(0x022A);
     uint8_t vmin = env.io_inb(0x022A);
     CHECK(vmaj == 0x04u && vmin == 0x05u, "SB16 DSP version %u.%02u != 4.05", vmaj, vmin);
+
+    // 1a. Verify SB16 DSP 0xE3 copyright string (M10K under USE_MLAB=0, LUT ROM under USE_MLAB=1)
+    env.io_outb(0x022C, 0xE3u);
+    std::string copy_str;
+    for (int i = 0; i < 40; ++i) {
+        int rg = 0;
+        while ((env.io_inb(0x022E) & 0x80u) == 0u && rg++ < 200) env.tick();
+        CHECK(rg < 200, "SB16 0xE3 read timeout at byte %d", i);
+        uint8_t ch = env.io_inb(0x022A);
+        if (ch == 0x00u) break;
+        copy_str.push_back(static_cast<char>(ch));
+    }
+    CHECK(copy_str == "COPYRIGHT (C) CREATIVE LABS",
+          "SB16 0xE3 copyright mismatch: '%s'", copy_str.c_str());
+
+    // 1b. Verify CTL0028 ISA PnP v1.0a serial isolation & resource ROM (LUT ROM under USE_MLAB=1)
+    env.io_outb(0x0279, 0x00u);
+    env.io_outb(0x0279, 0x00u);
+    uint8_t pnp_lfsr = 0x6Au;
+    for (int i = 0; i < 32; ++i) {
+        env.io_outb(0x0279, pnp_lfsr);
+        uint8_t b7 = (pnp_lfsr ^ (pnp_lfsr >> 1)) & 1u;
+        pnp_lfsr = static_cast<uint8_t>((pnp_lfsr >> 1) | (b7 << 7));
+    }
+    env.io_outb(0x0279, 0x00u); env.io_outb(0x0A79, 0x82u); // RD_DATA = 0x20B
+    env.io_outb(0x0279, 0x03u); env.io_outb(0x0A79, 0x00u); // Wake CSN 0
+    env.io_outb(0x0279, 0x01u); // Serial Isolation
+    uint64_t pnp_ser_lo = 0;
+    uint8_t  pnp_ser_csum = 0, pnp_exp_csum = 0x6Au;
+    for (int bit = 0; bit < 72; ++bit) {
+        uint8_t b0 = env.io_inb(0x020B);
+        uint8_t b1 = env.io_inb(0x020B);
+        uint8_t bv = (b0 == 0x55u && b1 == 0xAAu) ? 1u : 0u;
+        if (bit < 64) {
+            if (bv) pnp_ser_lo |= (1ULL << bit);
+            pnp_exp_csum = static_cast<uint8_t>(((((pnp_exp_csum ^ (pnp_exp_csum >> 1)) & 1u) ^ bv) << 7) | (pnp_exp_csum >> 1));
+        } else if (bv) {
+            pnp_ser_csum |= static_cast<uint8_t>(1u << (bit - 64));
+        }
+    }
+    CHECK(static_cast<uint32_t>(pnp_ser_lo & 0xFFFFFFFFULL) == 0x28008C0Eu &&
+          pnp_ser_csum == 0xE6u && pnp_ser_csum == pnp_exp_csum,
+          "CTL0028 PnP Serial ID mismatch: id=0x%08X csum=0x%02X exp=0x%02X",
+          static_cast<uint32_t>(pnp_ser_lo & 0xFFFFFFFFULL), pnp_ser_csum, pnp_exp_csum);
+    env.io_outb(0x0279, 0x06u); env.io_outb(0x0A79, 0x01u); // Assign CSN 1
+    env.io_outb(0x0279, 0x03u); env.io_outb(0x0A79, 0x01u); // Wake[1] rewinds to 9-byte header
+    env.io_outb(0x0279, 0x04u);
+    uint8_t pnp_hdr[9] = {};
+    for (int i = 0; i < 9; ++i) pnp_hdr[i] = env.io_inb(0x020B);
+    CHECK(pnp_hdr[0] == 0x0Eu && pnp_hdr[1] == 0x8Cu && pnp_hdr[2] == 0x00u &&
+          pnp_hdr[3] == 0x28u && pnp_hdr[8] == 0xE6u,
+          "CTL0028 PnP Wake[1] header mismatch: %02X %02X %02X %02X .. %02X",
+          pnp_hdr[0], pnp_hdr[1], pnp_hdr[2], pnp_hdr[3], pnp_hdr[8]);
+    std::vector<uint8_t> pnp_res;
+    uint8_t pnp_rsum = 0;
+    while (pnp_res.size() < 128) {
+        uint8_t b = env.io_inb(0x020B);
+        pnp_res.push_back(b);
+        pnp_rsum = static_cast<uint8_t>(pnp_rsum + b);
+        if (b == 0x79u) {
+            uint8_t cb = env.io_inb(0x020B);
+            pnp_res.push_back(cb);
+            pnp_rsum = static_cast<uint8_t>(pnp_rsum + cb);
+            break;
+        }
+    }
+    CHECK(pnp_res.size() == 79u && pnp_res[0] == 0x0Au && pnp_res[77] == 0x79u && pnp_rsum == 0x00u,
+          "CTL0028 PnP resource ROM mismatch: len=%zu sum=0x%02X", pnp_res.size(), pnp_rsum);
+    env.io_outb(0x0279, 0x02u); env.io_outb(0x0A79, 0x02u); // Return to Wait-for-Key
+
+    // 1c. Verify DOS_ULTIMATE=1 dual-read MLAB pit_ram (Ch2 count/latch/readback)
+    env.io_outb(0x0043, 0xB4u); // Ch2 Mode 2 LSB/MSB
+    env.io_outb(0x0042, 0x34u);
+    env.io_outb(0x0042, 0x12u); // Reload = 0x1234
+    for (int i = 0; i < 200; ++i) env.tick();
+    env.io_outb(0x0043, 0x80u); // Latch Ch2 count
+    uint16_t pit_c2 = static_cast<uint16_t>(env.io_inb(0x0042)) |
+                      (static_cast<uint16_t>(env.io_inb(0x0042)) << 8);
+    CHECK(pit_c2 > 0x1200u && pit_c2 <= 0x1234u, "DOS_ULTIMATE MLAB pit_ram Ch2 latch mismatch: 0x%04X", pit_c2);
+    std::printf("  PASS: SB16 0xE3 copyright ROM, CTL0028 ISA PnP (79B resource ROM), & DOS_ULTIMATE MLAB pit_ram\n");
 
     // Silence OPL3 so 44.1 kHz pcm_out carries pure SB16 voice output (scale = 24 * 4 = 96)
     env.io_outb(0x038A, 0x05u); env.io_outb(0x038B, 0x01u);

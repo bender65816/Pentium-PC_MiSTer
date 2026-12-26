@@ -550,6 +550,13 @@ void test_w83977tf_pnp(TestBench& sim) {
     check_eq("LDN0 IRQ6", sim.w83977_rd(0x70), 6);
     check_eq("LDN0 DMA2", sim.w83977_rd(0x74), 2);
 
+#if defined(USE_MLAB) && USE_MLAB
+    // Under USE_MLAB=1, unconnected COM2 (0x2F8) is swept while COM1 (0x3F8) remains 100% active.
+    bool claimed_com2 = true;
+    (void)sim.isa_inb(0x2F8, &claimed_com2);
+    check_true("USE_MLAB=1 sweeps unconnected COM2 0x2F8 (unclaimed)", !claimed_com2);
+    sim.w83977_lock();
+#else
     // Relocate LDN 3 (COM2) from 0x2F8/IRQ3 to 0x2E8/IRQ5.
     sim.w83977_wr(0x07, 0x03);
     check_eq("LDN3 default base lo", sim.w83977_rd(0x61), 0xF8);
@@ -584,6 +591,7 @@ void test_w83977tf_pnp(TestBench& sim) {
     sim.w83977_wr(0x61, 0xF8);
     sim.w83977_wr(0x70, 3);
     sim.w83977_lock();
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -851,6 +859,14 @@ void test_lpt1_ecp_covox(TestBench& sim) {
     check_eq("Covox 0x00 aux_pcm_l (-16384)", static_cast<uint32_t>(static_cast<uint16_t>(sim.dut.aux_pcm_l)),
              static_cast<uint32_t>(static_cast<uint16_t>(-16384)));
 
+#if defined(USE_MLAB) && USE_MLAB
+    // Under USE_MLAB=1, standard SPP 0x378..0x37A + Covox stay active while ECP/EPP FIFOs are trimmed.
+    sim.isa_outb(0x378, 0x5A);
+    sim.isa_outb(0x37A, 0x0C);
+    check_eq("LPT1 SPP DATA 0x378 readback", sim.isa_inb(0x378), 0x5A);
+    check_eq("LPT1 SPP STATUS 0x379 ready", sim.isa_inb(0x379) & 0xF8, 0xD8);
+    check_eq("LPT1 DRQ3 idle under USE_MLAB=1", (sim.dut.isa_drq >> 3) & 1, 0);
+#else
     // EPP address & data register read/write.
     sim.isa_outb(0x37B, 0x42);
     sim.isa_outb(0x37C, 0x99);
@@ -897,6 +913,7 @@ void test_lpt1_ecp_covox(TestBench& sim) {
     sim.isa_outb(0x37A, 0x0C); // SLCTIN=1 rising edge -> pushes 0xC0 into DSS FIFO
     sim.tick_pci(6000);
     check_eq("LPT1 DSS 7kHz playback 0xC0 (+8192)", static_cast<uint32_t>(static_cast<int16_t>(sim.dut.aux_pcm_l)), 8192);
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -1181,6 +1198,11 @@ void test_mpu401_game_lm78(TestBench& sim) {
     check_true("Gameport Joy0 Y (+64 -> ~792 us)", axis_us[1] >= 790 && axis_us[1] <= 794);
     check_true("Gameport Joy1 X (Right -> ~1044 us)", axis_us[2] >= 1042 && axis_us[2] <= 1046);
 
+#if defined(USE_MLAB) && USE_MLAB
+    bool lm78_claimed = true;
+    (void)sim.isa_inb(0x296, &lm78_claimed);
+    check_true("USE_MLAB=1 stubs unused LM78 0x295/0x296 (unclaimed)", !lm78_claimed);
+#else
     // 6. LM78 Hardware Monitor Stub (0x295/0x296).
     auto lm78_rd = [&](uint8_t reg) -> uint8_t {
         sim.isa_outb(0x295, reg);
@@ -1193,6 +1215,7 @@ void test_mpu401_game_lm78(TestBench& sim) {
     check_eq("LM78 Temp 35C (0x23)", lm78_rd(0x27), 0x23);
     check_eq("LM78 Fan1 3000RPM (0xE1)", lm78_rd(0x28), 0xE1);
     check_eq("LM78 DevID (0x40)", lm78_rd(0x49), 0x40);
+#endif
 }
 
 } // namespace

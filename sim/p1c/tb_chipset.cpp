@@ -88,6 +88,8 @@ struct ChipsetEnv {
         dut.isa_claim = 0; dut.isa_iochrdy = 1; dut.isa_iochk_n = 1;
         dut.isa_rdata = 0xFFFFFFFFu; dut.isa_irq = 0; dut.isa_drq = 0;
         dut.ddr_ready = 1; dut.ddr_rvalid = 0; dut.ddr_rdata = 0;
+        dut.nic_ddr_valid = 0; dut.nic_ddr_we = 0; dut.nic_ddr_addr = 0;
+        dut.nic_ddr_wdata = 0; dut.nic_ddr_be = 0;
 
         // Populate mock Matrox 00:09.0 PCI config
         mga_cfg[0] = 0x0519102Bu; // VID=102B, DID=0519
@@ -666,12 +668,14 @@ int main(int argc, char** argv) {
     env.mem_write32(0xE0000000u, 0xDEADBEEFu);
     env.check(env.mem_read32(0xE0000000u) == 0xDEADBEEFu, "T2: External PCI MMIO write/read forwarding");
 
+#if !defined(DOS_ULTIMATE) || !DOS_ULTIMATE
     // Test Fn2 UHCI BAR4 sizing & empty 2-port I/O stub
     env.pci_cfg_wr32(0, 1, 2, 0x20, 0xFFFFFFFFu);
     env.check(env.pci_cfg_rd32(0, 1, 2, 0x20) == 0xFFFFFFE1u, "T2: PIIX4 Fn2 UHCI BAR4 32-byte I/O size probe");
     env.pci_cfg_wr32(0, 1, 2, 0x20, 0x0000D001u);
     env.pci_cfg_wr8(0, 1, 2, 0x04, 0x01u); // IOSE
     env.check(env.io_inw(0xD010) == 0x0080u && env.io_inw(0xD012) == 0x0080u, "T2: UHCI PORTSC1/2 empty = 0x0080");
+#endif
 
     // =========================================================================
     // TEST 3: DRB0..5 sizing, DRB3/DRB4 cascade writes, float above cfg_ram_sz
@@ -955,6 +959,7 @@ int main(int argc, char** argv) {
     env.check(tmr1 > tmr0 && (tmr1 - tmr0) >= 9 && (tmr1 - tmr0) <= 14 && (tmr1 >> 24) == 0,
               "T10: ACPI 24-bit 3.579545 MHz PMTMR increments at exact NCO rate");
 
+#if !defined(DOS_ULTIMATE) || !DOS_ULTIMATE
     // Enable SMBus at 0x5000
     env.pci_cfg_wr32(0, 1, 3, 0x90, 0x00005001u); // SMBBA = 0x5000
     env.pci_cfg_wr8(0, 1, 3, 0xD2, 0x01u);        // SMB_HST_EN = 1
@@ -979,6 +984,7 @@ int main(int argc, char** argv) {
     uint8_t nack_st = 0;
     (void)smb_read_byte(0x52, 0, &nack_st);
     env.check((nack_st & 0x04u) != 0, "T10: SMBus returns DEV_ERR on unpopulated slave 0x52");
+#endif
 
     // ACPI S5 soft-off via PMCNTRL (SUS_EN=bit13, SUS_TYP=000 -> 0x2000)
     env.check(env.dut.acpi_soft_off == 0, "T10: acpi_soft_off idle 0");
@@ -1650,6 +1656,211 @@ int main(int argc, char** argv) {
               vec_isr_mismatches == 0ULL && spurious_int0d == 0ULL &&
               spurious_other == 0ULL && lost_edges == 0ULL,
               "T15c: 55,000+ concurrent IRQ0/1/5/12/14 HOST_SPEC_INTA collisions (0 mismatches, 0 spurious, 0 lost edges)");
+
+#if defined(DOS_ULTIMATE) && DOS_ULTIMATE
+    // =========================================================================
+    // TEST 16: DOS_ULTIMATE=1 Zero-Latency NIC DDR3 Mailbox Port (2'd3)
+    //   - Verify 0 added cycles on grant_host_ddr / host_rsp under same-cycle
+    //     contention with nic_ddr_req
+    //   - Verify concurrent Host DRAM + PIIX4 ATA BM-DMA + NIC DDR3 traffic
+    //   - Verify safe drain of in-flight 2'd3 read across NIC soft-reset drop
+    // =========================================================================
+    std::printf("[T16] DOS_ULTIMATE=1 NIC DDR3 mailbox port (0 added host cycles + soft-reset drain)\n");
+    static constexpr uint32_t ENET_BASE = 0x03FE0000u;
+
+    // 16a) Baseline host DRAM read latency with nic_ddr_req idle
+    env.ddr_poke64(DDR3_DRAM_BASE + 0x2000u, 0xCAFEBABE11223344ULL);
+    env.ddr_poke64(ENET_BASE + 0x10u,        0x3130485445435050ULL);
+    env.host_idle();
+    env.dut.nic_ddr_valid = 0;
+    while (!env.dut.h_ready) env.tick();
+
+    uint64_t t0_base = env.cycle;
+    env.dut.h_valid = 1;
+    env.dut.h_is_io = 0;
+    env.dut.h_we    = 0;
+    env.dut.h_addr  = 0x002000u * 8u;
+    env.dut.h_be    = 0xFFu;
+    env.tick();
+    env.host_idle();
+    while (!env.dut.h_rvalid) env.tick();
+    uint64_t lat_base = env.cycle - t0_base;
+    uint64_t h_rd0    = env.dut.h_rdata;
+    env.tick();
+
+    // 16b) Exact same-cycle contention: assert host DRAM read AND nic_ddr_req read together
+    while (!env.dut.h_ready) env.tick();
+    uint64_t t0_cont = env.cycle;
+    env.dut.h_valid          = 1;
+    env.dut.h_is_io          = 0;
+    env.dut.h_we             = 0;
+    env.dut.h_addr           = 0x002000u * 8u;
+    env.dut.h_be             = 0xFFu;
+    env.dut.nic_ddr_valid    = 1;
+    env.dut.nic_ddr_we       = 0;
+    env.dut.nic_ddr_addr     = ENET_BASE + 0x10u;
+    env.dut.nic_ddr_be       = 0xFFu;
+    env.tick(); // Host latches into H_DRAM_REQ; NIC wins idle cycle or waits behind H_DRAM_REQ
+    env.host_idle();
+
+    // Drive a second back-to-back NIC request across H_DRAM_REQ so NIC contends directly with H_DRAM_REQ
+    bool nic_acc1 = (env.dut.nic_ddr_ready != 0);
+    if (nic_acc1) {
+        env.dut.nic_ddr_addr = ENET_BASE + 0x11u;
+        env.ddr_poke64(ENET_BASE + 0x11u, 0xA5A55A5AF00DFACEULL);
+    }
+    bool     saw_nic_rv = false;
+    uint64_t nic_rd_val = 0;
+    uint64_t lat_cont   = 0;
+    uint64_t h_rd1      = 0;
+    for (int g = 0; g < 32; ++g) {
+        env.dut.eval();
+        bool rdy = (env.dut.nic_ddr_valid != 0) && (env.dut.nic_ddr_ready != 0);
+        if (env.dut.nic_ddr_rvalid) {
+            saw_nic_rv = true;
+            nic_rd_val = env.dut.nic_ddr_rdata;
+        }
+        if (lat_cont == 0 && env.dut.h_rvalid) {
+            lat_cont = env.cycle - t0_cont;
+            h_rd1    = env.dut.h_rdata;
+        }
+        if (lat_cont != 0 && saw_nic_rv && !env.dut.nic_ddr_valid) break;
+        env.tick();
+        if (rdy) env.dut.nic_ddr_valid = 0;
+    }
+    env.tick();
+
+    // Also measure direct H_DRAM_REQ vs nic_ddr_req contention on the exact grant cycle:
+    // Start host read on T -> T+1 (H_MEM_DEC) -> T+2 (H_DRAM_REQ), assert nic_ddr_req on T+2!
+    while (!env.dut.h_ready) env.tick();
+    uint64_t t0_exact = env.cycle;
+    env.dut.h_valid = 1;
+    env.dut.h_is_io = 0;
+    env.dut.h_we    = 0;
+    env.dut.h_addr  = 0x002000u * 8u;
+    env.dut.h_be    = 0xFFu;
+    env.tick(); // H_IDLE -> H_MEM_DEC
+    env.host_idle();
+    env.tick(); // H_MEM_DEC -> H_DRAM_REQ
+    env.dut.nic_ddr_valid    = 1;
+    env.dut.nic_ddr_we       = 0;
+    env.dut.nic_ddr_addr     = ENET_BASE + 0x10u;
+    env.dut.nic_ddr_be       = 0xFFu;
+    env.dut.eval();
+    bool nic_blocked_by_host = (env.dut.nic_ddr_ready == 0);
+    uint64_t lat_exact = 0;
+    bool     nic_done_after = false;
+    uint64_t nic_after_val  = 0;
+    for (int g = 0; g < 32; ++g) {
+        env.dut.eval();
+        bool rdy = (env.dut.nic_ddr_valid != 0) && (env.dut.nic_ddr_ready != 0);
+        if (lat_exact == 0 && env.dut.h_rvalid) lat_exact = env.cycle - t0_exact;
+        if (env.dut.nic_ddr_rvalid) { nic_done_after = true; nic_after_val = env.dut.nic_ddr_rdata; }
+        if (lat_exact != 0 && nic_done_after && !env.dut.nic_ddr_valid) break;
+        env.tick();
+        if (rdy) env.dut.nic_ddr_valid = 0;
+    }
+    env.tick();
+    env.check(h_rd0 == 0xCAFEBABE11223344ULL && h_rd1 == h_rd0 &&
+              nic_blocked_by_host && lat_exact == lat_base &&
+              nic_done_after && nic_after_val == 0x3130485445435050ULL,
+              "T16a: Exact H_DRAM_REQ vs nic_ddr_req contention adds 0 cycles to host_rsp & serves NIC read cleanly");
+
+    // 16c) Concurrent Host DRAM R/W + PIIX4 ATA BM-DMA + 64 NIC DDR3 mailbox R/W beats
+    // Re-enable PIIX4 Fn1 BAR4 (0xF000) + HDD0 mount after T14b warm reset
+    env.dut.ide_img_size_0  = env.hdd0.size();
+    env.dut.ide_img_mounted = 1u;
+    env.tick();
+    env.dut.ide_img_mounted = 0u;
+    env.tick();
+    env.pci_cfg_wr32(0, 1, 1, 0x20, 0x0000F001u);
+    env.pci_cfg_wr8(0, 1, 1, 0x04, 0x05u);
+
+    const uint32_t prdt16 = 0x00120000u;
+    env.dram_poke32(prdt16 + 0, 0x00240000u);
+    env.dram_poke32(prdt16 + 4, 0x80000000u | 512u);
+    env.io_outb(0xF000, 0x00u);
+    env.io_outb(0xF002, 0x06u);
+    env.io_outl(0xF004, prdt16);
+    env.io_outb(0x01F2, 1u);
+    env.io_outb(0x01F3, 7u);
+    env.io_outb(0x01F4, 0u);
+    env.io_outb(0x01F5, 0u);
+    env.io_outb(0x01F6, 0xE0u);
+    env.io_outb(0x01F7, 0xC8u); // ATA READ DMA LBA 7
+    env.io_outb(0xF000, 0x09u);
+
+    bool nic_stress_ok = true;
+    for (uint32_t k = 0; k < 32; ++k) {
+        uint64_t pat = 0x3130485400000000ULL ^ (uint64_t(k) * 0x0102030405060709ULL);
+        // NIC write beat
+        env.dut.nic_ddr_valid    = 1;
+        env.dut.nic_ddr_we       = 1;
+        env.dut.nic_ddr_addr     = ENET_BASE + 0x40u + k;
+        env.dut.nic_ddr_wdata    = pat;
+        env.dut.nic_ddr_be       = 0xFFu;
+        int wg = 0;
+        while (wg++ < 200) {
+            env.dut.eval();
+            bool rdy = (env.dut.nic_ddr_ready != 0);
+            env.tick();
+            if (rdy) break;
+        }
+        env.dut.nic_ddr_valid = 0;
+        env.dut.nic_ddr_we    = 0;
+
+        // Concurrent host DRAM write + read
+        env.mem_write32(0x00340000u + k * 4u, 0xA0000000u ^ k);
+        if (env.mem_read32(0x00340000u + k * 4u) != (0xA0000000u ^ k)) nic_stress_ok = false;
+
+        // NIC readback beat
+        env.dut.nic_ddr_valid    = 1;
+        env.dut.nic_ddr_we       = 0;
+        env.dut.nic_ddr_addr     = ENET_BASE + 0x40u + k;
+        env.dut.nic_ddr_be       = 0xFFu;
+        bool got_rv = false;
+        uint64_t got_q = 0;
+        int rg = 0;
+        while (!got_rv && rg++ < 200) {
+            env.dut.eval();
+            bool rdy = (env.dut.nic_ddr_ready != 0);
+            env.tick();
+            if (rdy) env.dut.nic_ddr_valid = 0;
+            if (env.dut.nic_ddr_rvalid) { got_rv = true; got_q = env.dut.nic_ddr_rdata; }
+        }
+        env.dut.nic_ddr_valid = 0;
+        if (!got_rv || got_q != pat) nic_stress_ok = false;
+    }
+    int bmg = 0;
+    while (((env.io_inb(0xF002) & 0x05u) != 0x04u) && bmg++ < 20000) env.tick();
+    env.io_outb(0xF000, 0x00u);
+    for (int i = 0; i < 512; ++i) {
+        if (env.dram_peek8(0x00240000u + uint32_t(i)) != env.hdd0[7 * 512 + i]) nic_stress_ok = false;
+    }
+    env.check(nic_stress_ok, "T16b: Concurrent Host DRAM + PIIX4 ATA BM-DMA + 64 NIC DDR3 beats 100% coherent");
+
+    // 16d) Mid-read NIC soft-reset drop safety: issue NIC read with multi-cycle DDR latency, drop valid immediately
+    env.ddr_poke64(ENET_BASE + 0x99u, 0xDEAD10EC8029CAFEULL);
+    env.dut.nic_ddr_valid    = 1;
+    env.dut.nic_ddr_we       = 0;
+    env.dut.nic_ddr_addr     = ENET_BASE + 0x99u;
+    env.dut.nic_ddr_be       = 0xFFu;
+    while (true) {
+        env.dut.eval();
+        bool rdy = (env.dut.nic_ddr_ready != 0);
+        env.tick();
+        if (rdy) break;
+    }
+    env.ddr_rd_delay      = 5; // Hold in-flight 2'd3 read open for 5 cycles
+    env.dut.nic_ddr_valid = 0; // Simulate u_rtl8029 soft reset dropping request mid-flight
+    bool leaked_to_host   = false;
+    for (int i = 0; i < 10; ++i) {
+        if (env.dut.h_rvalid) leaked_to_host = true;
+        env.tick();
+    }
+    env.check(!leaked_to_host && env.mem_read64(0x002000u * 8u) == 0xCAFEBABE11223344ULL,
+              "T16c: In-flight 2'd3 NIC read drains safely across NIC soft reset without leaking to host_rsp");
+#endif
 
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
                 env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);

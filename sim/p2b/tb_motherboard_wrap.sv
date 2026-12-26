@@ -6,7 +6,11 @@
 
 module tb_motherboard_wrap
     import ddr3_map_pkg::*, host_bus_pkg::*, isa_pkg::*, aud_sdram_pkg::*;
-(
+#(
+    parameter bit ENABLE_AWE32  = 1'b1,
+    parameter bit ENABLE_GUS    = 1'b1,
+    parameter bit ENABLE_ET6000 = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        clk_aud,
     input  logic        clk_sdram,
@@ -16,6 +20,7 @@ module tb_motherboard_wrap
     input  logic        cfg_pci_div3,
     input  logic        cfg_id_440fx,
     input  logic [2:0]  cfg_ram_sz,
+    input  logic [1:0]  cfg_isa_ne2k,
     input  logic [1:0]  aud_mode,
     input  logic [64:0] hps_rtc,
 
@@ -167,6 +172,8 @@ module tb_motherboard_wrap
     logic             pc_spkr_out;
     logic signed [15:0] aux_pcm_l, aux_pcm_r;
     logic             uart_rts_unused, uart_dtr_unused, midi_txd_unused;
+    logic [15:0]      sdram_dq_model;
+    wire  [15:0]      sdram_dq_mux = ENABLE_ET6000 ? sdram_dq_model : sdram_dq_i;
 
     always_comb begin
         ddr3_rsp_s.ready  = ddr3_ready;
@@ -239,9 +246,10 @@ module tb_motherboard_wrap
     end
 
     pentium_pc_top #(
-        .L2_SIZE_KB   (256),
-        .ENABLE_AWE32 (1'b1),
-        .ENABLE_GUS   (1'b1)
+        .L2_SIZE_KB    (256),
+        .ENABLE_AWE32  (ENABLE_AWE32),
+        .ENABLE_GUS    (ENABLE_GUS),
+        .ENABLE_ET6000 (ENABLE_ET6000)
     ) u_soc (
         .clk_cpu       (clk_cpu),
         .clk_aud       (clk_aud),
@@ -256,8 +264,9 @@ module tb_motherboard_wrap
         .cfg_pci_div3     (cfg_pci_div3),
         .cfg_vga_a0000_wc (1'b0),
         .cfg_id_440fx     (cfg_id_440fx),
-        .cfg_ram_sz    (cfg_ram_sz),
-        .aud_mode      (aud_mode_e'(aud_mode)),
+        .cfg_ram_sz       (cfg_ram_sz),
+        .cfg_isa_ne2k     (cfg_isa_ne2k),
+        .aud_mode         (aud_mode_e'(aud_mode)),
         .hps_rtc       (hps_rtc),
         .ddr3_req      (ddr3_req_s),
         .ddr3_rsp      (ddr3_rsp_s),
@@ -299,7 +308,7 @@ module tb_motherboard_wrap
         .sdram_ba      (sdram_ba),
         .sdram_dq_o    (sdram_dq_o),
         .sdram_dq_oe   (sdram_dq_oe),
-        .sdram_dq_i    (sdram_dq_i),
+        .sdram_dq_i    (sdram_dq_mux),
         .sdram_dqml    (sdram_dqml),
         .sdram_dqmh    (sdram_dqmh),
         .sdram_ncs     (sdram_ncs),
@@ -366,5 +375,104 @@ module tb_motherboard_wrap
     assign pcm_valid_44k1 = soc_pcm.valid_44k1;
     assign pcm_l_44k1     = soc_pcm.left;
     assign pcm_r_44k1     = soc_pcm.right;
+
+    // 4-bank dual-rank JEDEC SDR SDRAM model (BL=8 read, WB=1 write, CL=2/3) when ENABLE_ET6000=1
+    generate
+        if (ENABLE_ET6000) begin : gen_et6k_sdram
+            logic [15:0] vram_mem [0:4194303];
+            logic [3:0]  rk_bank_open [0:1];
+            logic [10:0] rk_open_row  [0:1][0:3];
+            logic [2:0]  rk_cas_lat   [0:1];
+            logic [3:0]  rk_burst_len [0:1];
+            logic [15:0] rd_q_data    [0:11];
+            logic        rd_q_valid   [0:11];
+            logic [15:0] dq_drv_q;
+
+            initial begin
+                for (int r = 0; r < 2; r = r + 1) begin
+                    rk_bank_open[r] = 4'b0000;
+                    rk_cas_lat[r]   = 3'd3;
+                    rk_burst_len[r] = 4'd8;
+                    for (int b = 0; b < 4; b = b + 1) rk_open_row[r][b] = 11'd0;
+                end
+                for (int k = 0; k < 12; k = k + 1) begin
+                    rd_q_data[k]  = 16'd0;
+                    rd_q_valid[k] = 1'b0;
+                end
+                dq_drv_q = 16'hFFFF;
+            end
+
+            always @(posedge clk_sdram) begin
+                if (!sdram_cke) begin
+                    for (int r = 0; r < 2; r = r + 1) rk_bank_open[r] <= 4'b0000;
+                    for (int k = 0; k < 12; k = k + 1) begin
+                        rd_q_data[k]  <= 16'd0;
+                        rd_q_valid[k] <= 1'b0;
+                    end
+                    dq_drv_q <= 16'hFFFF;
+                end else begin
+                    dq_drv_q <= rd_q_valid[0] ? rd_q_data[0] : 16'hFFFF;
+                    for (int k = 0; k < 11; k = k + 1) begin
+                        rd_q_data[k]  <= rd_q_data[k + 1];
+                        rd_q_valid[k] <= rd_q_valid[k + 1];
+                    end
+                    rd_q_data[11]  <= 16'd0;
+                    rd_q_valid[11] <= 1'b0;
+
+                    begin
+                        automatic logic       rk  = sdram_ncs;
+                        automatic logic [2:0] cmd = {sdram_nras, sdram_ncas, sdram_nwe};
+                        case (cmd)
+                            3'b010: begin
+                                if (sdram_a[10]) rk_bank_open[rk] <= 4'b0000;
+                                else             rk_bank_open[rk][sdram_ba] <= 1'b0;
+                            end
+                            3'b000: begin
+                                rk_cas_lat[rk]   <= sdram_a[6:4];
+                                rk_burst_len[rk] <= (sdram_a[2:0] == 3'b011) ? 4'd8 :
+                                                    (sdram_a[2:0] == 3'b010) ? 4'd4 :
+                                                    (sdram_a[2:0] == 3'b001) ? 4'd2 : 4'd1;
+                            end
+                            3'b011: begin
+                                rk_bank_open[rk][sdram_ba] <= 1'b1;
+                                rk_open_row[rk][sdram_ba]  <= sdram_a[10:0];
+                            end
+                            3'b100: begin
+                                if (!rk && rk_bank_open[0][sdram_ba] && sdram_dq_oe) begin
+                                    automatic logic [10:0] r    = rk_open_row[0][sdram_ba];
+                                    automatic logic [8:0]  c    = sdram_a[8:0];
+                                    automatic logic [21:0] widx = {r, c[8:5], sdram_ba, c[4:0]};
+                                    automatic logic [15:0] cur  = vram_mem[widx];
+                                    if (!sdram_dqml) cur[7:0]  = sdram_dq_o[7:0];
+                                    if (!sdram_dqmh) cur[15:8] = sdram_dq_o[15:8];
+                                    vram_mem[widx] <= cur;
+                                    if (sdram_a[10]) rk_bank_open[0][sdram_ba] <= 1'b0;
+                                end
+                            end
+                            3'b101: begin
+                                if (!rk && rk_bank_open[0][sdram_ba]) begin
+                                    automatic logic [10:0] r      = rk_open_row[0][sdram_ba];
+                                    automatic logic [8:0]  base_c = sdram_a[8:0];
+                                    automatic int          slot0  = (rk_cas_lat[0] >= 3'd2) ? (int'(rk_cas_lat[0]) - 2) : 0;
+                                    for (int b = 0; b < 8; b = b + 1) begin
+                                        if (b < int'(rk_burst_len[0])) begin
+                                            automatic logic [8:0] bc = {base_c[8:3], base_c[2:0] + b[2:0]};
+                                            rd_q_valid[slot0 + b] <= 1'b1;
+                                            rd_q_data[slot0 + b]  <= vram_mem[{r, bc[8:5], sdram_ba, bc[4:0]}];
+                                        end
+                                    end
+                                    if (sdram_a[10]) rk_bank_open[0][sdram_ba] <= 1'b0;
+                                end
+                            end
+                            default: ;
+                        endcase
+                    end
+                end
+            end
+            assign sdram_dq_model = dq_drv_q;
+        end else begin : gen_no_et6k_sdram
+            assign sdram_dq_model = 16'd0;
+        end
+    endgenerate
 
 endmodule

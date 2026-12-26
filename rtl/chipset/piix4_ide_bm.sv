@@ -259,10 +259,11 @@ module piix4_ide_bm
 
     logic        bsy_q, drdy_q, dsc_q, drq_q, err_bit_q;
 
-    // SFF-8038i Bus-Master registers
-    logic [7:0]  bm_cmd_q;
-    logic [7:0]  bm_sts_q;
-    logic [27:2] bm_prdt_q;
+    // SFF-8038i Bus-Master registers (active channel + live inactive-channel shadow
+    // so BM status/command/PRDT reads complete in 1 cycle without channel swap)
+    logic [7:0]  bm_cmd_q,  bm_cmd_oth_q;
+    logic [7:0]  bm_sts_q,  bm_sts_oth_q;
+    logic [27:2] bm_prdt_q, bm_prdt_oth_q;
 
     (* syn_encoding = "user" *)
     typedef enum logic [4:0] {
@@ -385,8 +386,9 @@ module piix4_ide_bm
     wire eng_idle_or_wt  = (fsm_q == ST_IDLE) || (fsm_q == ST_PIO_WAIT) || (fsm_q == ST_DMA_WAIT_EN) ||
                            ((fsm_q == ST_HPS_RD_WAIT || fsm_q == ST_HPS_WR_WAIT) && !hps_done_q[act_ch_q]);
     wire swap_safe       = !cmd_pend_q && (eng_idle_or_wt || (fsm_q == ST_BM_RD_F0) || (fsm_q == ST_BM_MEM_RD));
-    wire cpu_need_swap   = io_valid && !ch_match;
-    wire bg_need_swap    = !io_valid && !io_claim && eng_idle_or_wt && other_need_svc;
+    wire bm_rd_req       = req_is_bm_q && !io_we;
+    wire cpu_need_swap   = io_valid && !ch_match && !bm_rd_req;
+    wire bg_need_swap    = !io_valid && eng_idle_or_wt && other_need_svc;
     wire start_swap_now  = eng_run && swap_safe && (cpu_need_swap || bg_need_swap);
 
     // -------------------------------------------------------------------------
@@ -398,8 +400,8 @@ module piix4_ide_bm
             4'd1:    ctx_wdata = {err_reg_q, dev_ctl_q, scnt_q, feat_q};
             4'd2:    ctx_wdata = {drv_spt_q[1], drv_spt_q[0], lba0_prev_q, scnt_prev_q};
             4'd3:    ctx_wdata = {drv_multi_q[1], drv_multi_q[0], drv_heads_q[1], drv_heads_q[0]};
-            4'd4:    ctx_wdata = {bm_prdt_q, bm_sts_q[6:5], bm_sts_q[2:0], bm_cmd_q[0]};
-            4'd5:    ctx_wdata = {bm_cmd_q[3], bsy_q, drdy_q, dsc_q, drq_q, err_bit_q,
+            4'd4:    ctx_wdata = 32'd0;
+            4'd5:    ctx_wdata = {1'b0, bsy_q, drdy_q, dsc_q, drq_q, err_bit_q,
                                   op_is_dma_q, op_is_wr_q, op_is_atapi_q, prd_eot_q,
                                   prd_loaded_q, bm_is32_q, cmd_pend_q, cmd_byte_q,
                                   fsm_q, hps_sub_q, hps_tgt4_q, 2'b00};
@@ -613,8 +615,10 @@ module piix4_ide_bm
     logic        tf_ready;
     logic [7:0]  tf_rbyte;
     logic [31:0] bm_rdata, ide_reg_rdata_comb;
-    wire         r_is_ctl = (sw_st_q == SW_SETTLE) ? req_is_ctl_q : (sel_pri_ctl || sel_sec_ctl);
-    wire         r_is_bm  = (sw_st_q == SW_SETTLE) ? req_is_bm_q  : (sel_bm_pri || sel_bm_sec);
+    wire         settle_hold = (sw_st_q == SW_SETTLE) && io_valid;
+    wire         r_is_ctl    = settle_hold ? req_is_ctl_q : (sel_pri_ctl || sel_sec_ctl);
+    wire         r_is_bm     = settle_hold ? req_is_bm_q  : (sel_bm_pri || sel_bm_sec);
+    wire         r_bm_oth    = settle_hold ? (req_ch_q != act_ch_q) : (sel_bm_sec != act_ch_q);
 
     always_comb begin
         tf_ready = 1'b1;
@@ -641,10 +645,13 @@ module piix4_ide_bm
             endcase
         end
 
-        bm_rdata           = io_addr[2] ? {4'd0, bm_prdt_q, 2'b00} : {8'h00, bm_sts_q, 8'h00, bm_cmd_q};
+        bm_rdata           = io_addr[2] ? {4'd0, (r_bm_oth ? bm_prdt_oth_q : bm_prdt_q), 2'b00}
+                                        : {8'h00, (r_bm_oth ? bm_sts_oth_q  : bm_sts_q),  8'h00, (r_bm_oth ? bm_cmd_oth_q : bm_cmd_q)};
         ide_reg_rdata_comb = r_is_bm ? bm_rdata : {4{tf_rbyte}};
 
-        if (!eng_run || (io_valid && !ch_match))
+        if (io_valid && bm_rd_req)
+            io_ready = 1'b1;
+        else if (!eng_run || (io_valid && !ch_match))
             io_ready = 1'b0;
         else
             io_ready = req_is_tf_q ? tf_ready : 1'b1;
@@ -714,9 +721,9 @@ module piix4_ide_bm
             msf_min_q         <= 8'd0;
             msf_sec_q         <= 8'd0;
 
-            bm_cmd_q     <= 8'h00;
-            bm_sts_q     <= 8'h60;
-            bm_prdt_q    <= 26'd0;
+            bm_cmd_q     <= 8'h00; bm_cmd_oth_q  <= 8'h00;
+            bm_sts_q     <= 8'h60; bm_sts_oth_q  <= 8'h60;
+            bm_prdt_q    <= 26'd0; bm_prdt_oth_q <= 26'd0;
 
             fsm_q         <= ST_IDLE;
             op_is_dma_q   <= 1'b0;
@@ -751,7 +758,8 @@ module piix4_ide_bm
                 req_is_ctl_q <= sel_pri_ctl || sel_sec_ctl;
                 req_is_bm_q  <= sel_bm_pri || sel_bm_sec;
                 req_is_pio_q <= sel_pri_tf || sel_sec_tf;
-                if (sw_st_q == SW_IDLE) ide_reg_rdata_q <= ide_reg_rdata_comb;
+                if ((sw_st_q == SW_IDLE) || ((sel_bm_pri || sel_bm_sec) && !io_we))
+                    ide_reg_rdata_q <= ide_reg_rdata_comb;
             end
 
             // Always-live background HPS handshake watcher for both channels
@@ -775,9 +783,12 @@ module piix4_ide_bm
             case (sw_st_q)
                 SW_SAVE: begin
                     if (sw_idx_q == 4'd10) begin
-                        act_ch_q <= ~act_ch_q;
-                        sw_idx_q <= 4'd0;
-                        sw_st_q  <= ch_inited_q[~act_ch_q] ? SW_LOAD_R0 : SW_INIT_CH;
+                        act_ch_q      <= ~act_ch_q;
+                        bm_cmd_q      <= bm_cmd_oth_q;  bm_cmd_oth_q  <= bm_cmd_q;
+                        bm_sts_q      <= bm_sts_oth_q;  bm_sts_oth_q  <= bm_sts_q;
+                        bm_prdt_q     <= bm_prdt_oth_q; bm_prdt_oth_q <= bm_prdt_q;
+                        sw_idx_q      <= 4'd0;
+                        sw_st_q       <= ch_inited_q[~act_ch_q] ? SW_LOAD_R0 : SW_INIT_CH;
                     end else begin
                         sw_idx_q <= sw_idx_q + 4'd1;
                     end
@@ -801,9 +812,6 @@ module piix4_ide_bm
                     dsc_q          <= !act_ch_q;
                     drq_q          <= 1'b0;
                     err_bit_q      <= 1'b0;
-                    bm_cmd_q       <= 8'h00;
-                    bm_sts_q       <= 8'h60;
-                    bm_prdt_q      <= 26'd0;
                     fsm_q          <= ST_IDLE;
                     op_is_dma_q    <= 1'b0;
                     op_is_wr_q     <= 1'b0;
@@ -836,14 +844,8 @@ module piix4_ide_bm
                         4'd1:  {err_reg_q, dev_ctl_q, scnt_q, feat_q} <= ctx_rdata_q;
                         4'd2:  {drv_spt_q[1], drv_spt_q[0], lba0_prev_q, scnt_prev_q} <= ctx_rdata_q;
                         4'd3:  {drv_multi_q[1], drv_multi_q[0], drv_heads_q[1], drv_heads_q[0]} <= ctx_rdata_q;
-                        4'd4:  begin
-                            bm_prdt_q     <= ctx_rdata_q[31:6];
-                            bm_sts_q[6:5] <= ctx_rdata_q[5:4];
-                            bm_sts_q[2:0] <= ctx_rdata_q[3:1];
-                            bm_cmd_q[0]   <= ctx_rdata_q[0];
-                        end
+                        4'd4:  ;
                         4'd5:  begin
-                            bm_cmd_q[3]   <= ctx_rdata_q[31];
                             bsy_q         <= ctx_rdata_q[30];
                             drdy_q        <= ctx_rdata_q[29];
                             dsc_q         <= ctx_rdata_q[28];

@@ -5,7 +5,9 @@
 
 module tb_superio_wrap
     import isa_pkg::*;
-(
+#(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_cpu,
     input  logic               pci_ce,
     input  logic               rst,
@@ -106,7 +108,9 @@ module tb_superio_wrap
 
     logic kbc_a20_gate_unused, kbc_a20_we_unused, kbc_rc_pulse_unused;
 
-    superio_w83977tf u_dut (
+    superio_w83977tf #(
+        .USE_MLAB (USE_MLAB)
+    ) u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .cfg_cpu_freq  (3'd0),

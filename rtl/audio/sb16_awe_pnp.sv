@@ -8,7 +8,8 @@
 // immediately without CTCM.
 
 module sb16_awe_pnp #(
-    parameter bit ENABLE_EMU8000 = 1'b1
+    parameter bit ENABLE_EMU8000 = 1'b1,
+    parameter bit USE_MLAB       = 1'b0
 ) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
@@ -82,62 +83,116 @@ module sb16_awe_pnp #(
     logic [2:0]  dma8_q, dma16_q;
     logic        irq_ovr_q, dma8_ovr_q, dma16_ovr_q;
 
-    // Compact ISA PnP resource data M10K ROM (CTL0044 + LDN 0 CTL0041 + LDN 1 CTL7001 + LDN 2 CTL0021)
-    (* romstyle = "M10K" *) logic [7:0] res_rom_mem [0:127];
+    // Compact ISA PnP resource data ROM (CTL0044/CTL0028 + LDN 0 CTL0041 + LDN 1 CTL7001 + optional LDN 2 CTL0021)
     logic [7:0] res_rom_q;
     logic [6:0] res_idx_next;
 
-    initial begin
-        for (int i = 0; i < 128; i = i + 1) res_rom_mem[i] = 8'hFF;
-        res_rom_mem[0]  = 8'h0E; res_rom_mem[1]  = 8'h8C; res_rom_mem[2]  = 8'h00;
-        res_rom_mem[3]  = 8'h44; res_rom_mem[4]  = 8'h01; res_rom_mem[5]  = 8'h00;
-        res_rom_mem[6]  = 8'h00; res_rom_mem[7]  = 8'h00; res_rom_mem[8]  = 8'h2C;
-        res_rom_mem[9]  = 8'h0A; res_rom_mem[10] = 8'h10; res_rom_mem[11] = 8'h10;
-        res_rom_mem[12] = 8'h82; res_rom_mem[13] = 8'h0C; res_rom_mem[14] = 8'h00;
-        res_rom_mem[15] = "S";   res_rom_mem[16] = "B";   res_rom_mem[17] = " ";
-        res_rom_mem[18] = "A";   res_rom_mem[19] = "W";   res_rom_mem[20] = "E";
-        res_rom_mem[21] = "3";   res_rom_mem[22] = "2";   res_rom_mem[23] = " ";
-        res_rom_mem[24] = "P";   res_rom_mem[25] = "n";   res_rom_mem[26] = "P";
-        res_rom_mem[27] = 8'h15; res_rom_mem[28] = 8'h0E; res_rom_mem[29] = 8'h8C;
-        res_rom_mem[30] = 8'h00; res_rom_mem[31] = 8'h41; res_rom_mem[32] = 8'h00;
-        res_rom_mem[33] = 8'h47; res_rom_mem[34] = 8'h01; res_rom_mem[35] = 8'h20;
-        res_rom_mem[36] = 8'h02; res_rom_mem[37] = 8'h80; res_rom_mem[38] = 8'h02;
-        res_rom_mem[39] = 8'h20; res_rom_mem[40] = 8'h10; res_rom_mem[41] = 8'h47;
-        res_rom_mem[42] = 8'h01; res_rom_mem[43] = 8'h30; res_rom_mem[44] = 8'h03;
-        res_rom_mem[45] = 8'h30; res_rom_mem[46] = 8'h03; res_rom_mem[47] = 8'h10;
-        res_rom_mem[48] = 8'h02; res_rom_mem[49] = 8'h47; res_rom_mem[50] = 8'h01;
-        res_rom_mem[51] = 8'h88; res_rom_mem[52] = 8'h03; res_rom_mem[53] = 8'h88;
-        res_rom_mem[54] = 8'h03; res_rom_mem[55] = 8'h01; res_rom_mem[56] = 8'h04;
-        res_rom_mem[57] = 8'h31; res_rom_mem[58] = 8'h00; res_rom_mem[59] = 8'h22;
-        res_rom_mem[60] = 8'h20; res_rom_mem[61] = 8'h00; res_rom_mem[62] = 8'h2A;
-        res_rom_mem[63] = 8'h02; res_rom_mem[64] = 8'h00; res_rom_mem[65] = 8'h2A;
-        res_rom_mem[66] = 8'h20; res_rom_mem[67] = 8'h02; res_rom_mem[68] = 8'h31;
-        res_rom_mem[69] = 8'h01; res_rom_mem[70] = 8'h22; res_rom_mem[71] = 8'hA0;
-        res_rom_mem[72] = 8'h06; res_rom_mem[73] = 8'h2A; res_rom_mem[74] = 8'h0A;
-        res_rom_mem[75] = 8'h00; res_rom_mem[76] = 8'h2A; res_rom_mem[77] = 8'hE0;
-        res_rom_mem[78] = 8'h02; res_rom_mem[79] = 8'h38; res_rom_mem[80] = 8'h15;
-        res_rom_mem[81] = 8'h0E; res_rom_mem[82] = 8'h8C; res_rom_mem[83] = 8'h70;
-        res_rom_mem[84] = 8'h01; res_rom_mem[85] = 8'h00; res_rom_mem[86] = 8'h15;
-        res_rom_mem[87] = 8'h0E; res_rom_mem[88] = 8'h8C; res_rom_mem[89] = 8'h00;
-        res_rom_mem[90] = 8'h21; res_rom_mem[91] = 8'h00; res_rom_mem[92] = 8'h47;
-        res_rom_mem[93] = 8'h01; res_rom_mem[94] = 8'h20; res_rom_mem[95] = 8'h06;
-        res_rom_mem[96] = 8'h80; res_rom_mem[97] = 8'h06; res_rom_mem[98] = 8'h20;
-        res_rom_mem[99] = 8'h04; res_rom_mem[100]= 8'h47; res_rom_mem[101]= 8'h01;
-        res_rom_mem[102]= 8'h20; res_rom_mem[103]= 8'h0A; res_rom_mem[104]= 8'h80;
-        res_rom_mem[105]= 8'h0A; res_rom_mem[106]= 8'h20; res_rom_mem[107]= 8'h04;
-        res_rom_mem[108]= 8'h47; res_rom_mem[109]= 8'h01; res_rom_mem[110]= 8'h20;
-        res_rom_mem[111]= 8'h0E; res_rom_mem[112]= 8'h80; res_rom_mem[113]= 8'h0E;
-        res_rom_mem[114]= 8'h20; res_rom_mem[115]= 8'h04; res_rom_mem[116]= 8'h79;
-        res_rom_mem[117]= 8'hCE;
-        if (!ENABLE_EMU8000) begin
-            res_rom_mem[3]  = 8'h28; res_rom_mem[8]  = 8'hE6;
-            res_rom_mem[18] = "1";   res_rom_mem[19] = "6";   res_rom_mem[20] = " ";
-            res_rom_mem[21] = "P";   res_rom_mem[22] = "n";   res_rom_mem[23] = "P";
-            res_rom_mem[24] = " ";   res_rom_mem[25] = " ";   res_rom_mem[26] = " ";
-            res_rom_mem[86] = 8'h79; res_rom_mem[87] = 8'h79;
-            for (int i = 88; i < 128; i = i + 1) res_rom_mem[i] = 8'hFF;
-        end
-    end
+    function automatic logic [7:0] res_rom_fn(input logic [6:0] idx);
+        case (idx)
+            7'd0:   return 8'h0E;
+            7'd1:   return 8'h8C;
+            7'd2:   return 8'h00;
+            7'd3:   return ENABLE_EMU8000 ? 8'h44 : 8'h28;
+            7'd4:   return 8'h01;
+            7'd5, 7'd6, 7'd7: return 8'h00;
+            7'd8:   return ENABLE_EMU8000 ? 8'h2C : 8'hE6;
+            7'd9:   return 8'h0A;
+            7'd10:  return 8'h10;
+            7'd11:  return 8'h10;
+            7'd12:  return 8'h82;
+            7'd13:  return 8'h0C;
+            7'd14:  return 8'h00;
+            7'd15:  return "S";
+            7'd16:  return "B";
+            7'd17:  return " ";
+            7'd18:  return ENABLE_EMU8000 ? "A" : "1";
+            7'd19:  return ENABLE_EMU8000 ? "W" : "6";
+            7'd20:  return ENABLE_EMU8000 ? "E" : " ";
+            7'd21:  return ENABLE_EMU8000 ? "3" : "P";
+            7'd22:  return ENABLE_EMU8000 ? "2" : "n";
+            7'd23:  return ENABLE_EMU8000 ? " " : "P";
+            7'd24:  return ENABLE_EMU8000 ? "P" : " ";
+            7'd25:  return ENABLE_EMU8000 ? "n" : " ";
+            7'd26:  return ENABLE_EMU8000 ? "P" : " ";
+            7'd27:  return 8'h15;
+            7'd28:  return 8'h0E;
+            7'd29:  return 8'h8C;
+            7'd30:  return 8'h00;
+            7'd31:  return 8'h41;
+            7'd32:  return 8'h00;
+            7'd33:  return 8'h47;
+            7'd34:  return 8'h01;
+            7'd35:  return 8'h20;
+            7'd36:  return 8'h02;
+            7'd37:  return 8'h80;
+            7'd38:  return 8'h02;
+            7'd39:  return 8'h20;
+            7'd40:  return 8'h10;
+            7'd41:  return 8'h47;
+            7'd42:  return 8'h01;
+            7'd43:  return 8'h30;
+            7'd44:  return 8'h03;
+            7'd45:  return 8'h30;
+            7'd46:  return 8'h03;
+            7'd47:  return 8'h10;
+            7'd48:  return 8'h02;
+            7'd49:  return 8'h47;
+            7'd50:  return 8'h01;
+            7'd51:  return 8'h88;
+            7'd52:  return 8'h03;
+            7'd53:  return 8'h88;
+            7'd54:  return 8'h03;
+            7'd55:  return 8'h01;
+            7'd56:  return 8'h04;
+            7'd57:  return 8'h31;
+            7'd58:  return 8'h00;
+            7'd59:  return 8'h22;
+            7'd60:  return 8'h20;
+            7'd61:  return 8'h00;
+            7'd62:  return 8'h2A;
+            7'd63:  return 8'h02;
+            7'd64:  return 8'h00;
+            7'd65:  return 8'h2A;
+            7'd66:  return 8'h20;
+            7'd67:  return 8'h02;
+            7'd68:  return 8'h31;
+            7'd69:  return 8'h01;
+            7'd70:  return 8'h22;
+            7'd71:  return 8'hA0;
+            7'd72:  return 8'h06;
+            7'd73:  return 8'h2A;
+            7'd74:  return 8'h0A;
+            7'd75:  return 8'h00;
+            7'd76:  return 8'h2A;
+            7'd77:  return 8'hE0;
+            7'd78:  return 8'h02;
+            7'd79:  return 8'h38;
+            7'd80:  return 8'h15;
+            7'd81:  return 8'h0E;
+            7'd82:  return 8'h8C;
+            7'd83:  return 8'h70;
+            7'd84:  return 8'h01;
+            7'd85:  return 8'h00;
+            7'd86:  return ENABLE_EMU8000 ? 8'h15 : 8'h79;
+            7'd87:  return ENABLE_EMU8000 ? 8'h0E : 8'h79;
+            7'd88:  return ENABLE_EMU8000 ? 8'h8C : 8'hFF;
+            7'd89:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
+            7'd90:  return ENABLE_EMU8000 ? 8'h21 : 8'hFF;
+            7'd91:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
+            7'd92,  7'd100, 7'd108: return ENABLE_EMU8000 ? 8'h47 : 8'hFF;
+            7'd93,  7'd101, 7'd109: return ENABLE_EMU8000 ? 8'h01 : 8'hFF;
+            7'd94,  7'd98,  7'd102,
+            7'd106, 7'd110, 7'd114: return ENABLE_EMU8000 ? 8'h20 : 8'hFF;
+            7'd95,  7'd97:          return ENABLE_EMU8000 ? 8'h06 : 8'hFF;
+            7'd96,  7'd104, 7'd112: return ENABLE_EMU8000 ? 8'h80 : 8'hFF;
+            7'd99,  7'd107, 7'd115: return ENABLE_EMU8000 ? 8'h04 : 8'hFF;
+            7'd103, 7'd105:         return ENABLE_EMU8000 ? 8'h0A : 8'hFF;
+            7'd111, 7'd113:         return ENABLE_EMU8000 ? 8'h0E : 8'hFF;
+            7'd116: return ENABLE_EMU8000 ? 8'h79 : 8'hFF;
+            7'd117: return ENABLE_EMU8000 ? 8'hCE : 8'hFF;
+            default: return 8'hFF;
+        endcase
+    endfunction
 
     logic is_pnp_addr_wr, is_pnp_data_wr, is_pnp_rd, pnp_drive_rd;
     assign is_pnp_addr_wr = en_awe && !aen && iow && (addr == 16'h0279);
@@ -215,9 +270,21 @@ module sb16_awe_pnp #(
         end
     end
 
-    always_ff @(posedge clk_cpu) begin
-        res_rom_q <= res_rom_mem[res_idx_next];
-    end
+    generate
+        if (!USE_MLAB) begin : gen_res_m10k
+            (* romstyle = "M10K" *) logic [7:0] res_rom_mem [0:127];
+            initial begin
+                for (int i = 0; i < 128; i = i + 1) res_rom_mem[i] = res_rom_fn(i[6:0]);
+            end
+            always_ff @(posedge clk_cpu) begin
+                res_rom_q <= res_rom_mem[res_idx_next];
+            end
+        end else begin : gen_res_lut
+            always_ff @(posedge clk_cpu) begin
+                res_rom_q <= res_rom_fn(res_idx_next);
+            end
+        end
+    endgenerate
 
     logic pnp_cfg_rst, pnp_cfg_wr;
     assign pnp_cfg_rst = pci_ce && !is_pnp_addr_wr && is_pnp_data_wr &&

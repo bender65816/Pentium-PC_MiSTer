@@ -11,7 +11,7 @@ module pentium_pc_top
     parameter bit ENABLE_GUS     = 1'b0,
     parameter bit ENABLE_ET6000  = 1'b0,
     parameter bit DOS_ULTIMATE   = ENABLE_ET6000,
-    parameter bit ENABLE_NIC     = !ENABLE_ET6000,
+    parameter bit ENABLE_NIC     = 1'b1,
     parameter bit DIRECT_L2_DDR3 = ENABLE_ET6000
 ) (
     input  logic             clk_cpu,
@@ -28,6 +28,7 @@ module pentium_pc_top
     input  logic             cfg_vga_a0000_wc,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,
+    input  logic [1:0]       cfg_isa_ne2k,
     input  aud_mode_e        aud_mode,
     input  logic [64:0]      hps_rtc,
 
@@ -103,6 +104,7 @@ module pentium_pc_top
     logic        cfg_vga_a0000_wc_q;
     logic        cfg_id_440fx_q;
     logic [2:0]  cfg_ram_sz_q;
+    logic [1:0]  cfg_isa_ne2k_q;
     aud_mode_e   aud_mode_q;
     logic [31:0] uart_speed_q;
 
@@ -113,6 +115,7 @@ module pentium_pc_top
         cfg_vga_a0000_wc_q <= cfg_vga_a0000_wc;
         cfg_id_440fx_q     <= cfg_id_440fx;
         cfg_ram_sz_q       <= cfg_ram_sz;
+        cfg_isa_ne2k_q     <= cfg_isa_ne2k;
         aud_mode_q         <= aud_mode;
         uart_speed_q       <= uart_speed;
     end
@@ -153,7 +156,7 @@ module pentium_pc_top
     logic [3:0]    pirq_n;
 
     isa_req_t      isa_req;
-    isa_rsp_t      isa_rsp_sio, isa_rsp_vga, isa_rsp_aud, isa_rsp_merged;
+    isa_rsp_t      isa_rsp_sio, isa_rsp_vga, isa_rsp_aud, isa_rsp_nic, isa_rsp_merged;
     logic          awe_mfben, mpu_io_en;
     logic [10:0]   mpu_io_base;
     logic          fdd0_present_q;
@@ -228,7 +231,7 @@ module pentium_pc_top
     end
 
     ddr3_req_t      ddr3_req_scan, ddr3_req_chipset, ddr3_req_draw, ddr3_req_nic, ddr3_req_arb;
-    ddr3_rsp_t      ddr3_rsp_scan, ddr3_rsp_chipset, ddr3_rsp_draw, ddr3_rsp_nic;
+    ddr3_rsp_t      ddr3_rsp_scan, ddr3_rsp_chipset, ddr3_rsp_draw, ddr3_rsp_nic, ddr3_rsp_nic_chip;
     ddr3_rsp_t      ddr3_rsp_scan_arb, ddr3_rsp_chipset_arb, ddr3_rsp_draw_arb, ddr3_rsp_nic_arb;
     et6k_fast_cfg_t et6k_fast_cfg;
     vram_fast_req_t vram_fast_req;
@@ -340,7 +343,7 @@ module pentium_pc_top
 
     assign pirq_n         = {nic_intb_n, 2'b11, mga_inta_n};
     assign pci_t2m_merged = pci_t2m_merge(pci_t2m_mga, pci_t2m_nic);
-    assign isa_rsp_merged = isa_rsp_merge(isa_rsp_merge(isa_rsp_sio_lat, isa_rsp_vga), isa_rsp_aud);
+    assign isa_rsp_merged = isa_rsp_merge(isa_rsp_merge(isa_rsp_sio_lat, isa_rsp_vga), isa_rsp_merge(isa_rsp_aud, isa_rsp_nic));
     assign pci_bm_req     = PCI_BM_REQ_IDLE;
     assign ioctl_wait     = bios_wait | vbe_wait | aud_wait;
 
@@ -411,7 +414,9 @@ module pentium_pc_top
         .port80_post   (port80_post),
         .et6k_fast_cfg (et6k_fast_cfg),
         .vram_fast_req (vram_fast_req),
-        .vram_fast_rsp (vram_fast_rsp)
+        .vram_fast_rsp (vram_fast_rsp),
+        .nic_ddr_req   (DIRECT_L2_DDR3 ? ddr3_req_nic : DDR3_REQ_IDLE),
+        .nic_ddr_rsp   (ddr3_rsp_nic_chip)
     );
 
     superio_w83977tf #(
@@ -739,21 +744,26 @@ module pentium_pc_top
     assign sdram_nwe   = ENABLE_ET6000 ? et6k_sdram_nwe   : aud_sdram_nwe;
 
     pci_t2m_t  pci_t2m_nic_raw;
+    isa_rsp_t  isa_rsp_nic_raw;
     logic      nic_intb_n_raw;
     ddr3_req_t ddr3_req_nic_raw;
 
     rtl8029_pci u_rtl8029 (
-        .clk_cpu  (ENABLE_NIC ? clk_cpu         : 1'b0),
-        .pci_ce   (ENABLE_NIC ? pci_ce          : 1'b0),
-        .rst      (ENABLE_NIC ? sub_rst_other_q : 1'b1),
-        .pci_m2t  (ENABLE_NIC ? pci_m2t         : PCI_M2T_IDLE),
-        .pci_t2m  (pci_t2m_nic_raw),
-        .intb_n   (nic_intb_n_raw),
-        .ddr3_req (ddr3_req_nic_raw),
-        .ddr3_rsp (ENABLE_NIC ? ddr3_rsp_nic    : DDR3_RSP_IDLE)
+        .clk_cpu      (ENABLE_NIC ? clk_cpu         : 1'b0),
+        .pci_ce       (ENABLE_NIC ? pci_ce          : 1'b0),
+        .rst          (ENABLE_NIC ? sub_rst_other_q : 1'b1),
+        .cfg_isa_ne2k (ENABLE_NIC ? cfg_isa_ne2k_q  : 2'd0),
+        .pci_m2t      (ENABLE_NIC ? pci_m2t         : PCI_M2T_IDLE),
+        .pci_t2m      (pci_t2m_nic_raw),
+        .intb_n       (nic_intb_n_raw),
+        .isa_req      (ENABLE_NIC ? isa_req         : ISA_REQ_IDLE),
+        .isa_rsp      (isa_rsp_nic_raw),
+        .ddr3_req     (ddr3_req_nic_raw),
+        .ddr3_rsp     (ENABLE_NIC ? ddr3_rsp_nic    : DDR3_RSP_IDLE)
     );
 
     assign pci_t2m_nic  = ENABLE_NIC ? pci_t2m_nic_raw  : PCI_T2M_IDLE;
+    assign isa_rsp_nic  = ENABLE_NIC ? isa_rsp_nic_raw  : isa_rsp_idle();
     assign nic_intb_n   = ENABLE_NIC ? nic_intb_n_raw   : 1'b1;
     assign ddr3_req_nic = ENABLE_NIC ? ddr3_req_nic_raw : DDR3_REQ_IDLE;
 
@@ -777,7 +787,7 @@ module pentium_pc_top
     assign ddr3_req         = DIRECT_L2_DDR3 ? ddr3_req_chipset : ddr3_req_arb;
     assign ddr3_rsp_chipset = DIRECT_L2_DDR3 ? ddr3_rsp         : ddr3_rsp_chipset_arb;
     assign ddr3_rsp_scan    = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE    : ddr3_rsp_scan_arb;
-    assign ddr3_rsp_draw    = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE    : ddr3_rsp_draw_arb;
-    assign ddr3_rsp_nic     = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE    : ddr3_rsp_nic_arb;
+    assign ddr3_rsp_draw    = DIRECT_L2_DDR3 ? DDR3_RSP_IDLE     : ddr3_rsp_draw_arb;
+    assign ddr3_rsp_nic     = DIRECT_L2_DDR3 ? ddr3_rsp_nic_chip : ddr3_rsp_nic_arb;
 
 endmodule

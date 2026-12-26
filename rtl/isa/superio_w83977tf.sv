@@ -129,7 +129,7 @@ module superio_w83977tf
             4'd0: begin cur_ldn_en = ldn0_en_q; cur_ldn_base = {ldn0_base_q, 3'b000}; cur_ldn_irq = ldn0_irq_q;  cur_ldn_dma = ldn0_dma_q; cur_ldn_crf0 = 8'h0E; end
             4'd1: begin cur_ldn_en = ldn1_en_q; cur_ldn_base = {ldn1_base_q, 2'b00};  cur_ldn_irq = ldn1_irq_q;  cur_ldn_dma = ldn1_dma_q; cur_ldn_crf0 = ldn1_crf0_q; end
             4'd2: begin cur_ldn_en = ldn2_en_q; cur_ldn_base = {ldn2_base_q, 3'b000}; cur_ldn_irq = ldn2_irq_q; end
-            4'd3: begin cur_ldn_en = ldn3_en_q; cur_ldn_base = {ldn3_base_q, 3'b000}; cur_ldn_irq = ldn3_irq_q; end
+            4'd3: if (!USE_MLAB) begin cur_ldn_en = ldn3_en_q; cur_ldn_base = {ldn3_base_q, 3'b000}; cur_ldn_irq = ldn3_irq_q; end
             4'd5: begin cur_ldn_en = ldn5_en_q; cur_ldn_base = ldn5_base0_q;          cur_ldn_irq = ldn5_irq1_q; cur_ldn_crf0 = 8'h83; end
             default: ;
         endcase
@@ -221,7 +221,7 @@ module superio_w83977tf
                                 4'd0: ldn0_en_q <= io_wbyte[0];
                                 4'd1: ldn1_en_q <= io_wbyte[0];
                                 4'd2: ldn2_en_q <= io_wbyte[0];
-                                4'd3: ldn3_en_q <= io_wbyte[0];
+                                4'd3: if (!USE_MLAB) ldn3_en_q <= io_wbyte[0];
                                 4'd5: ldn5_en_q <= io_wbyte[0];
                                 default: ;
                             endcase
@@ -231,7 +231,7 @@ module superio_w83977tf
                                 4'd0: ldn0_base_q[11:8]  <= io_wbyte[3:0];
                                 4'd1: ldn1_base_q[11:8]  <= io_wbyte[3:0];
                                 4'd2: ldn2_base_q[11:8]  <= io_wbyte[3:0];
-                                4'd3: ldn3_base_q[11:8]  <= io_wbyte[3:0];
+                                4'd3: if (!USE_MLAB) ldn3_base_q[11:8] <= io_wbyte[3:0];
                                 4'd5: ldn5_base0_q[11:8] <= io_wbyte[3:0];
                                 default: ;
                             endcase
@@ -241,7 +241,7 @@ module superio_w83977tf
                                 4'd0: ldn0_base_q[7:3]  <= io_wbyte[7:3];
                                 4'd1: ldn1_base_q[7:2]  <= io_wbyte[7:2];
                                 4'd2: ldn2_base_q[7:3]  <= io_wbyte[7:3];
-                                4'd3: ldn3_base_q[7:3]  <= io_wbyte[7:3];
+                                4'd3: if (!USE_MLAB) ldn3_base_q[7:3] <= io_wbyte[7:3];
                                 4'd5: ldn5_base0_q[7:0] <= io_wbyte;
                                 default: ;
                             endcase
@@ -253,7 +253,7 @@ module superio_w83977tf
                                 4'd0: ldn0_irq_q  <= io_wbyte[3:0];
                                 4'd1: ldn1_irq_q  <= io_wbyte[3:0];
                                 4'd2: ldn2_irq_q  <= io_wbyte[3:0];
-                                4'd3: ldn3_irq_q  <= io_wbyte[3:0];
+                                4'd3: if (!USE_MLAB) ldn3_irq_q <= io_wbyte[3:0];
                                 4'd5: ldn5_irq1_q <= io_wbyte[3:0];
                                 default: ;
                             endcase
@@ -282,17 +282,17 @@ module superio_w83977tf
 
     wire sel_fdc      = io_sub_en && ldn0_en_q && (io_addr[11:3] == ldn0_base_q);
     wire sel_lpt_base = io_sub_en && ldn1_en_q && (io_addr[11:3] == ldn1_base_q[11:3]);
-    wire sel_lpt_ecp  = io_sub_en && ldn1_en_q && (io_addr[11:2] == lpt_ecp_base) && (io_addr[1:0] != 2'b11);
+    wire sel_lpt_ecp  = !USE_MLAB && io_sub_en && ldn1_en_q && (io_addr[11:2] == lpt_ecp_base) && (io_addr[1:0] != 2'b11);
     wire sel_com1     = io_sub_en && ldn2_en_q && (io_addr[11:3] == ldn2_base_q);
-    wire sel_com2     = io_sub_en && ldn3_en_q && (io_addr[11:3] == ldn3_base_q);
+    wire sel_com2     = !USE_MLAB && io_sub_en && ldn3_en_q && (io_addr[11:3] == ldn3_base_q);
     wire sel_kbc_data = io_sub_en && ldn5_en_q && (io_addr == ldn5_base0_q);
     wire sel_kbc_cmd  = io_sub_en && ldn5_en_q && (io_addr == ldn5_base1_q);
     wire sel_mpu      = io_sub_en && mpu_io_en && (io_addr[11:1] == mpu_io_base);
     wire sel_game     = io_sub_en && (io_addr == 12'h201);
-    wire sel_lm78     = io_sub_en && ((io_addr == 12'h295) || (io_addr == 12'h296));
+    wire sel_lm78     = !USE_MLAB && io_sub_en && ((io_addr == 12'h295) || (io_addr == 12'h296));
 
     wire fdc_dma_en = ldn0_en_q && !ldn0_dma_q[2];
-    wire lpt_dma_en = ldn1_en_q && !ldn1_dma_q[2];
+    wire lpt_dma_en = !USE_MLAB && ldn1_en_q && !ldn1_dma_q[2];
     wire fdc_dack   = isa_req.aen && fdc_dma_en && isa_req.dack[ldn0_dma_q];
     wire lpt_dack   = isa_req.aen && lpt_dma_en && isa_req.dack[ldn1_dma_q];
 
@@ -422,31 +422,37 @@ module superio_w83977tf
         .uart_dtr   (uart_dtr)
     );
 
+    logic [7:0] com2_rdata_raw;
+    logic       com2_irq_raw;
+
     uart_16550a #(
         .USE_EXT_SPEED (1'b0),
         .USE_MLAB      (USE_MLAB)
     ) u_com2 (
-        .clk_cpu        (clk_cpu),
-        .pci_ce         (pci_ce),
-        .cfg_cpu_freq   (cfg_cpu_freq),
-        .cfg_pci_div3   (cfg_pci_div3),
-        .std_18432_tick (uart_18432_tick),
-        .rst            (sub_rst),
-        .io_sel     (sel_com2),
-        .io_addr    (io_addr[2:0]),
-        .io_rd      (io_rd),
-        .io_wr      (io_wr),
-        .io_wdata   (io_wbyte),
-        .io_rdata   (com2_rdata),
-        .irq_o      (com2_irq),
-        .uart_speed (32'd0),
-        .uart_rxd   (1'b1),
-        .uart_txd   (com2_txd_unused),
-        .uart_cts   (1'b0),
-        .uart_dsr   (1'b0),
-        .uart_rts   (com2_rts_unused),
-        .uart_dtr   (com2_dtr_unused)
+        .clk_cpu        (!USE_MLAB ? clk_cpu         : 1'b0),
+        .pci_ce         (!USE_MLAB ? pci_ce          : 1'b0),
+        .cfg_cpu_freq   (!USE_MLAB ? cfg_cpu_freq    : 3'd0),
+        .cfg_pci_div3   (!USE_MLAB ? cfg_pci_div3    : 1'b0),
+        .std_18432_tick (!USE_MLAB ? uart_18432_tick : 1'b0),
+        .rst            (!USE_MLAB ? sub_rst         : 1'b1),
+        .io_sel         (!USE_MLAB ? sel_com2        : 1'b0),
+        .io_addr        (!USE_MLAB ? io_addr[2:0]    : 3'd0),
+        .io_rd          (!USE_MLAB ? io_rd           : 1'b0),
+        .io_wr          (!USE_MLAB ? io_wr           : 1'b0),
+        .io_wdata       (!USE_MLAB ? io_wbyte        : 8'h00),
+        .io_rdata       (com2_rdata_raw),
+        .irq_o          (com2_irq_raw),
+        .uart_speed     (32'd0),
+        .uart_rxd       (1'b1),
+        .uart_txd       (com2_txd_unused),
+        .uart_cts       (1'b0),
+        .uart_dsr       (1'b0),
+        .uart_rts       (com2_rts_unused),
+        .uart_dtr       (com2_dtr_unused)
     );
+
+    assign com2_rdata = !USE_MLAB ? com2_rdata_raw : 8'hFF;
+    assign com2_irq   = !USE_MLAB ? com2_irq_raw   : 1'b0;
 
     logic [7:0] kbc_rdata;
     logic       kbc_irq1, kbc_irq12;

@@ -166,7 +166,8 @@ module audio_subsys
     generate
         if (ENABLE_AWE32 || !ENABLE_GUS) begin : gen_pnp
             sb16_awe_pnp #(
-                .ENABLE_EMU8000 (ENABLE_AWE32)
+                .ENABLE_EMU8000 (ENABLE_AWE32),
+                .USE_MLAB       (USE_MLAB)
             ) u_pnp (
                 .clk_cpu       (clk_cpu),
                 .pci_ce        (pci_ce),

@@ -69,7 +69,7 @@ module tb_pic_sb16_doom_wrap
     isa_req_t         isa_req_chip, isa_req_aud;
     isa_rsp_t         isa_rsp_aud, isa_rsp_chip;
     ddr3_req_t        ddr3_req;
-    ddr3_rsp_t        ddr3_rsp;
+    ddr3_rsp_t        ddr3_rsp, nic_ddr_rsp_unused;
     vram_fast_req_t   vram_fast_req_unused;
     aud_pcm_t         pcm_out;
 
@@ -162,7 +162,9 @@ module tb_pic_sb16_doom_wrap
         .port80_post   (post_unused),
         .et6k_fast_cfg (ET6K_FAST_CFG_IDLE),
         .vram_fast_req (vram_fast_req_unused),
-        .vram_fast_rsp (VRAM_FAST_RSP_IDLE)
+        .vram_fast_rsp (VRAM_FAST_RSP_IDLE),
+        .nic_ddr_req   (DDR3_REQ_IDLE),
+        .nic_ddr_rsp   (nic_ddr_rsp_unused)
     );
 
     audio_subsys #(

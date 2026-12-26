@@ -166,28 +166,39 @@ module sb16_dsp #(
     // Current stereo PCM output
     logic signed [15:0] pcm_l_q, pcm_r_q;
 
-    // Copyright string M10K ROM (0xE3, 32 x 8 = 1 M10K)
-    (* romstyle = "M10K" *) logic [7:0] copy_rom [0:31];
+    // Copyright string ROM (0xE3, 32 x 8)
     logic [5:0] copy_idx_q, copy_idx_next;
     logic [7:0] copy_rom_q;
     logic       copy_active_q;
 
-    initial begin
-        for (int i = 0; i < 32; i = i + 1) copy_rom[i] = 8'h00;
-        copy_rom[0]  = "C"; copy_rom[1]  = "O"; copy_rom[2]  = "P";
-        copy_rom[3]  = "Y"; copy_rom[4]  = "R"; copy_rom[5]  = "I";
-        copy_rom[6]  = "G"; copy_rom[7]  = "H"; copy_rom[8]  = "T";
-        copy_rom[9]  = " "; copy_rom[10] = "("; copy_rom[11] = "C";
-        copy_rom[12] = ")"; copy_rom[13] = " "; copy_rom[14] = "C";
-        copy_rom[15] = "R"; copy_rom[16] = "E"; copy_rom[17] = "A";
-        copy_rom[18] = "T"; copy_rom[19] = "I"; copy_rom[20] = "V";
-        copy_rom[21] = "E"; copy_rom[22] = " "; copy_rom[23] = "L";
-        copy_rom[24] = "A"; copy_rom[25] = "B"; copy_rom[26] = "S";
-    end
+    function automatic logic [7:0] copy_rom_fn(input logic [4:0] idx);
+        case (idx)
+            5'd0:  return "C"; 5'd1:  return "O"; 5'd2:  return "P"; 5'd3:  return "Y";
+            5'd4:  return "R"; 5'd5:  return "I"; 5'd6:  return "G"; 5'd7:  return "H";
+            5'd8:  return "T"; 5'd9:  return " "; 5'd10: return "("; 5'd11: return "C";
+            5'd12: return ")"; 5'd13: return " "; 5'd14: return "C"; 5'd15: return "R";
+            5'd16: return "E"; 5'd17: return "A"; 5'd18: return "T"; 5'd19: return "I";
+            5'd20: return "V"; 5'd21: return "E"; 5'd22: return " "; 5'd23: return "L";
+            5'd24: return "A"; 5'd25: return "B"; 5'd26: return "S";
+            default: return 8'h00;
+        endcase
+    endfunction
 
-    always_ff @(posedge clk_aud) begin
-        copy_rom_q <= copy_rom[copy_idx_next[4:0]];
-    end
+    generate
+        if (!USE_MLAB) begin : gen_copy_m10k
+            (* romstyle = "M10K" *) logic [7:0] copy_rom [0:31];
+            initial begin
+                for (int i = 0; i < 32; i = i + 1) copy_rom[i] = copy_rom_fn(i[4:0]);
+            end
+            always_ff @(posedge clk_aud) begin
+                copy_rom_q <= copy_rom[copy_idx_next[4:0]];
+            end
+        end else begin : gen_copy_lut
+            always_ff @(posedge clk_aud) begin
+                copy_rom_q <= copy_rom_fn(copy_idx_next[4:0]);
+            end
+        end
+    endgenerate
 
     wire [2:0]  dfifo_rd_next   = dfifo_clr_c ? 3'd0 : (dfifo_rd_q + {1'b0, dfifo_pop_n_c});
     wire [1:0]  dfifo_even_ridx = dfifo_rd_next[0] ? (dfifo_rd_next[2:1] + 2'd1) : dfifo_rd_next[2:1];

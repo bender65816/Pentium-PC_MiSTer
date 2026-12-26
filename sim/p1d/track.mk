@@ -1,7 +1,9 @@
 # Track P1D Super I/O & Legacy ISA Verilator Testbench
 
-P1D_BUILD := build/p1d
-P1D_BIN   := $(P1D_BUILD)/Vtb_superio_wrap
+P1D_BUILD      := build/p1d
+P1D_BIN        := $(P1D_BUILD)/Vtb_superio_wrap
+P1D_MLAB_BUILD := build/p1d_mlab
+P1D_MLAB_BIN   := $(P1D_MLAB_BUILD)/Vtb_superio_wrap
 
 P1D_SV := \
 	$(ROOT)/rtl/pkg/isa_pkg.sv \
@@ -25,5 +27,16 @@ $(P1D_BIN): $(P1D_SV) p1d/tb_superio.cpp
 		--top-module tb_superio_wrap \
 		$(P1D_SV) p1d/tb_superio.cpp
 
-test-p1d: $(P1D_BIN)
+$(P1D_MLAB_BIN): $(P1D_SV) p1d/tb_superio.cpp
+	@mkdir -p $(P1D_MLAB_BUILD)
+	$(VERILATOR) --cc --exe --build -j 0 \
+		-GUSE_MLAB=1 \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		-CFLAGS "-O2 -std=c++17 -Wall -Wextra -DUSE_MLAB=1" \
+		--Mdir $(P1D_MLAB_BUILD) \
+		--top-module tb_superio_wrap \
+		$(P1D_SV) p1d/tb_superio.cpp
+
+test-p1d: $(P1D_BIN) $(P1D_MLAB_BIN)
 	./$(P1D_BIN)
+	./$(P1D_MLAB_BIN)

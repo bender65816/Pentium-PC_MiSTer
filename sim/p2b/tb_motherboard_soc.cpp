@@ -376,7 +376,12 @@ struct SocEnv {
         dut.cfg_pci_div3 = 0;
         dut.cfg_id_440fx = 0;
         dut.cfg_ram_sz   = 3; // 32 MB
+        dut.cfg_isa_ne2k = 0;
+#ifdef PENTIUM_VIDEO_ET6000
+        dut.aud_mode     = 0; // SB16 + OPL3 + CTL0028 PnP
+#else
         dut.aud_mode     = 2; // AUD_BOTH
+#endif
         dut.hps_rtc[0]   = 0x23143542u;
         dut.hps_rtc[1]   = 0x00009711u;
         dut.hps_rtc[2]   = 0u;
@@ -426,8 +431,10 @@ struct SocEnv {
         dut.rst = 1;
         for (int i = 0; i < cycles; ++i) tick();
         dut.rst = 0;
-        // Allow chipset 1024-cycle M10K config sweep + 100 us JEDEC SDRAM init + NIC mailbox init
+        // Allow chipset 1024-cycle M10K config sweep + 100 us JEDEC SDRAM init +
+        // ET6000 32 KB VBE Option ROM unpack + L2 tag init + NIC mailbox init
         for (int i = 0; i < 8800; ++i) tick();
+        for (int g = 0; !dut.h_ready && g < 2000000; ++g) tick();
     }
 
     void step_vga_edge() {
@@ -711,6 +718,24 @@ struct SocEnv {
         if (g >= 20000) check(false, "mem_read64 rvalid timeout");
         tick();
         return r;
+    }
+
+    void mem_read_burst4(uint32_t addr32, uint64_t out[4]) {
+        wait_host_ready();
+        dut.h_valid  = 1;
+        dut.h_is_io  = 0;
+        dut.h_we     = 0;
+        dut.h_burst4 = 1;
+        dut.h_addr   = addr32 & ~31u;
+        dut.h_be     = 0xFF;
+        tick();
+        host_idle();
+        int beats = 0, g = 0;
+        while (beats < 4 && g++ < 20000) {
+            if (dut.h_rvalid) out[beats++] = dut.h_rdata;
+            tick();
+        }
+        if (beats != 4) check(false, "mem_read_burst4 rvalid timeout");
     }
 
     uint32_t mem_read32(uint32_t addr) {
@@ -1028,12 +1053,14 @@ int main(int argc, char** argv) {
         env.tick();
     }
     env.dut.rom_download = 0;
-    env.tick();
+    for (int i = 0; i < 32; ++i) env.tick();
+    for (int g = 0; !env.dut.h_ready && g < 20000; ++g) env.tick();
 
     uint32_t bios_rv = env.mem_read32(0xFFFFFFF0u);
     uint32_t bios_exp = uint32_t(0xB000u ^ (8u * 0x111u)) | (uint32_t(0xB000u ^ (9u * 0x111u)) << 16);
     env.check(bios_rv == bios_exp, "T1a: boot0.rom BIOS readback at 0xFFFF_FFF0 matches downloaded image");
 
+#ifndef PENTIUM_VIDEO_ET6000
     // 1b) boot1.rom (Matrox VBE, index 0x40): download 0xAA55 PCI ROM header + payload
     env.dut.rom_download = 1;
     env.dut.rom_index    = 0x40;
@@ -1049,7 +1076,8 @@ int main(int argc, char** argv) {
         env.tick();
     }
     env.dut.rom_download = 0;
-    env.tick();
+    for (int i = 0; i < 32; ++i) env.tick();
+    for (int g = 0; !env.dut.h_ready && g < 20000; ++g) env.tick();
     uint64_t vbe_ddr0 = env.ddr.peek64(DDR3_VBE_BASE);
     env.check((vbe_ddr0 & 0xFFFFu) == 0xAA55u && ((vbe_ddr0 >> 32) & 0xFFFFu) == 0x102Bu,
               "T1b: boot1.rom Matrox VBE ROM landed in DDR3_VBE_BASE with 0xAA55 signature");
@@ -1074,6 +1102,7 @@ int main(int argc, char** argv) {
         if (env.sdram.mem[w] != uint16_t(0xC000u ^ (w * 0x123u))) wave_ok = false;
     }
     env.check(wave_ok && env.sdram.saw_mrs_cl2, "T1c: boot2.rom AWE32 Wave ROM landed in CL=2 GPIO SDRAM");
+#endif
 
     // =========================================================================
     // TEST 2: Full PCI Bus 0 Type-1 Scan (0xCF8/0xCFC) & BAR Programming
@@ -1096,15 +1125,27 @@ int main(int argc, char** argv) {
     env.check(env.pci_cfg_rd32(1, 1, 0x00) == 0x71118086u, "T2: 00:01.1 = 8086:7111 (PIIX4 IDE)");
     env.check(env.pci_cfg_rd32(1, 2, 0x00) == 0x71128086u, "T2: 00:01.2 = 8086:7112 (PIIX4 USB)");
     env.check(env.pci_cfg_rd32(1, 3, 0x00) == 0x71138086u, "T2: 00:01.3 = 8086:7113 (PIIX4 ACPI)");
+#ifdef PENTIUM_VIDEO_ET6000
+    env.check(env.pci_cfg_rd32(9, 0, 0x00) == 0x3208100Cu, "T2: 00:09.0 = 100C:3208 (Tseng Labs ET6000)");
+#else
     env.check(env.pci_cfg_rd32(9, 0, 0x00) == 0x0519102Bu, "T2: 00:09.0 = 102B:0519 (MGA-2064W)");
+#endif
     env.check(env.pci_cfg_rd32(11, 0, 0x00) == 0x802910ECu, "T2: 00:0B.0 = 10EC:8029 (RTL8029AS)");
     env.check((env.pci_cfg_rd32(11, 0, 0x08) >> 8) == 0x020000u, "T2: RTL8029AS Class = 0x020000, Rev = 0x00");
     env.check(((env.pci_cfg_rd32(11, 0, 0x3C) >> 8) & 0xFFu) == 0x02u, "T2: RTL8029AS INTERRUPT_PIN = 0x02 (INTB#)");
 
-    // Program PIIX4 Fn1 BAR4 (0xF000), Matrox BAR0/BAR1/ROMBASE, RTL8029AS BAR0/BAR1
+    // Program PIIX4 Fn1 BAR4 (0xF000), Video BAR0/BAR1/ROMBASE, RTL8029AS BAR0
     env.pci_cfg_wr32(1, 1, 0x20, 0x0000F001u);
     env.pci_cfg_wr8(1, 1, 0x04, 0x05u); // IOSE + BME
 
+#ifdef PENTIUM_VIDEO_ET6000
+    env.pci_cfg_wr32(9, 0, 0x10, 0xE0000000u); // ET6000 LFB
+    env.pci_cfg_wr32(9, 0, 0x14, 0x0000E101u); // ET6000 IOBase
+    env.pci_cfg_wr32(9, 0, 0x30, 0xE2000001u); // ROMBASE enabled
+    env.pci_cfg_wr32(9, 0, 0x04, 0x00000003u); // IO_EN | MEM_EN
+    uint32_t vbe_pci0 = env.mem_read32(0xE2000000u);
+    env.check((vbe_pci0 & 0xFFFFu) == 0xAA55u, "T2: Baked ET6000 VBE 2.0 Option ROM readable via PCI ROMBASE 0xE200_0000");
+#else
     env.pci_cfg_wr32(9, 0, 0x10, 0xE0000000u); // MGABASE1
     env.pci_cfg_wr32(9, 0, 0x14, 0xE1000000u); // MGABASE2
     env.pci_cfg_wr32(9, 0, 0x30, 0xE2000001u); // ROMBASE enabled
@@ -1113,25 +1154,23 @@ int main(int argc, char** argv) {
     // Verify Matrox VBE ROM readback via PCI ROMBASE (0xE200_0000)
     uint32_t vbe_pci0 = env.mem_read32(0xE2000000u);
     env.check((vbe_pci0 & 0xFFFFu) == 0xAA55u, "T2: Matrox VBE Option ROM readable via PCI ROMBASE 0xE200_0000");
+#endif
 
-    // RTL8029AS BAR0/BAR1 size probe & programming
+    // RTL8029AS BAR0 size probe & unimplemented BAR1 check (real RTL8029AS has only I/O BAR0)
     env.pci_cfg_wr32(11, 0, 0x10, 0xFFFFFFFFu);
     env.check(env.pci_cfg_rd32(11, 0, 0x10) == 0xFFFFFFE1u, "T2: RTL8029AS BAR0 32-byte I/O mask = 0xFFFF_FFE1");
     env.pci_cfg_wr32(11, 0, 0x14, 0xFFFFFFFFu);
-    env.check(env.pci_cfg_rd32(11, 0, 0x14) == 0xFFFFFFE0u, "T2: RTL8029AS BAR1 32-byte MMIO mask = 0xFFFF_FFE0");
+    env.check(env.pci_cfg_rd32(11, 0, 0x14) == 0x00000000u, "T2: RTL8029AS BAR1 unimplemented = 0x0000_0000");
     env.pci_cfg_wr32(11, 0, 0x10, 0x0000E401u); // BAR0 = 0xE400 I/O
-    env.pci_cfg_wr32(11, 0, 0x14, 0xE3000000u); // BAR1 = 0xE300_0000 MMIO
-    env.pci_cfg_wr32(11, 0, 0x04, 0x00000003u); // IO_EN | MEM_EN
+    env.pci_cfg_wr32(11, 0, 0x04, 0x00000001u); // IO_EN
 
-    // Verify RTL8029AS Page 0/2/3 ID & registers (I/O + MMIO mirror)
+    // Verify RTL8029AS Page 0/2/3 ID & registers
     env.nic_w8(0x00, 0x21); // Page 0, STOP
     env.check(env.nic_r8(0x0A) == 0x43u && env.nic_r8(0x0B) == 0x50u, "T2: RTL8029AS Page 0 8029ID0=0x43, 8029ID1=0x50");
     env.nic_w8(0x00, 0xE1); // Page 3, STOP
     env.check(env.nic_r8(0x0A) == 0x43u && env.nic_r8(0x0B) == 0x50u, "T2: RTL8029AS Page 3 8029ID0=0x43, 8029ID1=0x50");
     env.nic_w8(0x01, 0xC0); // 9346CR
     env.check(env.nic_r8(0x01) == 0xC0u && env.nic_r8(0x04) == 0x80u, "T2: RTL8029AS Page 3 9346CR & CONFIG1 readback");
-    env.check(env.mem_read8(0xE300000Au) == 0x43u && env.mem_read8(0xE300000Bu) == 0x50u,
-              "T2: RTL8029AS BAR1 MMIO mirror returns 8029ID0/1");
 
     // =========================================================================
     // TEST 3: Concurrent Multi-Master DDR3 Burst Stress
@@ -1148,6 +1187,7 @@ int main(int argc, char** argv) {
     env.dut.ide_mounted = 0;
     env.tick();
 
+#ifndef PENTIUM_VIDEO_ET6000
     // Configure Matrox 640x480 16bpp mode (TVP3026 P0 scanout immediately runs!)
     env.set_mga_640x480_16bpp();
 
@@ -1158,6 +1198,7 @@ int main(int argc, char** argv) {
     env.storm_fill_rect(0, 0, 640, 480, 0xFFFFFFFFu);
     env.mga_w(0x1C94, 0x00000000u); // Restore YDSTORG = 0
     env.mga_w(0x1C9C, 640u * 480u); // Restore YBOT
+#endif
 
     // Prepare 3-PRD ATA READ DMA (1024B from LBA 5) & 2-PRD ATAPI READ(10) DMA (2048B from LBA 3)
     const uint32_t prdt_pri = 0x00100000u;
@@ -1197,6 +1238,7 @@ int main(int argc, char** argv) {
     }
     env.io_outb(0xF008, 0x09u); // Start BM Sec
 
+#ifndef PENTIUM_VIDEO_ET6000
     // Concurrently draw STORM BLK color bars & two intersecting 3D Gouraud Z-buffered triangles!
     env.storm_fill_rect(20, 20, 620, 64, env.rgb565_rep(28, 80, 148));
     env.storm_fill_rect(20, 416, 170, 460, env.rgb565_rep(220, 56, 48));
@@ -1214,6 +1256,25 @@ int main(int argc, char** argv) {
         {140.0, 140.0, 28000.0,  20.0, 245.0, 245.0},
         {500.0, 140.0, 12000.0, 250.0, 235.0,  20.0},
         {320.0, 370.0, 16000.0, 245.0,  30.0, 245.0});
+#else
+    // Under DIRECT_L2_DDR3=1, hammer concurrent L2/Host single + burst4 DRAM reads & writes while ATA+ATAPI BM-DMA & NIC poll run
+    bool conc_dram_ok = true;
+    for (uint32_t k = 0; k < 64; ++k) {
+        uint32_t a = 0x00400000u + k * 64u;
+        uint64_t q0 = 0xA5C3F00D00000000ULL ^ (uint64_t(k) * 0x010101030507090BULL);
+        uint64_t q1 = q0 ^ 0x1111222233334444ULL;
+        uint64_t q2 = q0 ^ 0x5555666677778888ULL;
+        uint64_t q3 = q0 ^ 0x9999AAAABBBBCCCCULL;
+        env.mem_write64(a +  0u, q0, 0xFFu);
+        env.mem_write64(a +  8u, q1, 0xFFu);
+        env.mem_write64(a + 16u, q2, 0xFFu);
+        env.mem_write64(a + 24u, q3, 0xFFu);
+        uint64_t br[4] = {0, 0, 0, 0};
+        env.mem_read_burst4(a, br);
+        if (br[0] != q0 || br[1] != q1 || br[2] != q2 || br[3] != q3) conc_dram_ok = false;
+    }
+    env.check(conc_dram_ok, "T3: Concurrent Host/L2 burst4 DRAM traffic coherent during ATA+ATAPI BM-DMA & NIC DDR3 polling");
+#endif
 
     // Wait for both concurrent Bus-Master IDE DMA channels to finish
     {
@@ -1235,6 +1296,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 848;  ++i) if (env.ddr.dram_peek8(0x00310000u + i) != env.iso2[3 * 2048 + 1200 + i]) atapi_ok = false;
     env.check(atapi_ok, "T3b: Concurrent 2-PRD ATAPI .iso READ(10) DMA (2048B) exact byte match");
 
+#ifndef PENTIUM_VIDEO_ET6000
     // Capture full 640x480 frame via TVP3026 scanout -> PNG export
     FrameBuf fb;
     fb.clear(640, 480);
@@ -1257,6 +1319,7 @@ int main(int argc, char** argv) {
     bool png1 = write_png_rgb24("/tmp/pentium_shots/p2b_motherboard_scanout.png", 640, 480, fb.rgb);
     bool png2 = write_png_rgb24("/tmp/pentium_shots/latest.png", 640, 480, fb.rgb);
     env.check(png1 && png2, "T3d: Exported /tmp/pentium_shots/p2b_motherboard_scanout.png & latest.png");
+#endif
 
     // =========================================================================
     // TEST 4: W83977TF 82077AA Floppy DMA2 Read + 8042 ImPS/2 Mouse IRQ12 -> 8259A
@@ -1410,6 +1473,7 @@ int main(int argc, char** argv) {
     env.opl_w(0xC0, 0x30);                        // Both L+R enabled
     env.opl_w(0xA0, 0x44); env.opl_w(0xB0, 0x32); // Key-on ~440 Hz
 
+#ifndef PENTIUM_VIDEO_ET6000
     // Start EMU8000 Voice 0 playing sawtooth wave uploaded to EMU RAM (0x200000)
     const uint32_t EMU_BASE = 0x200000u;
     env.emu_w32_d12(1, 22, EMU_BASE); // SMALW
@@ -1448,6 +1512,89 @@ int main(int argc, char** argv) {
     env.gf1_w16(0x09, 0xF000); // Volume
     env.gf1_w8(0x0D, 0x03);    // Vol ramp stopped
     env.gf1_w8(0x00, 0x0C);    // Run 16-bit looped
+#else
+    // Under PENTIUM_VIDEO_ET6000 (USE_MLAB=1, DOS_ULTIMATE=1), verify SB16 0xE3 LUT ROM,
+    // CTL0028 ISA PnP v1.0a LUT ROM, and Intelligent-Mode MPU-401 trk_ram MLAB!
+    env.io_outb(0x0226, 0x01u);
+    for (int i = 0; i < 80; ++i) env.tick();
+    env.io_outb(0x0226, 0x00u);
+    (void)env.io_inb(0x022A);
+    env.io_outb(0x022C, 0xE3u);
+    std::string sb_copy;
+    for (int i = 0; i < 36; ++i) {
+        int rg = 0;
+        while ((env.io_inb(0x022E) & 0x80u) == 0u && rg++ < 300) env.tick();
+        uint8_t c = env.io_inb(0x022A);
+        if (c == 0u) break;
+        sb_copy.push_back(char(c));
+    }
+    env.check(sb_copy == "COPYRIGHT (C) CREATIVE LABS",
+              "T5-ET6K: USE_MLAB=1 SB16 DSP 0xE3 LUT ROM returned exact copyright string");
+
+    // CTL0028 ISA PnP isolation & 79-byte resource ROM readback
+    env.io_outb(0x0279, 0x00u); env.io_outb(0x0279, 0x00u);
+    uint8_t lfsr = 0x6Au;
+    for (int i = 0; i < 32; ++i) {
+        env.io_outb(0x0279, lfsr);
+        lfsr = uint8_t((lfsr >> 1) | (((lfsr ^ (lfsr >> 1)) & 1u) << 7));
+    }
+    env.io_outb(0x0279, 0x00u); env.io_outb(0x0A79, 0x82u); // RD_DATA = 0x20B
+    env.io_outb(0x0279, 0x03u); env.io_outb(0x0A79, 0x00u);
+    env.io_outb(0x0279, 0x01u);
+    uint64_t pnp_id64 = 0;
+    uint8_t  pnp_csum = 0;
+    for (int bit = 0; bit < 72; ++bit) {
+        uint8_t b0 = env.io_inb(0x020B);
+        uint8_t b1 = env.io_inb(0x020B);
+        uint8_t bv = (b0 == 0x55u && b1 == 0xAAu) ? 1u : 0u;
+        if (bit < 64) { if (bv) pnp_id64 |= (1ULL << bit); }
+        else          { if (bv) pnp_csum |= uint8_t(1u << (bit - 64)); }
+    }
+    env.io_outb(0x0279, 0x06u); env.io_outb(0x0A79, 0x01u);
+    env.io_outb(0x0279, 0x04u);
+    uint8_t rsum = 0;
+    size_t  rlen = 0;
+    while (rlen < 128) {
+        uint8_t b = env.io_inb(0x020B);
+        rsum = uint8_t(rsum + b);
+        rlen++;
+        if (b == 0x79u) {
+            uint8_t cb = env.io_inb(0x020B);
+            rsum = uint8_t(rsum + cb);
+            rlen++;
+            break;
+        }
+    }
+    env.io_outb(0x0279, 0x02u); env.io_outb(0x0A79, 0x02u);
+    env.check(uint32_t(pnp_id64 & 0xFFFFFFFFULL) == 0x28008C0Eu && pnp_csum == 0xE6u &&
+              rlen == 79u && rsum == 0x00u,
+              "T5-ET6K: USE_MLAB=1 CTL0028 ISA PnP isolated (0x28008C0E/0xE6) & verified 79B resource ROM");
+
+    // Intelligent-Mode MPU-401 (0x330) trk_ram MLAB play-track + tempo tick
+    {
+        auto mpu_poll = [&](int max_cyc = 250000) -> uint8_t {
+            for (int i = 0; i < max_cyc; ++i) {
+                if ((env.io_inb(0x0331) & 0x80u) == 0u) return env.io_inb(0x0330);
+                env.tick();
+            }
+            return 0xFFu;
+        };
+        env.io_outb(0x0331, 0xFFu); (void)mpu_poll();
+        env.io_outb(0x0331, 0xC8u); (void)mpu_poll(); // 192 PPQN
+        env.io_outb(0x0331, 0xE0u); (void)mpu_poll(); env.io_outb(0x0330, 250u); // 250 BPM
+        env.io_outb(0x0331, 0xECu); (void)mpu_poll(); env.io_outb(0x0330, 0x01u); // Track 0 active
+        env.io_outb(0x0331, 0x0Au); // Start Play
+        uint8_t mpu_ack = mpu_poll();
+        uint8_t mpu_f0a = mpu_poll();
+        env.io_outb(0x0330, 0x01u); // 1 tick delay stored in trk_ram MLAB
+        env.io_outb(0x0330, 0x90u); env.io_outb(0x0330, 0x3Cu); env.io_outb(0x0330, 0x7Fu);
+        uint8_t mpu_f0b = mpu_poll(300000);
+        env.io_outb(0x0330, 0x00u); env.io_outb(0x0330, 0xFCu);
+        uint8_t mpu_end = mpu_poll();
+        env.check(mpu_ack == 0xFEu && mpu_f0a == 0xF0u && mpu_f0b == 0xF0u && mpu_end == 0xFCu,
+                  "T5-ET6K: Intelligent-Mode MPU-401 (0x330) trk_ram MLAB sequenced Track 0 across tempo ticks");
+    }
+#endif
 
     // Capture ~100 audio frames (~180k CPU cycles)
     env.cap_audio = true;
@@ -1676,15 +1823,208 @@ int main(int argc, char** argv) {
     env.nic_w8(0x00, 0x26); // STA | TXP
     for (int i = 0; i < 4000 && ((env.nic_r8(0x07) & 0x03u) != 0x03u); ++i) env.tick();
     env.check((env.nic_r8(0x07) & 0x03u) == 0x03u, "T6f: RTL8029AS TCR internal loopback sets both PTX & PRX");
+    env.nic_w8(0x07, 0x7Fu);
+    if (env.dut.sb_intr) { (void)env.host_inta(); env.io_outb(0xA0, 0x20); env.io_outb(0x20, 0x20); }
+
+    // =========================================================================
+    // TEST 7: OSD-Selectable Legacy ISA 0x300 NE2000 Alias (cfg_isa_ne2k)
+    // =========================================================================
+    std::printf("[T7] OSD-selectable legacy ISA 0x300 NE2000 alias (8/16-bit even/odd lanes, TX/RX, IRQ 10/9/3)...\n");
+
+    // 7a) When cfg_isa_ne2k == 0 (Off), 0x300..0x31F must return 0xFF open-bus
+    env.check(env.io_inb(0x0300) == 0xFFu && env.io_inb(0x030A) == 0xFFu,
+              "T7a: cfg_isa_ne2k=0 leaves ISA 0x300..0x31F unclaimed (0xFF)");
+
+    // Disable PCI BAR0 IO_EN & PIIX4 PIRQD# routing so ONLY ISA 0x300 + ISA IRQ lines can respond
+    env.pci_cfg_wr32(11, 0, 0x04, 0x00000000u); // Disable PCI IO_EN
+    env.pci_cfg_wr8(1, 0, 0x63, 0x80u);         // Disable PIRQD#
+    env.io_outb(0x04D0, 0x00u);
+    env.io_outb(0x04D1, 0x00u);                 // Edge-triggered ISA IRQs
+    env.dut.cfg_isa_ne2k = 1;                   // Enable ISA 0x300 on IRQ 10
+    for (int i = 0; i < 12; ++i) env.tick();
+
+    env.check(env.nic_r8(0x0A) == 0xFFu, "T7a: PCI BAR0 disabled (IO_EN=0 -> 0xFF)");
+    env.io_outb(0x0300, 0x21u); // Page 0, STOP via ISA 0x300
+    env.check(env.io_inb(0x030A) == 0x43u && env.io_inb(0x030B) == 0x50u,
+              "T7a: ISA 0x300..0x30F responds with RTL8029AS/NE2000 registers");
+
+    // 7b) ISA NE2000 Reset port (0x318..0x31F) & PROM 0x57 signature across even/odd/upper 8-bit & 16-bit lanes
+    uint8_t isa_rst_v = env.io_inb(0x031F);
+    env.io_outb(0x0318, isa_rst_v);
+    env.check((env.io_inb(0x0307) & 0x80u) != 0u, "T7b: ISA 0x31F/0x318 reset pulse sets ISR.RST");
+    env.io_outb(0x0307, 0xFFu);
+
+    // Wait for HOST_PMAC re-adoption after soft reset, then read 32-byte PROM via mixed even/odd/upper 16-bit lanes!
+    for (int i = 0; i < 600; ++i) env.tick();
+    env.io_outb(0x030E, 0x49u); // DCR: WTS=1 (16-bit), LS=1
+    env.io_outb(0x0308, 0x00u); env.io_outb(0x0309, 0x00u); // RSAR = 0x0000
+    env.io_outb(0x030A, 32u);   env.io_outb(0x030B, 0x00u); // RBCR = 32
+    env.io_outb(0x0300, 0x0Au); // STA | Remote Read
+    uint8_t isa_prom[32];
+    for (int i = 0; i < 16; ++i) {
+        // Rotate across 0x310 (be=0011), 0x311 (be=0110 odd!), 0x312 (be=1100 upper!), 0x314 (be=0011 hi)
+        static const uint16_t rdma_ports[4] = {0x0310u, 0x0311u, 0x0312u, 0x0314u};
+        uint16_t w = env.io_inw(rdma_ports[i & 3]);
+        isa_prom[i * 2]     = uint8_t(w & 0xFFu);
+        isa_prom[i * 2 + 1] = uint8_t(w >> 8);
+    }
+    env.check(isa_prom[0] == host_mac[0] && isa_prom[1] == host_mac[0] &&
+              isa_prom[2] == host_mac[1] && isa_prom[10] == host_mac[5] &&
+              isa_prom[28] == 0x57u && isa_prom[30] == 0x57u,
+              "T7b: ISA 16-bit PIO RDMA across 0x310/0x311(odd)/0x312(upper)/0x314 returns PROM MAC + 0x57");
+
+    // Also verify 8-bit ISA PIO RDMA across all 4 byte lanes 0x310..0x313 in both WTS=0 and WTS=1 modes
+    env.io_outb(0x0300, 0x21u);
+    env.io_outb(0x030E, 0x48u); // DCR: WTS=0 (8-bit, steps RSAR by 1 across 32B doubled PROM), LS=1
+    env.io_outb(0x0308, 0x00u); env.io_outb(0x0309, 0x00u);
+    env.io_outb(0x030A, 32u);   env.io_outb(0x030B, 0x00u);
+    env.io_outb(0x0300, 0x0Au);
+    uint8_t isa_prom8_w0[32];
+    for (int i = 0; i < 32; ++i) isa_prom8_w0[i] = env.io_inb(uint16_t(0x0310u + (i & 3)));
+    env.io_outb(0x0300, 0x21u);
+    env.io_outb(0x0307, 0x7Fu);
+    env.io_outb(0x030E, 0x49u); // DCR: WTS=1 (16-bit, 8-bit PIO steps RSAR by 2 -> undoubled MAC), LS=1
+    env.io_outb(0x0308, 0x00u); env.io_outb(0x0309, 0x00u);
+    env.io_outb(0x030A, 32u);   env.io_outb(0x030B, 0x00u);
+    env.io_outb(0x0300, 0x0Au);
+    uint8_t isa_prom8_w1[16];
+    for (int i = 0; i < 16; ++i) isa_prom8_w1[i] = env.io_inb(uint16_t(0x0310u + (i & 3)));
+    env.check(isa_prom8_w0[0] == host_mac[0] && isa_prom8_w0[1] == host_mac[0] &&
+              isa_prom8_w0[10] == host_mac[5] && isa_prom8_w0[28] == 0x57u && isa_prom8_w0[31] == 0x57u &&
+              isa_prom8_w1[0] == host_mac[0] && isa_prom8_w1[5] == host_mac[5] &&
+              isa_prom8_w1[14] == 0x57u && isa_prom8_w1[15] == 0x57u && ((env.io_inb(0x0307) & 0x40u) != 0u),
+              "T7b: ISA 8-bit PIO RDMA (WTS=0 & WTS=1) across 0x310..0x313 returns exact PROM bytes + 0x5757");
+
+    // 7c) Configure ISA NE2000 ring, upload 64B TX frame via mixed even/odd/upper 16-bit PIO writes, & verify ISA IRQ 10
+    env.io_outb(0x0300, 0x21u);
+    env.io_outb(0x030E, 0x49u); // WTS=1, LS=1
+    env.io_outb(0x030C, 0x0Cu); // RCR: AB | AM
+    env.io_outb(0x030D, 0x00u); // TCR: Normal
+    env.io_outb(0x0301, 0x46u); // PSTART
+    env.io_outb(0x0302, 0x80u); // PSTOP
+    env.io_outb(0x0303, 0x46u); // BNRY
+    env.io_outb(0x0307, 0x7Fu); // Clear ISR
+    env.io_outb(0x030F, 0x03u); // IMR: PRX | PTX
+    env.io_outb(0x0300, 0x61u); // Page 1
+    env.io_outb(0x0307, 0x47u); // CURR = 0x47
+    env.io_outb(0x0300, 0x22u); // Page 0, STA
+
+    uint8_t isa_tx[64];
+    for (int i = 0; i < 6; ++i) isa_tx[i] = 0xFFu;
+    for (int i = 0; i < 6; ++i) isa_tx[6 + i] = host_mac[i];
+    isa_tx[12] = 0x08u; isa_tx[13] = 0x00u;
+    for (int i = 14; i < 64; ++i) isa_tx[i] = uint8_t(0xC0u ^ i);
+
+    uint64_t prev_tx_wptr = env.ddr.peek64(DDR3_ENET_BASE + 2);
+    env.io_outb(0x0308, 0x00u); env.io_outb(0x0309, 0x40u); // RSAR = 0x4000
+    env.io_outb(0x030A, 64u);   env.io_outb(0x030B, 0x00u); // RBCR = 64
+    env.io_outb(0x0300, 0x12u); // Remote Write + STA
+    for (int i = 0; i < 64; i += 2) {
+        static const uint16_t wr_ports[3] = {0x0310u, 0x0311u, 0x0312u};
+        uint16_t w = uint16_t(isa_tx[i]) | (uint16_t(isa_tx[i + 1]) << 8);
+        env.io_outw(wr_ports[(i >> 1) % 3], w);
+    }
+    env.io_outb(0x0307, 0x40u); // Clear RDC
+    env.io_outb(0x0304, 0x40u); // TPSR = 0x40
+    env.io_outb(0x0305, 64u);   env.io_outb(0x0306, 0x00u);
+    env.io_outb(0x0300, 0x26u); // STA | TXP
+
+    for (int i = 0; i < 4000 && !env.dut.sb_intr; ++i) env.tick();
+    env.check(env.dut.sb_intr != 0, "T7c: ISA NE2000 TX asserted ISA IRQ 10 (with PCI INTB#/PIRQD# disabled)");
+    uint8_t isa_tx_vec = env.host_inta();
+    env.check(isa_tx_vec == 0x2Au && (env.io_inb(0x0307) & 0x02u) != 0u,
+              "T7c: 8259A INTA returned vector 0x2A (IRQ 10) & ISR.PTX=1 on ISA NE2000 TX");
+    env.io_outb(0x0307, 0x02u);
+    env.io_outb(0xA0, 0x20u); env.io_outb(0x20, 0x20u);
+
+    uint32_t isa_tx_slot = DDR3_ENET_BASE + 0x0200u + uint32_t(prev_tx_wptr & 7ULL) * 256u;
+    bool isa_tx_match = (env.ddr.peek64(DDR3_ENET_BASE + 2) == prev_tx_wptr + 1ULL) &&
+                        (env.ddr.peek64(isa_tx_slot) == 64ULL);
+    for (int i = 0; i < 64; ++i) {
+        uint64_t q = env.ddr.peek64(isa_tx_slot + 1u + uint32_t(i >> 3));
+        if (uint8_t((q >> ((i & 7) * 8)) & 0xFFu) != isa_tx[i]) isa_tx_match = false;
+    }
+    env.check(isa_tx_match, "T7c: ISA NE2000 TX frame delivered intact to DDR3 mailbox slot");
+
+    // 7d) ARM RX slot injection -> ISA IRQ 10 + 16-bit ISA Remote-DMA readback
+    uint64_t cur_rx_wptr = env.ddr.peek64(DDR3_ENET_BASE + 4);
+    uint32_t isa_rx_slot = DDR3_ENET_BASE + 0x0A00u + uint32_t(cur_rx_wptr & 7ULL) * 256u;
+    uint8_t isa_rx_frm[64];
+    for (int i = 0; i < 6; ++i) isa_rx_frm[i] = host_mac[i];
+    for (int i = 6; i < 64; ++i) isa_rx_frm[i] = uint8_t(0x3Cu + i);
+    env.ddr.poke64(isa_rx_slot, 64ULL);
+    for (int w = 0; w < 8; ++w) {
+        uint64_t q = 0;
+        for (int b = 0; b < 8; ++b) q |= (uint64_t(isa_rx_frm[w * 8 + b]) << (b * 8));
+        env.ddr.poke64(isa_rx_slot + 1u + uint32_t(w), q);
+    }
+    env.ddr.poke64(DDR3_ENET_BASE + 4, cur_rx_wptr + 1ULL);
+
+    for (int i = 0; i < 6000 && !env.dut.sb_intr; ++i) env.tick();
+    env.check(env.dut.sb_intr != 0, "T7d: ARM RX frame fired ISA NE2000 IRQ 10");
+    uint8_t isa_rx_vec = env.host_inta();
+    env.check(isa_rx_vec == 0x2Au && (env.io_inb(0x0307) & 0x01u) != 0u,
+              "T7d: 8259A INTA returned vector 0x2A (IRQ 10) & ISR.PRX=1 on ISA NE2000 RX");
+    env.io_outb(0x0307, 0x01u);
+    env.io_outb(0xA0, 0x20u); env.io_outb(0x20, 0x20u);
+
+    env.io_outb(0x0308, 0x00u); env.io_outb(0x0309, 0x47u);
+    env.io_outb(0x030A, 68u);   env.io_outb(0x030B, 0x00u);
+    env.io_outb(0x0300, 0x0Au);
+    uint8_t isa_rx_rd[68];
+    for (int i = 0; i < 68; i += 2) {
+        uint16_t w = env.io_inw((i & 2) ? 0x0311u : 0x0310u);
+        isa_rx_rd[i]     = uint8_t(w & 0xFFu);
+        isa_rx_rd[i + 1] = uint8_t(w >> 8);
+    }
+    bool isa_rx_ok = (isa_rx_rd[0] == 0x01u && isa_rx_rd[1] == 0x48u && isa_rx_rd[2] == 68u && isa_rx_rd[3] == 0u);
+    for (int i = 0; i < 64; ++i) if (isa_rx_rd[4 + i] != isa_rx_frm[i]) isa_rx_ok = false;
+    env.check(isa_rx_ok, "T7d: ISA NE2000 16-bit PIO RDMA readback matched 4B header + 64B RX payload");
+
+    // 7e) Verify OSD IRQ 9 (cfg_isa_ne2k=2 -> vector 0x29) & IRQ 3 (cfg_isa_ne2k=3 -> vector 0x23)
+    env.io_outb(0x21, uint8_t(~((1u << 2) | (1u << 3)))); // Unmask IRQ2 (cascade) & IRQ3
+    env.io_outb(0xA1, uint8_t(~(1u << 1)));               // Unmask IRQ9 (Slave bit 1)
+    env.io_outb(0x030F, 0x40u);                           // IMR: RDCE enabled
+
+    env.dut.cfg_isa_ne2k = 2; // IRQ 9
+    for (int i = 0; i < 12; ++i) env.tick();
+    env.io_outb(0x0307, 0x7Fu);
+    env.io_outb(0x030A, 2u); env.io_outb(0x030B, 0u);
+    env.io_outb(0x0300, 0x0Au);
+    (void)env.io_inw(0x0310); // Triggers ISR.RDC -> IRQ 9
+    for (int i = 0; i < 32 && !env.dut.sb_intr; ++i) env.tick();
+    uint8_t vec_irq9 = env.dut.sb_intr ? env.host_inta() : 0u;
+    env.io_outb(0x0307, 0x7Fu);
+    env.io_outb(0xA0, 0x20u); env.io_outb(0x20, 0x20u);
+
+    env.dut.cfg_isa_ne2k = 3; // IRQ 3
+    for (int i = 0; i < 12; ++i) env.tick();
+    env.io_outb(0x030A, 2u); env.io_outb(0x030B, 0u);
+    env.io_outb(0x0300, 0x0Au);
+    (void)env.io_inw(0x0310); // Triggers ISR.RDC -> IRQ 3
+    for (int i = 0; i < 32 && !env.dut.sb_intr; ++i) env.tick();
+    uint8_t vec_irq3 = env.dut.sb_intr ? env.host_inta() : 0u;
+    env.io_outb(0x0307, 0x7Fu);
+    env.io_outb(0x20, 0x20u);
+    env.check(vec_irq9 == 0x29u && vec_irq3 == 0x23u,
+              "T7e: OSD cfg_isa_ne2k=2 (IRQ 9 -> 0x29) & cfg_isa_ne2k=3 (IRQ 3 -> 0x23) verified");
+    env.dut.cfg_isa_ne2k = 0;
 
     // =========================================================================
     // Global DDR3 Arbiter & Safety Assertions
     // =========================================================================
     env.check(env.ddr.forbidden_hits == 0, "GLOBAL: Zero ascal forbidden DDR3 range (0x2000_0000..0x207F_FFFF) accesses");
+#ifdef PENTIUM_VIDEO_ET6000
+    env.check(env.arb_scan_seen == 0 && env.arb_draw_seen == 0 && env.arb_chip_seen > 0 && env.arb_nic_seen > 0,
+              "GLOBAL: DIRECT_L2_DDR3=1 bypassed u_ddr3_arb & routed NIC mailbox via u_chipset");
+    env.check(env.ddr.multi_rd_bursts > 0 && env.ddr.wr_beats > 0,
+              "GLOBAL: Multi-beat DDR3 read bursts & DDR3 writes completed cleanly under waitrequest");
+#else
     env.check(env.arb_scan_seen > 0 && env.arb_chip_seen > 0 && env.arb_draw_seen > 0 && env.arb_nic_seen > 0,
               "GLOBAL: All 4 DDR3 arbiter ports (scan, chipset, draw, nic) active");
     env.check(env.ddr.multi_rd_bursts > 0 && env.ddr.multi_wr_bursts > 0,
               "GLOBAL: Multi-beat DDR3 read & write bursts completed cleanly under waitrequest");
+#endif
 
     std::printf("\n=== Track P2B Motherboard SoC Summary ===\n");
     std::printf("  Checks: %d PASSED, %d FAILED (%llu CPU cycles)\n",

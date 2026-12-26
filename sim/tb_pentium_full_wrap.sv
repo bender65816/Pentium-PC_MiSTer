@@ -436,7 +436,7 @@ module tb_pentium_full_wrap
                                 if (!rk && rk_bank_open[0][sdram_ba]) begin
                                     automatic logic [10:0] r      = rk_open_row[0][sdram_ba];
                                     automatic logic [8:0]  base_c = sdram_a[8:0];
-                                    automatic int          slot0  = (rk_cas_lat[0] >= 3'd2) ? (int'(rk_cas_lat[0]) - 1) : 1;
+                                    automatic int          slot0  = (rk_cas_lat[0] >= 3'd2) ? (int'(rk_cas_lat[0]) - 2) : 0;
                                     for (int b = 0; b < 8; b = b + 1) begin
                                         if (b < int'(rk_burst_len[0])) begin
                                             automatic logic [8:0] bc = {base_c[8:3], base_c[2:0] + b[2:0]};

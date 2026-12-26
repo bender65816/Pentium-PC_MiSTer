@@ -96,8 +96,8 @@ module et6000_mdram_ctrl
     // Mode Register: A9=1 (WB=1 single-location write), A[6:4]=CL, A3=0 (Seq), A[2:0]=011 (BL=8)
     localparam logic [12:0] MODE_REG = {3'b000, 1'b1, 2'b00, CAS_LATENCY[2:0], 1'b0, 3'b011};
 
-    // Read capture tap aligned to dq_in_fab_q (launch FF + IOE out + CL + IOE in + cap FF + sync FF)
-    localparam int unsigned RD_PIPE_TAP = CAS_LATENCY + 5;
+    // Read capture tap aligned to dq_in_fab_q (dq_in_q @ 2+CL, dq_in_cap_q @ 3+CL, dq_in_fab_q @ 4+CL)
+    localparam int unsigned RD_PIPE_TAP = CAS_LATENCY + 4;
     localparam int unsigned RD_PIPE_LEN = RD_PIPE_TAP + 1;
 
     // -------------------------------------------------------------------------

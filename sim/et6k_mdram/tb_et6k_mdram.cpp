@@ -280,12 +280,12 @@ struct DualRankSdramModel {
                 bs.rd_clk  = sdr_clk_cnt;
                 bs.ever_rd = true;
 
-                // Schedule 8 sequential burst words starting at CAS latency `cl - 1` slots ahead
-                // (slot 0 becomes next_dq_val on next SDRAM_CLK edge, arriving on dq_pin_val at edge `cl`,
-                // which is captured by FPGA FAST_INPUT_REGISTER on clk_vram edge `cl + 2`!).
+                // Schedule 8 sequential burst words starting at CAS latency `cl - 2` slots ahead
+                // (slot 0 becomes next_dq_val on SDRAM_CLK edge 1, arriving on dq_pin_val at edge 2,
+                // so `cl - 2` arrives on dq_pin_val at edge `cl` and latches into dq_in_q on clk_vram edge `cl + 2`).
                 for (int i = 0; i < 8; ++i) {
                     const int col = (base_col & ~7) | ((base_col + i) & 7);
-                    const int idx = (cl - 1) + i;
+                    const int idx = (cl - 2) + i;
                     dq_pipe[idx].valid = true;
                     dq_pipe[idx].data  = mem[active_rank][flat_idx(ba, bs.open_row, col)];
                 }

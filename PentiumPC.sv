@@ -169,12 +169,12 @@ pll_sys #(
 `ifdef PENTIUM_VIDEO_ET6000
 wire aud_sdram_unused1, aud_sdram_unused2;
 
-// Single 50 MHz -> 1080 MHz VCO integer PLL for 108 MHz SDRAM (+180 deg altddio_out SDRAM_CLK,
+// Single 50 MHz -> 540 MHz VCO integer PLL for 108 MHz SDRAM (+189 deg altddio_out SDRAM_CLK,
 // 0 deg dedicated DQ IOE capture clock outclk_3) + 108 MHz VGA (5/6 PLLs). 108.0 MHz (9.259 ns > 9.01 ns
 // Cyclone V I7 4-corner round-trip window at -max 6.35/-min 2.95 ns) closes all 4 corners cleanly.
 pll_vram #(
     .FREQ_MHZ           ("108.000000 MHz"),
-    .PHASE_SHIFT_PS     ("4630 ps"),
+    .PHASE_SHIFT_PS     ("4861 ps"),
     .CAP_PHASE_SHIFT_PS ("0 ps"),
     .ENABLE_DDIO        (1'b1),
     .ENABLE_VGA_CLK     (1'b1)

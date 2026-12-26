@@ -221,6 +221,16 @@ struct AudioHarness {
     size_t                dma7_pos = 0;
     bool                  dma7_enable = false;
 
+    // Optional Red Book CD-DA clk_cpu stream feeder
+    bool     cdda_feed_en    = false;
+    bool     cdda_playing    = false;
+    bool     cdda_flush_req  = false;
+    uint8_t  cdda_vol_l      = 0xFF;
+    uint8_t  cdda_vol_r      = 0xFF;
+    uint64_t cdda_sample_idx = 0;
+    double   cdda_freq_l     = 1000.0;
+    double   cdda_freq_r     = 2000.0;
+
     AudioHarness() {
         dut = new Vaudio_subsys();
         dut->clk_cpu   = 0;
@@ -232,6 +242,7 @@ struct AudioHarness {
         dut->aud_mode  = 2; // AUD_BOTH
         set_isa_req(dut->isa_req, false, false, false, 0, 0, 0);
         dut->ioctl_rom = 0;
+        dut->cdda_in   = 0;
         dut->sdram_dq_i = 0;
         dut->eval();
     }
@@ -250,6 +261,23 @@ struct AudioHarness {
         if (cpu_edge) cpu_acc -= 9;
 
         // Rising edge(s)
+        if (cpu_edge) {
+            bool push_now = cdda_feed_en && (dut->cdda_need_data != 0) && !cdda_flush_req;
+            int16_t sl = 0, sr = 0;
+            if (push_now) {
+                sl = static_cast<int16_t>(std::lrint(24000.0 * std::sin(2.0 * PI * cdda_freq_l * double(cdda_sample_idx) / 44100.0)));
+                sr = static_cast<int16_t>(std::lrint(24000.0 * std::sin(2.0 * PI * cdda_freq_r * double(cdda_sample_idx) / 44100.0)));
+                cdda_sample_idx++;
+            }
+            dut->cdda_in = (uint64_t(cdda_flush_req ? 1 : 0) << 50) |
+                           (uint64_t(cdda_playing   ? 1 : 0) << 49) |
+                           (uint64_t(push_now       ? 1 : 0) << 48) |
+                           (uint64_t(uint16_t(sl))           << 32) |
+                           (uint64_t(uint16_t(sr))           << 16) |
+                           (uint64_t(cdda_vol_l)             <<  8) |
+                           uint64_t(cdda_vol_r);
+            cdda_flush_req = false;
+        }
         dut->clk_sdram = 1;
         if (aud_edge) dut->clk_aud = 1;
         if (cpu_edge) {
@@ -1240,6 +1268,87 @@ int main(int argc, char** argv) {
           "soft_rst corrupted boot2.rom in external SDRAM!");
     std::printf("  PASS: Round-15 regressions (DCYSUSV release RMS %.4f->%.6f, HWCF=0x%04X/0x%04X, 0x24A, 0x0E22, soft_rst)\n",
                 rel_on_rms, rel_off_rms, hwcf1_rb, hwcf2_rb);
+
+    // ------------------------------------------------------------------------
+    // TEST 8: Red Book CD-DA Dual-Clock M10K FIFO + ATAPI/CT1745 CD Mixer
+    // ------------------------------------------------------------------------
+    std::printf("[TEST 8] Red Book CD-DA 512x32 Dual-Clock FIFO + ATAPI/CT1745 CD Mixer...\n");
+    {
+        auto sb_mix_w = [&](uint8_t idx, uint8_t val) {
+            tb.io_write8(0x224, idx);
+            tb.io_write8(0x225, val);
+        };
+        auto sb_mix_r = [&](uint8_t idx) -> uint8_t {
+            tb.io_write8(0x224, idx);
+            return tb.io_read8(0x225);
+        };
+
+        // Verify CT1745 CD mixer defaults after soft_rst (0x36=0xC0, 0x37=0xC0, 0x28=0xCC, 0x3C=0x1F)
+        uint8_t def_36 = sb_mix_r(0x36);
+        uint8_t def_37 = sb_mix_r(0x37);
+        uint8_t def_28 = sb_mix_r(0x28);
+        uint8_t def_3c = sb_mix_r(0x3C);
+        CHECK(def_36 == 0xC0 && def_37 == 0xC0 && def_28 == 0xCC && def_3c == 0x1F,
+              "Unexpected CT1745 CD mixer reset defaults: 36=%02X 37=%02X 28=%02X 3C=%02X",
+              def_36, def_37, def_28, def_3c);
+
+        // Stream 1000 Hz on Left and 2000 Hz on Right through the async clk_cpu -> clk_aud M10K FIFO
+        tb.cdda_vol_l      = 0xFF;
+        tb.cdda_vol_r      = 0xFF;
+        tb.cdda_freq_l     = 1000.0;
+        tb.cdda_freq_r     = 2000.0;
+        tb.cdda_sample_idx = 0;
+        tb.cdda_flush_req  = true;
+        tb.cdda_playing    = true;
+        tb.cdda_feed_en    = true;
+        tb.run_frames(80);
+        tb.clear_cap();
+        tb.run_frames(1024);
+
+        double mag_l_full = 0.0, mag_r_full = 0.0;
+        double pk_l = find_peak_freq(tb.cap_l, 0, 1024, 44100.0, 200.0, 5000.0, &mag_l_full);
+        double pk_r = find_peak_freq(tb.cap_r, 0, 1024, 44100.0, 200.0, 5000.0, &mag_r_full);
+        double xtalk_l = dft_mag_at(tb.cap_l, 0, 1024, 2000.0);
+        double xtalk_r = dft_mag_at(tb.cap_r, 0, 1024, 1000.0);
+        CHECK(std::fabs(pk_l - 1000.0) < 50.0 && std::fabs(pk_r - 2000.0) < 50.0 &&
+              mag_l_full > 0.045 && mag_r_full > 0.045 && xtalk_l < 0.005 && xtalk_r < 0.005,
+              "CD-DA stereo tone mismatch: L=%.1fHz(%.4f) R=%.1fHz(%.4f)",
+              pk_l, mag_l_full, pk_r, mag_r_full);
+
+        // Halve ATAPI Left volume (0x80 -> 16/32 = 0.5x) & cut CT1745 Right CD volume to 1/3 (0x37=0x40 -> 8/24)
+        tb.cdda_vol_l = 0x80;
+        sb_mix_w(0x37, 0x40);
+        CHECK(sb_mix_r(0x37) == 0x40 && (sb_mix_r(0x28) & 0x0F) == 0x04,
+              "CT1745 0x37/0x28 readback mismatch after CD.R update");
+        tb.run_frames(64);
+        tb.clear_cap();
+        tb.run_frames(1024);
+        double mag_l_half  = dft_mag_at(tb.cap_l, 0, 1024, 1000.0);
+        double mag_r_third = dft_mag_at(tb.cap_r, 0, 1024, 2000.0);
+        double ratio_l = mag_l_half / mag_l_full;
+        double ratio_r = mag_r_third / mag_r_full;
+        CHECK(ratio_l > 0.45 && ratio_l < 0.55 && ratio_r > 0.28 && ratio_r < 0.38,
+              "CD-DA volume scaling ratio out of bounds: ratio_l=%.3f ratio_r=%.3f", ratio_l, ratio_r);
+
+        // Mute CD.L/CD.R via CT1745 Output Mixer Switches (0x3C bits [2:1] = 0)
+        sb_mix_w(0x3C, 0x19);
+        tb.run_frames(32);
+        tb.clear_cap();
+        tb.run_frames(256);
+        double mute_rms_l = calc_rms(tb.cap_l, 16, 200);
+        double mute_rms_r = calc_rms(tb.cap_r, 16, 200);
+        CHECK(mute_rms_l == 0.0 && mute_rms_r == 0.0,
+              "CT1745 0x3C CD switch mute leaked signal: L=%.6f R=%.6f", mute_rms_l, mute_rms_r);
+
+        // Flush FIFO & stop feeding -> verify cdda_fifo_empty asserts cleanly
+        tb.cdda_feed_en   = false;
+        tb.cdda_playing   = false;
+        tb.cdda_flush_req = true;
+        tb.run_frames(16);
+        CHECK(tb.dut->cdda_fifo_empty == 1, "cdda_fifo_empty did not assert after FIFO flush");
+        std::printf("  PASS: Red Book CD-DA async FIFO & mixer (L=%.1fHz mag=%.3f->%.3f, R=%.1fHz mag=%.3f->%.3f, 0x3C mute=0.0)\n",
+                    pk_l, mag_l_full, mag_l_half, pk_r, mag_r_full, mag_r_third);
+    }
 
     std::printf("  SDRAM stats: reads=%d writes=%d refreshes=%d\n",
                 tb.sdram.read_count, tb.sdram.write_count, tb.sdram.ref_count);

@@ -38,6 +38,11 @@ struct ChipsetEnv {
     // Virtual disk images: HDD 0 (.vhd 512B sectors) & CD-ROM 2 (.iso 2048B blocks = 4x512B)
     std::vector<uint8_t> hdd0;
     std::vector<uint8_t> iso2;
+    std::vector<uint8_t> toc2;
+    uint32_t             cdda2_base_lba = 0;
+    std::vector<uint8_t> cdda2;
+    std::vector<std::pair<int16_t, int16_t>> cdda_pushed;
+    uint32_t             cdda_flush_cnt = 0;
 
     // HPS block transfer state machines for channels 0 and 2
     struct HpsCh {
@@ -90,6 +95,7 @@ struct ChipsetEnv {
         dut.ddr_ready = 1; dut.ddr_rvalid = 0; dut.ddr_rdata = 0;
         dut.nic_ddr_valid = 0; dut.nic_ddr_we = 0; dut.nic_ddr_addr = 0;
         dut.nic_ddr_wdata = 0; dut.nic_ddr_be = 0;
+        dut.cdda_need_data = 1; dut.cdda_fifo_empty = 1;
 
         // Populate mock Matrox 00:09.0 PCI config
         mga_cfg[0] = 0x0519102Bu; // VID=102B, DID=0519
@@ -171,10 +177,135 @@ struct ChipsetEnv {
             // HPS -> FPGA read sector (256 x 16-bit words)
             sd_ack_bit = 1;
             if (st.word_idx < 256) {
-                size_t off = size_t(st.lba) * 512u + size_t(st.word_idx) * 2u;
                 uint16_t w = 0;
-                if (off + 1 < img.size()) {
-                    w = uint16_t(img[off]) | (uint16_t(img[off + 1]) << 8);
+                if (ch == 2 && st.lba >= 0xC0000000u) {
+                    if (!toc2.empty() && toc2[3] == 1u) {
+                        uint8_t win[1024] = {};
+                        auto put_addr = [&](uint8_t* d, bool msf, uint32_t lba, uint32_t msf_off = 150u) {
+                            if (msf) {
+                                uint32_t a = lba + msf_off;
+                                d[0] = 0u;
+                                d[1] = static_cast<uint8_t>(a / 4500u);
+                                d[2] = static_cast<uint8_t>((a / 75u) % 60u);
+                                d[3] = static_cast<uint8_t>(a % 75u);
+                            } else {
+                                d[0] = static_cast<uint8_t>((lba >> 24) & 0xFFu);
+                                d[1] = static_cast<uint8_t>((lba >> 16) & 0xFFu);
+                                d[2] = static_cast<uint8_t>((lba >> 8) & 0xFFu);
+                                d[3] = static_cast<uint8_t>(lba & 0xFFu);
+                            }
+                        };
+                        auto get_trk = [&](int idx, uint8_t& ctl, uint32_t& tlba) {
+                            const uint8_t* e = &toc2[8 + idx * 8];
+                            ctl  = e[0];
+                            tlba = (uint32_t(e[5]) << 16) | (uint32_t(e[6]) << 8) | uint32_t(e[7]);
+                        };
+                        int n = int(toc2[1]);
+                        uint32_t op = (st.lba >> 28) & 0xFu;
+                        size_t byte_off = size_t(st.word_idx) * 2u;
+                        if (op == 0xCu) {
+                            int sub       = int(st.lba & 1u);
+                            int start_trk = int((st.lba >> 1) & 0xFFu);
+                            int tfmt      = int((st.lba >> 9) & 0x03u);
+                            bool msf      = (((st.lba >> 11) & 1u) != 0u);
+                            uint16_t words = 0;
+                            if (tfmt == 1) {
+                                uint8_t ctl = 0x14; uint32_t tlba = 0;
+                                get_trk(0, ctl, tlba);
+                                win[0] = 0; win[1] = 10; win[2] = 1; win[3] = 1;
+                                win[5] = ctl; win[6] = 1;
+                                put_addr(win + 8, msf, tlba);
+                                words = 6;
+                            } else if (start_trk != 0xAA && start_trk > n) {
+                                words = 0xFFFFu;
+                            } else {
+                                int sidx = (start_trk == 0xAA) ? n : ((start_trk <= 1) ? 0 : (start_trk - 1));
+                                int cnt = 0;
+                                for (int i = sidx; i <= n; ++i, ++cnt) {
+                                    uint8_t ctl = 0x14; uint32_t tlba = 0;
+                                    get_trk(i, ctl, tlba);
+                                    uint8_t* d = win + 4 + cnt * 8;
+                                    d[1] = ctl;
+                                    d[2] = static_cast<uint8_t>((i == n) ? 0xAA : (i + 1));
+                                    put_addr(d + 4, msf, tlba);
+                                }
+                                uint16_t dlen = static_cast<uint16_t>(2 + cnt * 8);
+                                win[0] = static_cast<uint8_t>(dlen >> 8);
+                                win[1] = static_cast<uint8_t>(dlen & 0xFFu);
+                                win[2] = 1;
+                                win[3] = static_cast<uint8_t>(n);
+                                words  = static_cast<uint16_t>((4 + cnt * 8) / 2);
+                            }
+                            win[1020] = static_cast<uint8_t>(words & 0xFFu);
+                            win[1021] = static_cast<uint8_t>(words >> 8);
+                            win[1022] = 0x5Au; win[1023] = 0xA5u;
+                            byte_off += size_t(sub) * 512u;
+                        } else if (op == 0xDu) {
+                            uint32_t dlba = st.lba & 0xFFFFFFu;
+                            bool fmt01    = (((st.lba >> 24) & 1u) != 0u);
+                            bool msf      = (((st.lba >> 25) & 1u) != 0u);
+                            bool subq_en  = (((st.lba >> 26) & 1u) != 0u);
+                            uint8_t cur_ctl = 0x14, cur_trk = 1;
+                            uint32_t t_st = 0;
+                            for (int i = 0; i < n; ++i) {
+                                uint8_t ctl = 0; uint32_t tlba = 0;
+                                get_trk(i, ctl, tlba);
+                                if (dlba >= tlba) { cur_ctl = ctl; cur_trk = static_cast<uint8_t>(i + 1); t_st = tlba; }
+                            }
+                            uint16_t words = 2;
+                            if (subq_en) {
+                                win[3] = fmt01 ? 0x0Cu : 0x14u;
+                                if (fmt01) {
+                                    win[4] = 0x01u; win[5] = cur_ctl; win[6] = cur_trk; win[7] = 0x01u;
+                                    put_addr(win + 8, msf, dlba, 150u);
+                                    put_addr(win + 12, msf, (dlba >= t_st) ? (dlba - t_st) : 0u, 0u);
+                                    words = 8;
+                                } else {
+                                    words = 12;
+                                }
+                            }
+                            win[508] = static_cast<uint8_t>(words & 0xFFu);
+                            win[509] = static_cast<uint8_t>(words >> 8);
+                            win[510] = 0x5Au; win[511] = 0xA5u;
+                        } else if (op == 0xEu) {
+                            int end_trk   = int(st.lba & 0xFFu);
+                            int start_trk = int((st.lba >> 8) & 0xFFu);
+                            uint32_t st_lba = 0, end_lba = 0;
+                            if (start_trk >= 1 && start_trk <= n) {
+                                uint8_t ctl = 0;
+                                get_trk(start_trk - 1, ctl, st_lba);
+                                int eidx = (end_trk <= 0 || end_trk > n) ? n : end_trk;
+                                get_trk(eidx, ctl, end_lba);
+                            }
+                            win[0] = static_cast<uint8_t>(st_lba & 0xFFu);
+                            win[1] = static_cast<uint8_t>((st_lba >> 8) & 0xFFu);
+                            win[2] = static_cast<uint8_t>((st_lba >> 16) & 0xFFu);
+                            win[4] = static_cast<uint8_t>(end_lba & 0xFFu);
+                            win[5] = static_cast<uint8_t>((end_lba >> 8) & 0xFFu);
+                            win[6] = static_cast<uint8_t>((end_lba >> 16) & 0xFFu);
+                            win[510] = 0x5Au; win[511] = 0xA5u;
+                        }
+                        if (byte_off + 1 < sizeof(win)) {
+                            w = uint16_t(win[byte_off]) | (uint16_t(win[byte_off + 1]) << 8);
+                        }
+                    }
+                } else if (ch == 2 && st.lba >= 0x80000000u) {
+                    uint64_t aoff  = uint64_t(st.lba - 0x80000000u) * 512ULL + uint64_t(st.word_idx) * 2ULL;
+                    uint32_t frame = static_cast<uint32_t>(aoff / 2560ULL);
+                    uint32_t foff  = static_cast<uint32_t>(aoff % 2560ULL);
+                    if (foff >= 2352u) {
+                        w = 0xBEEFu; // Sentinel in 208B sub-block padding (must never be pushed)
+                    } else if (frame >= cdda2_base_lba) {
+                        size_t idx = size_t(frame - cdda2_base_lba) * 2352u + foff;
+                        if (idx + 1 < cdda2.size()) {
+                            w = uint16_t(cdda2[idx]) | (uint16_t(cdda2[idx + 1]) << 8);
+                        }
+                    }
+                } else {
+                    size_t off = size_t(st.lba) * 512u + size_t(st.word_idx) * 2u;
+                    if (off + 1 < img.size()) {
+                        w = uint16_t(img[off]) | (uint16_t(img[off + 1]) << 8);
+                    }
                 }
                 buff_addr = static_cast<uint16_t>(st.word_idx);
                 buff_dout = w;
@@ -298,12 +429,18 @@ struct ChipsetEnv {
         uint8_t  ddr_be_lat = dut.ddr_be;
         uint8_t  ddr_bc_lat = dut.ddr_burstcnt;
         bool ddr_pop = (dut.ddr_rvalid != 0);
+        bool cdda_push_lat = (dut.cdda_push != 0);
+        bool cdda_fl_lat   = (dut.cdda_flush != 0);
+        int16_t cdda_l_lat = static_cast<int16_t>(dut.cdda_left);
+        int16_t cdda_r_lat = static_cast<int16_t>(dut.cdda_right);
 
         dut.clk_cpu = 1;
         dut.eval();
         cycle++;
 
         // Post-edge updates
+        if (cdda_fl_lat) cdda_flush_cnt++;
+        if (cdda_push_lat) cdda_pushed.emplace_back(cdda_l_lat, cdda_r_lat);
         if (sn_v_lat) {
             snoop_count++;
             if (sn_i_lat) snoop_inv_count++;
@@ -1861,6 +1998,256 @@ int main(int argc, char** argv) {
     env.check(!leaked_to_host && env.mem_read64(0x002000u * 8u) == 0xCAFEBABE11223344ULL,
               "T16c: In-flight 2'd3 NIC read drains safely across NIC soft reset without leaking to host_rsp");
 #endif
+
+    // =========================================================================
+    // TEST 17: Multi-Track Mixed-Mode ATAPI TOC, Sub-Channel Q & Red Book CD-DA
+    // =========================================================================
+    std::printf("[T17] Multi-Track Mixed-Mode ATAPI TOC, Sub-Channel Q & Red Book CD-DA\n");
+    {
+        auto put_toc_entry = [&](int idx, uint8_t ctl, uint8_t trk, uint32_t lba) {
+            uint8_t* e = &env.toc2[8 + idx * 8];
+            uint32_t a = lba + 150u;
+            e[0] = ctl;
+            e[1] = trk;
+            e[2] = static_cast<uint8_t>(a / 4500u);
+            e[3] = static_cast<uint8_t>((a / 75u) % 60u);
+            e[4] = static_cast<uint8_t>(a % 75u);
+            e[5] = static_cast<uint8_t>((lba >> 16) & 0xFFu);
+            e[6] = static_cast<uint8_t>((lba >> 8) & 0xFFu);
+            e[7] = static_cast<uint8_t>(lba & 0xFFu);
+        };
+
+        // 3-track mixed-mode disc:
+        //   Track 1 (Data  0x14): LBA 0   (00:02:00)
+        //   Track 2 (Audio 0x10): LBA 300 (00:06:00)
+        //   Track 3 (Audio 0x10): LBA 450 (00:08:00), Lead-out 0xAA: LBA 452 (00:08:02)
+        env.toc2.assign(1024, 0);
+        env.toc2[0] = 1; // First track = 1
+        env.toc2[1] = 3; // Last track  = 3
+        env.toc2[2] = 4; // Descriptor count incl. lead-out
+        env.toc2[3] = 1; // Valid = 1
+        put_toc_entry(0, 0x14, 0x01, 0u);
+        put_toc_entry(1, 0x10, 0x02, 300u);
+        put_toc_entry(2, 0x10, 0x03, 450u);
+        put_toc_entry(3, 0x10, 0xAA, 452u);
+
+        // Populate deterministic Red Book PCM sectors at LBA 300..451 (152 sectors x 588 stereo samples)
+        env.cdda2_base_lba = 300u;
+        env.cdda2.resize(152u * 2352u);
+        for (uint32_t f = 0; f < 152u; ++f) {
+            for (uint32_t s = 0; s < 588u; ++s) {
+                int16_t sl = static_cast<int16_t>(0x1000 + int((f * 17u + s) & 0x0FFFu));
+                int16_t sr = static_cast<int16_t>(-0x1000 - int((f * 29u + s) & 0x0FFFu));
+                size_t off = size_t(f) * 2352u + size_t(s) * 4u;
+                env.cdda2[off + 0] = static_cast<uint8_t>(uint16_t(sl) & 0xFFu);
+                env.cdda2[off + 1] = static_cast<uint8_t>(uint16_t(sl) >> 8);
+                env.cdda2[off + 2] = static_cast<uint8_t>(uint16_t(sr) & 0xFFu);
+                env.cdda2[off + 3] = static_cast<uint8_t>(uint16_t(sr) >> 8);
+            }
+        }
+
+        // Mount Slot 4 (ide_blk[2]) and IMMEDIATELY issue READ TOC (AllocLen=4 header probe)
+        // to stress concurrent TOC auto-load (0xC0000000..0xC0000001) + waiting ATAPI CDB!
+        env.dut.ide_img_size_2  = 452ULL * 2048ULL;
+        env.dut.ide_img_mounted = (1u << 2);
+        env.tick();
+        env.dut.ide_img_mounted = 0u;
+        env.tick();
+
+        auto run_cdb_pio = [&](const uint8_t cdb[12], std::vector<uint8_t>& out, bool* err_out = nullptr) {
+            out.clear();
+            env.io_outb(0x0171, 0x00);
+            env.io_outb(0x0174, 0x00); env.io_outb(0x0175, 0x08);
+            env.io_outb(0x0176, 0xA0);
+            env.io_outb(0x0177, 0xA0);
+            int g = 0;
+            while ((env.io_inb(0x0177) & 0x88u) != 0x08u && g++ < 2000) env.tick();
+            for (int i = 0; i < 6; ++i) {
+                uint16_t w = uint16_t(cdb[i * 2]) | (uint16_t(cdb[i * 2 + 1]) << 8);
+                env.io_outw(0x0170, w);
+            }
+            g = 0;
+            while ((env.io_inb(0x0177) & 0x80u) != 0u && g++ < 4000) env.tick();
+            uint8_t st = env.io_inb(0x0177);
+            if (err_out) *err_out = ((st & 0x01u) != 0u);
+            if (st & 0x08u) {
+                uint16_t bc = uint16_t(env.io_inb(0x0174)) | (uint16_t(env.io_inb(0x0175)) << 8);
+                int words = (bc + 1) / 2;
+                for (int i = 0; i < words; ++i) {
+                    uint16_t w = env.io_inw(0x0170);
+                    out.push_back(static_cast<uint8_t>(w & 0xFFu));
+                    out.push_back(static_cast<uint8_t>(w >> 8));
+                }
+                g = 0;
+                while ((env.io_inb(0x0177) & 0x88u) != 0u && g++ < 500) env.tick();
+            }
+        };
+
+        // 17a) READ TOC Format 00b, AllocLen = 4 header probe immediately after mount
+        std::vector<uint8_t> buf;
+        bool err = false;
+        uint8_t cdb_toc_hdr[12] = {0x43, 0x02, 0x00, 0,0,0, 0x00, 0x00, 0x04, 0,0,0};
+        run_cdb_pio(cdb_toc_hdr, buf, &err);
+        env.check(!err && buf.size() == 4u &&
+                  buf[0] == 0x00u && buf[1] == 34u && buf[2] == 1u && buf[3] == 3u,
+                  "T17a: READ TOC AllocLen=4 header probe returns Len=34, First=1, Last=3 after live TOC auto-load");
+
+        // 17b) READ TOC Format 00b MSF from StartTrack=2 (Tracks 2, 3, 0xAA = 4+24 = 28 bytes)
+        uint8_t cdb_toc_msf[12] = {0x43, 0x02, 0x00, 0,0,0, 0x02, 0x00, 64, 0,0,0};
+        run_cdb_pio(cdb_toc_msf, buf, &err);
+        env.check(!err && buf.size() == 28u &&
+                  buf[0] == 0x00u && buf[1] == 26u && buf[2] == 1u && buf[3] == 3u &&
+                  buf[5] == 0x10u && buf[6] == 0x02u && buf[9]  == 0u && buf[10] == 6u && buf[11] == 0u &&
+                  buf[13]== 0x10u && buf[14]== 0x03u && buf[17] == 0u && buf[18] == 8u && buf[19] == 0u &&
+                  buf[21]== 0x10u && buf[22]== 0xAAu && buf[25] == 0u && buf[26] == 8u && buf[27] == 2u,
+                  "T17b: READ TOC MSF StartTrack=2 returns exact Audio CTL=0x10 & MSF for Tracks 2, 3, and 0xAA");
+
+        // 17c) READ TOC Format 00b LBA from StartTrack=1 (Tracks 1, 2, 3, 0xAA = 36 bytes) + Format 01b Multi-session
+        uint8_t cdb_toc_lba[12] = {0x43, 0x00, 0x00, 0,0,0, 0x01, 0x00, 64, 0,0,0};
+        run_cdb_pio(cdb_toc_lba, buf, &err);
+        auto rd_be32 = [&](const std::vector<uint8_t>& v, size_t o) -> uint32_t {
+            return (uint32_t(v[o]) << 24) | (uint32_t(v[o + 1]) << 16) |
+                   (uint32_t(v[o + 2]) << 8) | uint32_t(v[o + 3]);
+        };
+        env.check(!err && buf.size() == 36u &&
+                  buf[5] == 0x14u && buf[6] == 1u && rd_be32(buf, 8)  == 0u &&
+                  buf[13]== 0x10u && buf[14]== 2u && rd_be32(buf, 16) == 300u &&
+                  buf[21]== 0x10u && buf[22]== 3u && rd_be32(buf, 24) == 450u &&
+                  buf[29]== 0x10u && buf[30]== 0xAAu && rd_be32(buf, 32) == 452u,
+                  "T17c: READ TOC LBA returns Data CTL=0x14 Track 1 & Audio CTL=0x10 Tracks 2..3 + Lead-out");
+
+        uint8_t cdb_toc_ses[12] = {0x43, 0x02, 0x01, 0,0,0, 0x00, 0x00, 12, 0x40, 0,0};
+        run_cdb_pio(cdb_toc_ses, buf, &err);
+        env.check(!err && buf.size() == 12u && buf[1] == 10u && buf[2] == 1u && buf[3] == 1u &&
+                  buf[6] == 1u && buf[10] == 2u && buf[11] == 0u,
+                  "T17c: READ TOC Format 01b Multi-session returns Session 1..1 Track 1 at 00:02:00");
+
+        // Invalid StartTrack = 9 -> SK=5 / ASC=0x24
+        uint8_t cdb_toc_bad[12] = {0x43, 0x02, 0x00, 0,0,0, 0x09, 0x00, 20, 0,0,0};
+        run_cdb_pio(cdb_toc_bad, buf, &err);
+        uint8_t cdb_sense[12] = {0x03, 0,0,0, 18, 0,0,0,0,0,0,0};
+        std::vector<uint8_t> sbuf;
+        bool serr = false;
+        run_cdb_pio(cdb_sense, sbuf, &serr);
+        env.check(err && !serr && sbuf.size() >= 14u && (sbuf[2] & 0x0Fu) == 5u && sbuf[12] == 0x24u,
+                  "T17c: READ TOC out-of-range StartTrack=9 reports ILLEGAL REQUEST (SK=5, ASC=0x24)");
+
+        // 17d) MODE SENSE (10) Page 0x2A (AudioPlay=1) & Page 0x0E + MODE SELECT (10) volume update
+        uint8_t cdb_ms2a[12] = {0x5A, 0, 0x2A, 0,0,0,0, 0x00, 28, 0,0,0};
+        run_cdb_pio(cdb_ms2a, buf, &err);
+        env.check(!err && buf.size() >= 16u && (buf[8] & 0x3Fu) == 0x2Au && (buf[12] & 0x01u) == 0x01u,
+                  "T17d: MODE SENSE (10) Page 0x2A advertises AudioPlay=1 for SFF-8020i CD-DA drivers");
+
+        uint8_t cdb_ms0e_cur[12] = {0x5A, 0, 0x0E, 0,0,0,0, 0x00, 24, 0,0,0};
+        uint8_t cdb_ms0e_chg[12] = {0x5A, 0, 0x4E, 0,0,0,0, 0x00, 24, 0,0,0};
+        std::vector<uint8_t> chg_buf;
+        run_cdb_pio(cdb_ms0e_cur, buf, &err);
+        run_cdb_pio(cdb_ms0e_chg, chg_buf, &serr);
+        env.check(!err && !serr && buf.size() == 24u && chg_buf.size() == 24u &&
+                  buf[8] == 0x0Eu && buf[9] == 0x0Eu &&
+                  buf[16] == 0x01u && buf[17] == 0xFFu && buf[18] == 0x02u && buf[19] == 0xFFu &&
+                  chg_buf[16] == 0x0Fu && chg_buf[17] == 0xFFu && chg_buf[18] == 0x0Fu && chg_buf[19] == 0xFFu,
+                  "T17d: MODE SENSE (10) Page 0x0E returns default 0xFF stereo & PC=01b changeable mask");
+
+        // MODE SELECT (10) (0x55): 8-byte header + 16-byte Page 0x0E setting Vol0=0x80, Vol1=0x40
+        uint8_t msel_payload[24] = {
+            0x00, 0x16, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0E, 0x0E, 0x04, 0x00, 0x00, 0x00, 0x00, 0x4B,
+            0x01, 0x80, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00
+        };
+        uint8_t cdb_msel10[12] = {0x55, 0x10, 0,0,0,0,0, 0x00, 24, 0,0,0};
+        env.io_outb(0x0171, 0x00);
+        env.io_outb(0x0174, 0x00); env.io_outb(0x0175, 0x08);
+        env.io_outb(0x0176, 0xA0);
+        env.io_outb(0x0177, 0xA0);
+        guard = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+        for (int i = 0; i < 6; ++i) {
+            env.io_outw(0x0170, uint16_t(cdb_msel10[i * 2]) | (uint16_t(cdb_msel10[i * 2 + 1]) << 8));
+        }
+        guard = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+        for (int i = 0; i < 12; ++i) {
+            env.io_outw(0x0170, uint16_t(msel_payload[i * 2]) | (uint16_t(msel_payload[i * 2 + 1]) << 8));
+        }
+        guard = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0u && guard++ < 1000) env.tick();
+        run_cdb_pio(cdb_ms0e_cur, buf, &err);
+        env.check(!err && env.dut.cdda_vol_l == 0x80u && env.dut.cdda_vol_r == 0x40u &&
+                  buf[17] == 0x80u && buf[19] == 0x40u,
+                  "T17d: MODE SELECT (10) Page 0x0E updates live CD-DA volume (0x80 / 0x40) & readback");
+
+        // 17e) READ SUB-CHANNEL idle (0x15), PLAY AUDIO MSF (0x47), PAUSE/RESUME (0x4B),
+        //      588-sample frame exactness, and 0x11 -> 0x12 -> 0x11 -> 0x13 -> 0x15 lifecycle
+        uint8_t cdb_subq[12] = {0x42, 0x02, 0x40, 0x01, 0,0, 0, 0x00, 16, 0,0,0};
+        run_cdb_pio(cdb_subq, buf, &err);
+        env.check(!err && buf.size() == 16u && buf[1] == 0x15u,
+                  "T17e: READ SUB-CHANNEL reports 0x15 (Idle) prior to audio playback");
+
+        env.cdda_pushed.clear();
+        env.dut.cdda_need_data  = 1;
+        env.dut.cdda_fifo_empty = 0; // Simulate audio FIFO holding samples during playback
+
+        // Play 1 sector of Track 2: MSF 00:06:00 (LBA 300) -> 00:06:01 (LBA 301) = 588 stereo samples
+        uint8_t cdb_play_msf[12] = {0x47, 0, 0, 0, 6, 0, 0, 6, 1, 0,0,0};
+        run_cdb_pio(cdb_play_msf, buf, &err);
+        env.check(!err && env.dut.cdda_playing == 1u, "T17e: PLAY AUDIO MSF enters active CDDA_PLAY state");
+
+        // Pause before FIFO drains, verify Sub-Channel Q reports 0x12 (Paused), Track 2, CTL 0x10
+        uint8_t cdb_pause[12]  = {0x4B, 0,0,0,0,0,0,0, 0x00, 0,0,0};
+        uint8_t cdb_resume[12] = {0x4B, 0,0,0,0,0,0,0, 0x01, 0,0,0};
+        run_cdb_pio(cdb_pause, buf, &err);
+        run_cdb_pio(cdb_subq, buf, &serr);
+        bool pause_ok = !err && !serr && env.dut.cdda_playing == 0u &&
+                        buf[1] == 0x12u && buf[5] == 0x10u && buf[6] == 0x02u && buf[7] == 0x01u;
+
+        // Resume, let all 5 sub-blocks (588 samples) stream in, verify 0x11 while FIFO non-empty
+        run_cdb_pio(cdb_resume, buf, &err);
+        guard = 0;
+        while (env.cdda_pushed.size() < 588u && guard++ < 10000) env.tick();
+        for (int i = 0; i < 64; ++i) env.tick(); // Confirm zero extra samples beyond 588
+        run_cdb_pio(cdb_subq, buf, &serr);
+        bool play_subq_ok = !err && !serr && env.dut.cdda_playing == 1u &&
+                            buf[1] == 0x11u && buf[6] == 0x02u &&
+                            buf[9] == 0u && buf[10] == 6u && buf[11] == 1u &&
+                            buf[13] == 0u && buf[14] == 0u && buf[15] == 1u;
+
+        bool pcm_exact = (env.cdda_pushed.size() == 588u);
+        for (uint32_t s = 0; pcm_exact && s < 588u; ++s) {
+            int16_t exp_l = static_cast<int16_t>(0x1000 + int(s & 0x0FFFu));
+            int16_t exp_r = static_cast<int16_t>(-0x1000 - int(s & 0x0FFFu));
+            if (env.cdda_pushed[s].first != exp_l || env.cdda_pushed[s].second != exp_r) pcm_exact = false;
+        }
+        env.check(pause_ok && play_subq_ok && pcm_exact,
+                  "T17e: PLAY AUDIO MSF + PAUSE/RESUME + SubQ (0x12/0x11, Track 2, MSF 00:06:01) & exact 588 stereo samples");
+
+        // Now mark audio FIFO drained -> CDDA_DONE: first SubQ reports 0x13, second reports 0x15!
+        env.dut.cdda_fifo_empty = 1;
+        for (int i = 0; i < 16; ++i) env.tick();
+        std::vector<uint8_t> subq_done1, subq_done2;
+        run_cdb_pio(cdb_subq, subq_done1, &err);
+        run_cdb_pio(cdb_subq, subq_done2, &serr);
+        env.check(!err && !serr && env.dut.cdda_playing == 0u &&
+                  subq_done1[1] == 0x13u && subq_done2[1] == 0x15u,
+                  "T17e: Natural end-of-play transitions Sub-Channel Q 0x11 -> 0x13 (once) -> 0x15");
+
+        // 17f) PLAY AUDIO TRACK/INDEX (0x48) on Track 3 (LBA 450..452 = 2 sectors = 1176 samples) + STOP (0x4E)
+        env.cdda_pushed.clear();
+        env.dut.cdda_fifo_empty = 0;
+        uint8_t cdb_play_trk[12] = {0x48, 0,0,0, 0x03, 0x01, 0, 0x03, 0x01, 0,0,0};
+        run_cdb_pio(cdb_play_trk, buf, &err);
+        guard = 0;
+        while (env.cdda_pushed.size() < 1176u && guard++ < 20000) env.tick();
+        for (int i = 0; i < 64; ++i) env.tick();
+        int16_t t3_s0_l = static_cast<int16_t>(0x1000 + int((150u * 17u + 0u) & 0x0FFFu));
+        int16_t t3_s0_r = static_cast<int16_t>(-0x1000 - int((150u * 29u + 0u) & 0x0FFFu));
+        uint8_t cdb_stop[12] = {0x4E, 0,0,0,0,0,0,0,0,0,0,0};
+        run_cdb_pio(cdb_stop, buf, &serr);
+        env.check(!err && !serr && env.cdda_pushed.size() == 1176u &&
+                  env.cdda_pushed[0].first == t3_s0_l && env.cdda_pushed[0].second == t3_s0_r &&
+                  env.dut.cdda_playing == 0u,
+                  "T17f: PLAY AUDIO TRACK/INDEX Track 3 streams exact 1176 stereo samples & STOP halts cleanly");
+    }
 
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
                 env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);

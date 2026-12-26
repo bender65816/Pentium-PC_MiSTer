@@ -30,6 +30,7 @@ module p1f_syn_top
     logic             ioctl_wait, awe_mfben, mpu_io_en;
     logic [10:0]      mpu_io_base;
     aud_pcm_t         pcm_out;
+    logic             cdda_need_unused, cdda_empty_unused;
 
     logic             sdram_cke, sdram_dq_oe, sdram_dqml, sdram_dqmh;
     logic             sdram_ncs, sdram_ncas, sdram_nras, sdram_nwe;
@@ -70,6 +71,9 @@ module p1f_syn_top
         .awe_mfben   (awe_mfben),
         .mpu_io_en   (mpu_io_en),
         .mpu_io_base (mpu_io_base),
+        .cdda_in     (CDDA_STREAM_IDLE),
+        .cdda_need_data  (cdda_need_unused),
+        .cdda_fifo_empty (cdda_empty_unused),
         .pcm_out     (pcm_out),
         .sdram_cke   (sdram_cke),
         .sdram_a     (sdram_a),

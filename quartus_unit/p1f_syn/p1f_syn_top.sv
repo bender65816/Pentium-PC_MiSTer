@@ -31,6 +31,7 @@ module p1f_syn_top
     logic [10:0]      mpu_io_base;
     logic [11:3]      game_io_base;
     aud_pcm_t         pcm_out;
+    logic             cdda_need_unused, cdda_empty_unused;
 
     logic             sdram_cke, sdram_dq_oe, sdram_dqml, sdram_dqmh;
     logic             sdram_ncs, sdram_ncas, sdram_nras, sdram_nwe;
@@ -74,6 +75,9 @@ module p1f_syn_top
         .game_io_en     (game_io_en),
         .game_io_base   (game_io_base),
         .sb_claims_irq9 (sb_claims_irq9),
+        .cdda_in        (CDDA_STREAM_IDLE),
+        .cdda_need_data (cdda_need_unused),
+        .cdda_fifo_empty(cdda_empty_unused),
         .pcm_out        (pcm_out),
         .sdram_cke   (sdram_cke),
         .sdram_a     (sdram_a),

@@ -49,7 +49,10 @@ module chipset_430tx_piix4
     output vram_fast_req_t   vram_fast_req,
     input  vram_fast_rsp_t   vram_fast_rsp,
     input  ddr3_req_t        nic_ddr_req,
-    output ddr3_rsp_t        nic_ddr_rsp
+    output ddr3_rsp_t        nic_ddr_rsp,
+    output cdda_stream_t     cdda_out,
+    input  logic             cdda_need_data,
+    input  logic             cdda_fifo_empty
 );
 
     // -------------------------------------------------------------------------
@@ -394,7 +397,10 @@ module chipset_430tx_piix4
         .dma_ready     (ide_dma_ready),
         .dma_rvalid    (ide_dma_rvalid),
         .dma_rdata     (ide_dma_rdata),
-        .ide_irq       (ide_irq)
+        .ide_irq       (ide_irq),
+        .cdda_out      (cdda_out),
+        .cdda_need_data(cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty)
     );
 
     always_comb begin

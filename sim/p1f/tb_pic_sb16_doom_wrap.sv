@@ -76,6 +76,8 @@ module tb_pic_sb16_doom_wrap
     ddr3_req_t        ddr3_req;
     ddr3_rsp_t        ddr3_rsp, nic_ddr_rsp_unused;
     vram_fast_req_t   vram_fast_req_unused;
+    cdda_stream_t     cdda_stream;
+    logic             cdda_need_data, cdda_fifo_empty;
     aud_pcm_t         pcm_out;
 
     logic             bios_wait_unused;
@@ -169,7 +171,10 @@ module tb_pic_sb16_doom_wrap
         .vram_fast_req (vram_fast_req_unused),
         .vram_fast_rsp (VRAM_FAST_RSP_IDLE),
         .nic_ddr_req   (DDR3_REQ_IDLE),
-        .nic_ddr_rsp   (nic_ddr_rsp_unused)
+        .nic_ddr_rsp   (nic_ddr_rsp_unused),
+        .cdda_out      (cdda_stream),
+        .cdda_need_data(cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty)
     );
 
     audio_subsys #(
@@ -194,6 +199,9 @@ module tb_pic_sb16_doom_wrap
         .game_io_en     (game_io_en),
         .game_io_base   (game_io_base),
         .sb_claims_irq9 (sb_claims_irq9),
+        .cdda_in        (cdda_stream),
+        .cdda_need_data (cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty),
         .pcm_out        (pcm_out),
         .sdram_cke   (sdram_cke_unused),
         .sdram_a     (sdram_a_unused),

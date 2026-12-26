@@ -146,10 +146,22 @@ module tb_chipset_wrap
 
     output logic        pc_spkr_out,
     output logic        acpi_soft_off,
-    output logic [7:0]  port80_post
+    output logic [7:0]  port80_post,
+
+    // Red Book CD-DA audio stream & FIFO flow-control (for ATAPI CD-DA tests)
+    output logic        cdda_flush,
+    output logic        cdda_playing,
+    output logic        cdda_push,
+    output logic [15:0] cdda_left,
+    output logic [15:0] cdda_right,
+    output logic [7:0]  cdda_vol_l,
+    output logic [7:0]  cdda_vol_r,
+    input  logic        cdda_need_data,
+    input  logic        cdda_fifo_empty
 );
 
     rom_ioctl_t       bios_ioctl;
+    cdda_stream_t     cdda_out;
     blk_hps_i_t [3:0] ide_blk_i;
     blk_hps_o_t [3:0] ide_blk_o;
     host_req_t        host_req;
@@ -279,8 +291,19 @@ module tb_chipset_wrap
         .vram_fast_req (vram_fast_req_unused),
         .vram_fast_rsp (VRAM_FAST_RSP_IDLE),
         .nic_ddr_req   (nic_ddr_req),
-        .nic_ddr_rsp   (nic_ddr_rsp)
+        .nic_ddr_rsp   (nic_ddr_rsp),
+        .cdda_out      (cdda_out),
+        .cdda_need_data(cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty)
     );
+
+    assign cdda_flush   = cdda_out.flush;
+    assign cdda_playing = cdda_out.playing;
+    assign cdda_push    = cdda_out.push;
+    assign cdda_left    = cdda_out.left;
+    assign cdda_right   = cdda_out.right;
+    assign cdda_vol_l   = cdda_out.vol_l;
+    assign cdda_vol_r   = cdda_out.vol_r;
 
     assign ide_sd_lba_0      = ide_blk_o[0].sd_lba;
     assign ide_sd_blk_cnt_0  = ide_blk_o[0].sd_blk_cnt;

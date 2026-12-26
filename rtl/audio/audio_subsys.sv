@@ -32,6 +32,9 @@ module audio_subsys
     output logic           game_io_en,
     output logic [11:3]    game_io_base,
     output logic           sb_claims_irq9,
+    input  cdda_stream_t   cdda_in,
+    output logic           cdda_need_data,
+    output logic           cdda_fifo_empty,
     output aud_pcm_t       pcm_out,
     output logic           sdram_cke,
     output logic [12:0]    sdram_a,
@@ -884,6 +887,7 @@ module audio_subsys
     logic [4:0]         mix_master_l, mix_master_r;
     logic [4:0]         mix_voice_l,  mix_voice_r;
     logic [4:0]         mix_midi_l,   mix_midi_r;
+    logic [4:0]         mix_cd_l,     mix_cd_r;
     logic               sb_dma16_folded;
     logic signed [15:0] sb_pcm_l, sb_pcm_r;
 
@@ -922,6 +926,8 @@ module audio_subsys
         .mix_voice_r  (mix_voice_r),
         .mix_midi_l   (mix_midi_l),
         .mix_midi_r   (mix_midi_r),
+        .mix_cd_l     (mix_cd_l),
+        .mix_cd_r     (mix_cd_r),
         .pcm_l        (sb_pcm_l),
         .pcm_r        (sb_pcm_r)
     );
@@ -1081,11 +1087,173 @@ module audio_subsys
     endgenerate
 
     // ------------------------------------------------------------------------
+    // Red Book CD-DA 256x32 Dual-Clock Ring FIFO (1 M10K, 0 DSPs)
+    // ------------------------------------------------------------------------
+    (* ramstyle = "M10K" *) logic [31:0] cdda_ram [0:255];
+    logic [31:0]        cdda_rd_data_q;
+
+    logic [8:0]         cdda_wptr_q, cdda_wgray_q;
+    logic [8:0]         cdda_rptr_q, cdda_rgray_q;
+    logic [8:0]         cdda_rgray_cpu_meta1, cdda_rgray_cpu_meta2;
+    logic [8:0]         cdda_wgray_aud_meta1, cdda_wgray_aud_meta2;
+
+    logic               cdda_fl_req_cpu_q;
+    logic               cdda_fl_req_aud_meta1, cdda_fl_req_aud_meta2;
+    logic               cdda_fl_ack_aud_q;
+    logic               cdda_fl_ack_cpu_meta1, cdda_fl_ack_cpu_meta2;
+
+    logic               cdda_play_aud_meta1, cdda_play_aud_meta2;
+    logic [5:0]         cdda_att_l_cpu_q, cdda_att_r_cpu_q;
+    logic [5:0]         cdda_att_l_meta1, cdda_att_l_meta2;
+    logic [5:0]         cdda_att_r_meta1, cdda_att_r_meta2;
+    logic               cdda_need_q, cdda_empty_q;
+
+    function automatic logic [8:0] gray2bin9(input logic [8:0] g);
+        logic [8:0] b;
+        b[8] = g[8];
+        for (int k = 7; k >= 0; k = k - 1) b[k] = b[k + 1] ^ g[k];
+        return b;
+    endfunction
+
+    wire [8:0] cdda_rptr_cpu = gray2bin9(cdda_rgray_cpu_meta2);
+    wire [8:0] cdda_used_cpu = cdda_wptr_q - cdda_rptr_cpu;
+    wire [8:0] cdda_wptr_inc = cdda_wptr_q + 9'd1;
+    wire       cdda_can_push = cdda_in.push && !cdda_fl_req_cpu_q && !cdda_fl_ack_cpu_meta2 &&
+                               (cdda_used_cpu < 9'd255);
+
+    always_ff @(posedge clk_cpu) begin
+        if (cdda_can_push) begin
+            cdda_ram[cdda_wptr_q[7:0]] <= {cdda_in.right, cdda_in.left};
+        end
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        cdda_rgray_cpu_meta1  <= cdda_rgray_q;
+        cdda_rgray_cpu_meta2  <= cdda_rgray_cpu_meta1;
+        cdda_fl_ack_cpu_meta1 <= cdda_fl_ack_aud_q;
+        cdda_fl_ack_cpu_meta2 <= cdda_fl_ack_cpu_meta1;
+
+        if (dev_rst_cpu) begin
+            cdda_fl_req_cpu_q <= 1'b1;
+            cdda_wptr_q       <= 9'd0;
+            cdda_wgray_q      <= 9'd0;
+            cdda_need_q       <= 1'b0;
+            cdda_empty_q      <= 1'b1;
+            cdda_att_l_cpu_q  <= 6'd32;
+            cdda_att_r_cpu_q  <= 6'd32;
+        end else begin
+            cdda_att_l_cpu_q <= (cdda_in.vol_l == 8'hFF) ? 6'd32 : {1'b0, cdda_in.vol_l[7:3]};
+            cdda_att_r_cpu_q <= (cdda_in.vol_r == 8'hFF) ? 6'd32 : {1'b0, cdda_in.vol_r[7:3]};
+
+            if (cdda_in.flush) begin
+                cdda_fl_req_cpu_q <= 1'b1;
+                cdda_wptr_q       <= 9'd0;
+                cdda_wgray_q      <= 9'd0;
+            end else if (cdda_fl_req_cpu_q && cdda_fl_ack_cpu_meta2) begin
+                cdda_fl_req_cpu_q <= 1'b0;
+            end else if (cdda_can_push) begin
+                cdda_wptr_q  <= cdda_wptr_inc;
+                cdda_wgray_q <= (cdda_wptr_inc >> 1) ^ cdda_wptr_inc;
+            end
+
+            cdda_need_q  <= !cdda_fl_req_cpu_q && !cdda_fl_ack_cpu_meta2 && !cdda_in.flush &&
+                            (cdda_used_cpu <= 9'd126);
+            cdda_empty_q <= !cdda_fl_req_cpu_q && !cdda_in.flush && (cdda_used_cpu == 9'd0);
+        end
+    end
+
+    assign cdda_need_data  = cdda_need_q;
+    assign cdda_fifo_empty = cdda_empty_q;
+
+    wire [8:0] cdda_wptr_aud = gray2bin9(cdda_wgray_aud_meta2);
+    wire [8:0] cdda_rptr_inc = cdda_rptr_q + 9'd1;
+
+    always_ff @(posedge clk_aud) begin
+        cdda_rd_data_q <= cdda_ram[cdda_rptr_q[7:0]];
+    end
+
+    logic signed [15:0] cdda_raw_l_q, cdda_raw_r_q;
+    logic signed [21:0] cdda_acc_q, cdda_sh_q;
+    logic [5:0]         cdda_mul_q;
+    logic signed [23:0] cd_l24_q, cd_r24_q;
+
+    wire [4:0] eff_cd_vol_l = en_sb_aud ? mix_cd_l : ((en_emu_aud || en_gus_aud) ? 5'd24 : 5'd0);
+    wire [4:0] eff_cd_vol_r = en_sb_aud ? mix_cd_r : ((en_emu_aud || en_gus_aud) ? 5'd24 : 5'd0);
+
+    always_ff @(posedge clk_aud) begin
+        cdda_wgray_aud_meta1  <= cdda_wgray_q;
+        cdda_wgray_aud_meta2  <= cdda_wgray_aud_meta1;
+        cdda_fl_req_aud_meta1 <= cdda_fl_req_cpu_q;
+        cdda_fl_req_aud_meta2 <= cdda_fl_req_aud_meta1;
+        cdda_play_aud_meta1   <= cdda_in.playing;
+        cdda_play_aud_meta2   <= cdda_play_aud_meta1;
+        cdda_att_l_meta1      <= cdda_att_l_cpu_q;
+        cdda_att_l_meta2      <= cdda_att_l_meta1;
+        cdda_att_r_meta1      <= cdda_att_r_cpu_q;
+        cdda_att_r_meta2      <= cdda_att_r_meta1;
+
+        if (dev_rst_aud) begin
+            cdda_rptr_q       <= 9'd0;
+            cdda_rgray_q      <= 9'd0;
+            cdda_fl_ack_aud_q <= 1'b0;
+            cdda_raw_l_q      <= 16'sd0;
+            cdda_raw_r_q      <= 16'sd0;
+            cdda_acc_q        <= 22'sd0;
+            cdda_sh_q         <= 22'sd0;
+            cdda_mul_q        <= 6'd0;
+            cd_l24_q          <= 24'sd0;
+            cd_r24_q          <= 24'sd0;
+        end else begin
+            if (cdda_fl_req_aud_meta2) begin
+                cdda_rptr_q       <= 9'd0;
+                cdda_rgray_q      <= 9'd0;
+                cdda_fl_ack_aud_q <= 1'b1;
+                cdda_raw_l_q      <= 16'sd0;
+                cdda_raw_r_q      <= 16'sd0;
+            end else begin
+                cdda_fl_ack_aud_q <= 1'b0;
+                if (frame_cnt_q == 10'd991) begin
+                    if (cdda_play_aud_meta2 && (cdda_rptr_q != cdda_wptr_aud)) begin
+                        cdda_raw_l_q <= $signed(cdda_rd_data_q[15:0]);
+                        cdda_raw_r_q <= $signed(cdda_rd_data_q[31:16]);
+                        cdda_rptr_q  <= cdda_rptr_inc;
+                        cdda_rgray_q <= (cdda_rptr_inc >> 1) ^ cdda_rptr_inc;
+                    end else begin
+                        cdda_raw_l_q <= 16'sd0;
+                        cdda_raw_r_q <= 16'sd0;
+                    end
+                end
+            end
+
+            // Time-shared 1-bit/cycle shift-add CD-DA volume scaler in slots 62..63 (0 DSPs, 0 barrel shifters)
+            if (&frame_cnt_q[9:5]) begin
+                automatic logic is_r   = frame_cnt_q[4];
+                automatic logic is_st1 = frame_cnt_q[3];
+                if (frame_cnt_q[2:0] == 3'd0) begin
+                    automatic logic signed [15:0] src16 = is_st1 ? cdda_acc_q[20:5] : (is_r ? cdda_raw_r_q : cdda_raw_l_q);
+                    cdda_acc_q <= 22'sd0;
+                    cdda_sh_q  <= {{6{src16[15]}}, src16};
+                    cdda_mul_q <= is_st1 ? {1'b0, (is_r ? eff_cd_vol_r : eff_cd_vol_l)}
+                                         : (is_r ? cdda_att_r_meta2 : cdda_att_l_meta2);
+                end else begin
+                    if (cdda_mul_q[0]) cdda_acc_q <= cdda_acc_q + cdda_sh_q;
+                    cdda_sh_q  <= {cdda_sh_q[20:0], 1'b0};
+                    cdda_mul_q <= {1'b0, cdda_mul_q[5:1]};
+                    if (frame_cnt_q[3:0] == 4'd14) begin
+                        if (is_r) cd_r24_q <= {cdda_acc_q, 2'b00};
+                        else      cd_l24_q <= {cdda_acc_q, 2'b00};
+                    end
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
     // 24-Bit Signed Stereo 44.1 kHz Master Mixer (2 Cyclone V DSP blocks)
     // ------------------------------------------------------------------------
     (* multstyle = "dsp" *) wire signed [21:0] sb_l_mul  = sb_pcm_l * $signed({1'b0, mix_voice_l});
-    (* multstyle = "dsp" *) wire signed [21:0] sb_r_mul  = sb_pcm_r * $signed({1'b0, mix_voice_r});
     (* multstyle = "dsp" *) wire signed [21:0] fm_l_mul  = opl3_l   * $signed({1'b0, mix_midi_l});
+    (* multstyle = "dsp" *) wire signed [21:0] sb_r_mul  = sb_pcm_r * $signed({1'b0, mix_voice_r});
     (* multstyle = "dsp" *) wire signed [21:0] fm_r_mul  = opl3_r   * $signed({1'b0, mix_midi_r});
 
     logic signed [23:0] pcm_l_out_q, pcm_r_out_q;
@@ -1109,11 +1277,13 @@ module audio_subsys
 
                 mix_l = (en_sb_aud  ? ({{2{sb_l24[23]}}, sb_l24} +
                                        {{2{fm_l24[23]}}, fm_l24}) : 26'sd0) +
+                        {{2{cd_l24_q[23]}}, cd_l24_q} +
                         (en_emu_aud ? {{2{emu_pcm_l[23]}}, emu_pcm_l} : 26'sd0) +
                         (en_gus_aud ? {{2{gf1_pcm_l[23]}}, gf1_pcm_l} : 26'sd0);
 
                 mix_r = (en_sb_aud  ? ({{2{sb_r24[23]}}, sb_r24} +
                                        {{2{fm_r24[23]}}, fm_r24}) : 26'sd0) +
+                        {{2{cd_r24_q[23]}}, cd_r24_q} +
                         (en_emu_aud ? {{2{emu_pcm_r[23]}}, emu_pcm_r} : 26'sd0) +
                         (en_gus_aud ? {{2{gf1_pcm_r[23]}}, gf1_pcm_r} : 26'sd0);
 

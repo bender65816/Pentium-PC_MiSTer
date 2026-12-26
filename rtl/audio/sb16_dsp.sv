@@ -52,6 +52,8 @@ module sb16_dsp #(
     output logic [4:0]         mix_voice_r,
     output logic [4:0]         mix_midi_l,
     output logic [4:0]         mix_midi_r,
+    output logic [4:0]         mix_cd_l,
+    output logic [4:0]         mix_cd_r,
 
     // Signed 16-bit stereo PCM output
     output logic signed [15:0] pcm_l,
@@ -63,6 +65,8 @@ module sb16_dsp #(
     logic [4:0] mix_m_l_q, mix_m_r_q;
     logic [4:0] mix_v_l_q, mix_v_r_q;
     logic [4:0] mix_f_l_q, mix_f_r_q;
+    logic [4:0] mix_c_l_q, mix_c_r_q;
+    logic [7:0] mix_3c_q;       // 0x3C: output mixer switches (bits [2:1] = CD.L/CD.R)
     logic [7:0] mix_0e_q;       // SB Pro stereo/filter
     logic [7:0] mix_irq_q;      // 0x80: bit0=IRQ2/9, bit1=IRQ5, bit2=IRQ7, bit3=IRQ10
     logic [7:0] mix_dma_q;      // 0x81: bit0=DMA0,1=DMA1,3=DMA3,5=DMA5,6=DMA6,7=DMA7
@@ -403,12 +407,16 @@ module sb16_dsp #(
                     8'h0E: reg_rdata = mix_0e_q;
                     8'h22: reg_rdata = {mix_m_l_q[4:1], mix_m_r_q[4:1]};
                     8'h26: reg_rdata = {mix_f_l_q[4:1], mix_f_r_q[4:1]};
+                    8'h28: reg_rdata = {mix_c_l_q[4:1], mix_c_r_q[4:1]};
                     8'h30: reg_rdata = {mix_m_l_q, 3'b000};
                     8'h31: reg_rdata = {mix_m_r_q, 3'b000};
                     8'h32: reg_rdata = {mix_v_l_q, 3'b000};
                     8'h33: reg_rdata = {mix_v_r_q, 3'b000};
                     8'h34: reg_rdata = {mix_f_l_q, 3'b000};
                     8'h35: reg_rdata = {mix_f_r_q, 3'b000};
+                    8'h36: reg_rdata = {mix_c_l_q, 3'b000};
+                    8'h37: reg_rdata = {mix_c_r_q, 3'b000};
+                    8'h3C: reg_rdata = mix_3c_q;
                     8'h80: reg_rdata = mix_irq_q;
                     8'h81: reg_rdata = mix_dma_q;
                     8'h82: reg_rdata = {6'b001000, irq16_q, irq8_q};
@@ -574,6 +582,9 @@ module sb16_dsp #(
             mix_v_r_q        <= 5'd24;
             mix_f_l_q        <= 5'd24;
             mix_f_r_q        <= 5'd24;
+            mix_c_l_q        <= 5'd24;
+            mix_c_r_q        <= 5'd24;
+            mix_3c_q         <= 8'h1F;
             mix_0e_q         <= 8'h11;
             mix_irq_q        <= 8'h02; // IRQ5 default
             mix_dma_q        <= 8'h22; // DMA1 + DMA5 default
@@ -711,6 +722,8 @@ module sb16_dsp #(
                                 mix_m_l_q <= 5'd24; mix_m_r_q <= 5'd24;
                                 mix_v_l_q <= 5'd24; mix_v_r_q <= 5'd24;
                                 mix_f_l_q <= 5'd24; mix_f_r_q <= 5'd24;
+                                mix_c_l_q <= 5'd24; mix_c_r_q <= 5'd24;
+                                mix_3c_q  <= 8'h1F;
                                 mix_0e_q  <= 8'h11;
                             end
                             8'h04: begin
@@ -726,12 +739,19 @@ module sb16_dsp #(
                                 mix_f_l_q <= {reg_wdata[7:4], 1'b0};
                                 mix_f_r_q <= {reg_wdata[3:0], 1'b0};
                             end
+                            8'h28: begin
+                                mix_c_l_q <= {reg_wdata[7:4], 1'b0};
+                                mix_c_r_q <= {reg_wdata[3:0], 1'b0};
+                            end
                             8'h30: mix_m_l_q <= reg_wdata[7:3];
                             8'h31: mix_m_r_q <= reg_wdata[7:3];
                             8'h32: mix_v_l_q <= reg_wdata[7:3];
                             8'h33: mix_v_r_q <= reg_wdata[7:3];
                             8'h34: mix_f_l_q <= reg_wdata[7:3];
                             8'h35: mix_f_r_q <= reg_wdata[7:3];
+                            8'h36: mix_c_l_q <= reg_wdata[7:3];
+                            8'h37: mix_c_r_q <= reg_wdata[7:3];
+                            8'h3C: mix_3c_q  <= reg_wdata & 8'h1F;
                             8'h80: mix_irq_q <= reg_wdata & 8'h0F;
                             8'h81: mix_dma_q <= reg_wdata & 8'hEB;
                             8'h83: mix_83_q  <= reg_wdata;
@@ -1078,6 +1098,8 @@ module sb16_dsp #(
     assign mix_voice_r  = mix_v_r_q;
     assign mix_midi_l   = mix_f_l_q;
     assign mix_midi_r   = mix_f_r_q;
+    assign mix_cd_l     = mix_3c_q[2] ? mix_c_l_q : 5'd0;
+    assign mix_cd_r     = mix_3c_q[1] ? mix_c_r_q : 5'd0;
     assign pcm_l        = (en_awe && spkr_on_q) ? pcm_l_q : 16'sd0;
     assign pcm_r        = (en_awe && spkr_on_q) ? pcm_r_q : 16'sd0;
 

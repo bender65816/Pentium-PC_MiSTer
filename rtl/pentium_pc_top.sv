@@ -236,6 +236,8 @@ module pentium_pc_top
     ddr3_rsp_t      ddr3_rsp_scan_arb, ddr3_rsp_chipset_arb, ddr3_rsp_draw_arb, ddr3_rsp_nic_arb;
     et6k_fast_cfg_t et6k_fast_cfg;
     vram_fast_req_t vram_fast_req;
+    cdda_stream_t   cdda_stream;
+    logic           cdda_need_data, cdda_fifo_empty;
     vram_fast_rsp_t vram_fast_rsp;
 
     logic [31:0]   dbg_eip;
@@ -417,7 +419,10 @@ module pentium_pc_top
         .vram_fast_req (vram_fast_req),
         .vram_fast_rsp (vram_fast_rsp),
         .nic_ddr_req   (DIRECT_L2_DDR3 ? ddr3_req_nic : DDR3_REQ_IDLE),
-        .nic_ddr_rsp   (ddr3_rsp_nic_chip)
+        .nic_ddr_rsp   (ddr3_rsp_nic_chip),
+        .cdda_out      (cdda_stream),
+        .cdda_need_data(cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty)
     );
 
     superio_w83977tf #(
@@ -723,6 +728,9 @@ module pentium_pc_top
         .game_io_en     (game_io_en),
         .game_io_base   (game_io_base),
         .sb_claims_irq9 (sb_claims_irq9),
+        .cdda_in        (cdda_stream),
+        .cdda_need_data (cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty),
         .pcm_out        (pcm_out),
         .sdram_cke   (aud_sdram_cke),
         .sdram_a     (aud_sdram_a),

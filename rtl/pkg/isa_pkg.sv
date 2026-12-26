@@ -78,8 +78,20 @@ package isa_pkg;
         logic [15:0] dout;
     } rom_ioctl_t;
 
-    localparam blk_hps_i_t BLK_HPS_I_IDLE = '0;
-    localparam blk_hps_o_t BLK_HPS_O_IDLE = '0;
-    localparam rom_ioctl_t ROM_IOCTL_IDLE = '0;
+    // ATAPI Red Book CD-DA 44.1 kHz stereo stream (clk_cpu -> audio_subsys clk_aud FIFO)
+    typedef struct packed {
+        logic        flush;         // Clear CD-DA playback FIFO
+        logic        playing;       // 1 = active playback (unpaused), 0 = paused/stopped
+        logic        push;          // 1-cycle clk_cpu strobe pushing one stereo 16-bit sample
+        logic [15:0] left;          // Signed 16-bit left sample
+        logic [15:0] right;         // Signed 16-bit right sample
+        logic [7:0]  vol_l;         // ATAPI Mode Page 0x0E port 0 volume (0x00..0xFF)
+        logic [7:0]  vol_r;         // ATAPI Mode Page 0x0E port 1 volume (0x00..0xFF)
+    } cdda_stream_t;
+
+    localparam blk_hps_i_t   BLK_HPS_I_IDLE   = '0;
+    localparam blk_hps_o_t   BLK_HPS_O_IDLE   = '0;
+    localparam rom_ioctl_t   ROM_IOCTL_IDLE   = '0;
+    localparam cdda_stream_t CDDA_STREAM_IDLE = '0;
 
 endpackage

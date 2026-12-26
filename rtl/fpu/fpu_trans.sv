@@ -11,7 +11,9 @@
 
 module fpu_trans
     import fpu_00_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic         clk_cpu,
     input  logic         rst,
     input  logic         flush,
@@ -135,6 +137,13 @@ module fpu_trans
 
     (* ramstyle = "M10K" *) logic [79:0] sp_ram [0:15];
     logic        sp_we, sp_wclear_sgn, sp_use_mullo;
+    logic        twb_hold_q, done_pend_q, add_req_pend_q;
+    logic        raw_t_opa_nan, raw_t_opa_hdr_we, raw_t_opa_sig_we, raw_t_opb_hdr_we, raw_t_opb_sig_we;
+    logic [79:0] raw_t_wdata;
+    logic        t_opa_nan_q, t_opa_hdr_we_q, t_opa_sig_we_q, t_opb_hdr_we_q, t_opb_sig_we_q;
+    logic [79:0] t_wdata_q;
+    wire         raw_twb_any = raw_t_opa_nan | raw_t_opa_hdr_we | raw_t_opa_sig_we |
+                               raw_t_opb_hdr_we | raw_t_opb_sig_we;
     logic [3:0]  sp_waddr, sp_raddr_q;
     logic [1:0]  sp_wsel;
     logic [79:0] sp_wdata_raw, sp_wdata, sp_rq, sp_rdata;
@@ -159,7 +168,7 @@ module fpu_trans
     end
 
     always_ff @(posedge clk_cpu) begin
-        if (sp_we) sp_ram[sp_waddr] <= sp_wdata;
+        if (sp_we && !(DOS_ULTIMATE && twb_hold_q)) sp_ram[sp_waddr] <= sp_wdata;
         sp_rq <= sp_ram[sp_raddr_q];
     end
 
@@ -208,19 +217,23 @@ module fpu_trans
 
     logic [3:0]         op_q;
     logic [23:0]        ir_q;
-    logic [7:0]         rom_addr_q, dyn_rom_q, horn_idx_q, horn_stop_q;
-    logic               sub_wait_q, carry_q, rom_to_b_q, cnt_last_q, b_ge_1e18_q, a_lt_pi4_q;
+    logic [7:0]         rom_addr_q, dyn_rom_q, horn_stop_q;
+    (* maxfan = 16 *) logic [7:0] horn_idx_q;
+    (* maxfan = 16 *) logic       sub_wait_q;
+    logic               carry_q, rom_to_b_q, cnt_last_q, b_ge_1e18_q, a_lt_pi4_q;
     fp_class_e          ca_q, cb_q;
     logic               any_nan_q, nan_ie_q, b_gt_a_q, a_one_q;
-    logic [1:0]         quad_q, sub_step_q;
+    logic [1:0]         quad_q;
+    (* maxfan = 16 *) logic [1:0] sub_step_q;
     logic               sign_x_q, sign_y_q, swap_q, flag_q;
-    logic [6:0]         cnt_q;
+    (* maxfan = 16 *) logic [6:0] cnt_q;
     logic signed [17:0] exp_q, prem_eb_q;
 
     logic [193:0]       sh_q;
     logic [63:0]        div_q;
     logic [2:0]         prem_q3_q;
     logic               prem_c2_q, sgn_q;
+    logic               prem_cmp_v_q, prem_ge_q, prem_neq_q;
 
     logic               has_res1_q, no_write_q, cc_we_q;
     logic [3:0]         cc_val_q;
@@ -235,7 +248,7 @@ module fpu_trans
 
     assign is_bin_op  = (op_q == TOP_FPATAN) || (op_q == TOP_FYL2X) || (op_q == TOP_FYL2XP1) ||
                         (op_q == TOP_FPREM)  || (op_q == TOP_FPREM1);
-    assign busy       = (st_q != S_IDLE) || done_q;
+    assign busy       = (st_q != S_IDLE) || done_q || (DOS_ULTIMATE && (twb_hold_q || done_pend_q));
     assign done_valid = done_q;
     assign has_res1   = has_res1_q;
     assign no_write   = no_write_q;
@@ -345,6 +358,9 @@ module fpu_trans
         alu_b_xor = alu_sub ? (~alu_b) : alu_b;
         alu_res   = {1'b0, alu_a} + {1'b0, alu_b_xor} + {65'd0, alu_cin};
     end
+
+    wire [65:0] prem_sub_c  = {1'b0, sh_q[64:0]} + {2'b01, ~div_q} + 66'd1;
+    wire [65:0] prem_loop_r = DOS_ULTIMATE ? prem_sub_c : alu_res;
 
     // Combinational scratchpad write control (4:1 mux sp_wdata -> M10K)
     always_comb begin
@@ -468,9 +484,17 @@ module fpu_trans
         done_q    <= 1'b0;
 
         if (rst || flush) begin
-            st_q        <= S_IDLE;
-            done_q      <= 1'b0;
-            pc_q        <= 8'd0;
+            st_q           <= S_IDLE;
+            done_q         <= 1'b0;
+            twb_hold_q     <= 1'b0;
+            done_pend_q    <= 1'b0;
+            add_req_pend_q <= 1'b0;
+            t_opa_nan_q    <= 1'b0;
+            t_opa_hdr_we_q <= 1'b0;
+            t_opa_sig_we_q <= 1'b0;
+            t_opb_hdr_we_q <= 1'b0;
+            t_opb_sig_we_q <= 1'b0;
+            pc_q           <= 8'd0;
             ir_q        <= 24'd0;
             op_q        <= 4'd0;
             rom_addr_q  <= 8'd0;
@@ -489,8 +513,11 @@ module fpu_trans
             cnt_q       <= 7'd0;
             exp_q       <= 18'sd0;
             prem_eb_q   <= 18'sd0;
-            prem_q3_q   <= 3'd0;
-            prem_c2_q   <= 1'b0;
+            prem_q3_q    <= 3'd0;
+            prem_c2_q    <= 1'b0;
+            prem_cmp_v_q <= 1'b0;
+            prem_ge_q    <= 1'b0;
+            prem_neq_q   <= 1'b0;
             sgn_q       <= 1'b0;
             has_res1_q  <= 1'b0;
             no_write_q  <= 1'b0;
@@ -500,7 +527,29 @@ module fpu_trans
             sp_raddr_q  <= 4'd0;
             add_sub_q   <= 1'b0;
             mul_raw_q   <= 1'b0;
+        end else if (DOS_ULTIMATE && twb_hold_q) begin
+            twb_hold_q     <= 1'b0;
+            t_opa_nan_q    <= 1'b0;
+            t_opa_hdr_we_q <= 1'b0;
+            t_opa_sig_we_q <= 1'b0;
+            t_opb_hdr_we_q <= 1'b0;
+            t_opb_sig_we_q <= 1'b0;
+            done_q         <= done_pend_q;
+            done_pend_q    <= 1'b0;
+            add_req_q      <= add_req_pend_q;
+            add_req_pend_q <= 1'b0;
         end else begin
+            logic fsm_done_v, fsm_add_req_v;
+            fsm_done_v    = 1'b0;
+            fsm_add_req_v = 1'b0;
+            if (DOS_ULTIMATE && raw_twb_any) begin
+                twb_hold_q     <= 1'b1;
+                t_opa_nan_q    <= raw_t_opa_nan;
+                t_opa_hdr_we_q <= raw_t_opa_hdr_we;
+                t_opa_sig_we_q <= raw_t_opa_sig_we;
+                t_opb_hdr_we_q <= raw_t_opb_hdr_we;
+                t_opb_sig_we_q <= raw_t_opb_sig_we;
+            end
             case (st_q)
                 S_IDLE: begin
                     if (req_valid) begin
@@ -534,9 +583,9 @@ module fpu_trans
 
                 S_DISPATCH: begin
                     if ((op_q <= TOP_FPREM1) && any_nan_q) begin
-                        exc_q.ie <= nan_ie_q;
-                        done_q   <= 1'b1;
-                        st_q     <= S_IDLE;
+                        exc_q.ie   <= nan_ie_q;
+                        fsm_done_v = 1'b1;
+                        st_q       <= S_IDLE;
                     end else begin
                         case (op_q)
                             TOP_FSIN, TOP_FCOS, TOP_FSINCOS, TOP_FPTAN: begin
@@ -709,7 +758,7 @@ module fpu_trans
 
                 S_DONE_ROM: begin
                     if (!sub_wait_q) sub_wait_q <= 1'b1;
-                    else begin sub_wait_q <= 1'b0; done_q <= 1'b1; st_q <= S_IDLE; end
+                    else begin sub_wait_q <= 1'b0; fsm_done_v = 1'b1; st_q <= S_IDLE; end
                 end
 
                 S_INIT_W1: st_q <= (op_q == TOP_F2XM1) ? S_FETCH : S_INIT_W2;
@@ -849,7 +898,7 @@ module fpu_trans
                 end
 
                 S_HORN_ADD: begin
-                    add_req_q <= 1'b1; add_sub_q <= 1'b0; st_q <= S_HORN_ADD_W;
+                    fsm_add_req_v = 1'b1; add_sub_q <= 1'b0; st_q <= S_HORN_ADD_W;
                 end
 
                 S_HORN_ADD_W: begin
@@ -908,6 +957,7 @@ module fpu_trans
                         if (sh_q[191]) begin
                             cnt_q <= 7'd0; carry_q <= 1'b0; st_q <= S_TRED_NEG;
                         end else begin
+                            if (DOS_ULTIMATE) cnt_q <= 7'd127;
                             st_q <= S_TRED_NORM;
                         end
                     end
@@ -916,14 +966,19 @@ module fpu_trans
                 S_TRED_NEG: begin
                     carry_q <= alu_res[64];
                     if (cnt_q < 7'd2) cnt_q <= cnt_q + 7'd1;
-                    else              st_q  <= S_TRED_NORM;
+                    else begin
+                        if (DOS_ULTIMATE) cnt_q <= 7'd127;
+                        st_q <= S_TRED_NORM;
+                    end
                 end
 
                 S_TRED_NORM: begin
-                    if (sh_q[127:0] == 128'd0 || sh_q[127]) begin
+                    if (DOS_ULTIMATE ? (sh_q[127] || (cnt_q == 7'd0))
+                                     : (sh_q[127:0] == 128'd0 || sh_q[127])) begin
                         sub_step_q <= 2'd0; sub_wait_q <= 1'b0; st_q <= S_TRED_W1;
                     end else begin
                         exp_q <= exp_q - 18'sd1;
+                        if (DOS_ULTIMATE) cnt_q <= cnt_q - 7'd1;
                     end
                 end
 
@@ -974,14 +1029,14 @@ module fpu_trans
 
                 S_SPEC_ACT: begin
                     case (u_arg[3:0])
-                        4'd1: begin done_q <= 1'b1; st_q <= S_IDLE; end
+                        4'd1: begin fsm_done_v = 1'b1; st_q <= S_IDLE; end
                         4'd2: begin
                             if (op_q == TOP_FSINCOS && !sub_wait_q) begin
                                 sub_wait_q <= 1'b1;
                             end else begin
                                 sub_wait_q <= 1'b0;
                                 has_res1_q <= (op_q == TOP_FSINCOS);
-                                done_q     <= 1'b1;
+                                fsm_done_v = 1'b1;
                                 st_q       <= S_IDLE;
                             end
                         end
@@ -1093,7 +1148,21 @@ module fpu_trans
                         ediff = exp_q - prem_eb_q;
                         if (ediff < 18'sd0) begin
                             prem_c2_q <= 1'b0;
-                            if ((op_q == TOP_FPREM1) && (ediff == -18'sd1) && alu_res[65] && (sh_q[63:0] != div_q[63:0])) begin
+                            if (DOS_ULTIMATE && (op_q == TOP_FPREM1) && (ediff == -18'sd1)) begin
+                                if (!prem_cmp_v_q) begin
+                                    prem_cmp_v_q <= 1'b1;
+                                    prem_ge_q    <= alu_res[65];
+                                    prem_neq_q   <= (sh_q[63:0] != div_q[63:0]);
+                                end else begin
+                                    prem_cmp_v_q <= 1'b0;
+                                    if (prem_ge_q && prem_neq_q) begin
+                                        sub_step_q <= 2'd1; sub_wait_q <= 1'b0;
+                                        sgn_q <= ~sgn_q; prem_q3_q <= 3'd1; st_q <= S_PREM1_CHK;
+                                    end else begin
+                                        done_q <= 1'b1; st_q <= S_IDLE;
+                                    end
+                                end
+                            end else if (!DOS_ULTIMATE && (op_q == TOP_FPREM1) && (ediff == -18'sd1) && alu_res[65] && (sh_q[63:0] != div_q[63:0])) begin
                                 sub_step_q <= 2'd1; sub_wait_q <= 1'b0;
                                 sgn_q <= ~sgn_q; prem_q3_q <= 3'd1; st_q <= S_PREM1_CHK;
                             end else begin
@@ -1108,10 +1177,10 @@ module fpu_trans
                 end
 
                 S_PREM_LOOP: begin
-                    prem_q3_q <= {prem_q3_q[1:0], alu_res[65]};
+                    prem_q3_q <= {prem_q3_q[1:0], prem_loop_r[65]};
                     if (cnt_last_q) begin
                         if ((op_q == TOP_FPREM1) && !prem_c2_q) begin
-                            sub_step_q <= 2'd0; sub_wait_q <= 1'b0; st_q <= S_PREM1_CHK;
+                            sub_step_q <= 2'd0; sub_wait_q <= 1'b0; prem_cmp_v_q <= 1'b0; st_q <= S_PREM1_CHK;
                         end else begin
                             carry_q <= 1'b0; st_q <= S_PREM_PACK;
                         end
@@ -1125,7 +1194,22 @@ module fpu_trans
                     if (sub_step_q[0]) begin
                         carry_q <= 1'b0; st_q <= S_PREM_PACK;
                     end else if (!sub_wait_q) begin
-                        if (alu_res[65] && (({sh_q[63:0], 1'b0} != {1'b0, div_q[63:0]}) || prem_q3_q[0])) begin
+                        if (DOS_ULTIMATE) begin
+                            if (!prem_cmp_v_q) begin
+                                prem_cmp_v_q <= 1'b1;
+                                prem_ge_q    <= alu_res[65];
+                                prem_neq_q   <= ({sh_q[63:0], 1'b0} != {1'b0, div_q[63:0]});
+                            end else begin
+                                prem_cmp_v_q <= 1'b0;
+                                if (prem_ge_q && (prem_neq_q || prem_q3_q[0])) begin
+                                    sub_wait_q <= 1'b1;
+                                    sgn_q      <= ~sgn_q;
+                                    prem_q3_q  <= prem_q3_q + 3'd1;
+                                end else begin
+                                    carry_q <= 1'b0; st_q <= S_PREM_PACK;
+                                end
+                            end
+                        end else if (alu_res[65] && (({sh_q[63:0], 1'b0} != {1'b0, div_q[63:0]}) || prem_q3_q[0])) begin
                             sub_wait_q <= 1'b1;
                             sgn_q      <= ~sgn_q;
                             prem_q3_q  <= prem_q3_q + 3'd1;
@@ -1140,7 +1224,7 @@ module fpu_trans
                 S_PREM_PACK: begin
                     cc_we_q  <= 1'b1;
                     cc_val_q <= {prem_q3_q[1], prem_c2_q, prem_q3_q[0], prem_q3_q[2]};
-                    if (carry_q)                             begin done_q <= 1'b1; st_q <= S_IDLE; end
+                    if (carry_q)                             begin fsm_done_v = 1'b1; st_q <= S_IDLE; end
                     else if (sh_q[64:0] == 65'd0)            begin carry_q <= 1'b1; end
                     else if (sh_q[64] || (exp_q < 18'sd1))   begin exp_q <= exp_q + 18'sd1; end
                     else if (!sh_q[63] && (exp_q > 18'sd1))  begin exp_q <= exp_q - 18'sd1; end
@@ -1163,7 +1247,7 @@ module fpu_trans
                             end
                         end else begin
                             if (sub_step_q == 2'd1) begin
-                                done_q <= 1'b1; st_q <= S_IDLE;
+                                fsm_done_v = 1'b1; st_q <= S_IDLE;
                             end else if (sh_q[63:0] == 64'd0 || sh_q[63]) begin
                                 sub_step_q <= 2'd1;
                             end else begin
@@ -1172,7 +1256,7 @@ module fpu_trans
                         end
                     end else begin
                         if (cnt_q == 7'd0) begin
-                            done_q <= 1'b1; st_q <= S_IDLE;
+                            fsm_done_v = 1'b1; st_q <= S_IDLE;
                         end else if (horn_idx_q != 8'd0) begin
                             horn_idx_q <= horn_idx_q - 8'd1;
                         end else begin
@@ -1184,6 +1268,13 @@ module fpu_trans
 
                 default: st_q <= S_IDLE;
             endcase
+            if (DOS_ULTIMATE && raw_twb_any) begin
+                done_pend_q    <= fsm_done_v;
+                add_req_pend_q <= fsm_add_req_v;
+            end else begin
+                if (fsm_done_v)    done_q    <= 1'b1;
+                if (fsm_add_req_v) add_req_q <= 1'b1;
+            end
         end
     end
 
@@ -1218,11 +1309,11 @@ module fpu_trans
         logic [4:0]  idx5_n;
         logic [17:0] ee_sub;
 
-        t_opa_nan     = 1'b0;
-        t_opa_hdr_we  = 1'b0;
-        t_opa_sig_we  = 1'b0;
-        t_opb_hdr_we  = 1'b0;
-        t_opb_sig_we  = 1'b0;
+        raw_t_opa_nan    = 1'b0;
+        raw_t_opa_hdr_we = 1'b0;
+        raw_t_opa_sig_we = 1'b0;
+        raw_t_opb_hdr_we = 1'b0;
+        raw_t_opb_sig_we = 1'b0;
         tan_flip = (sub_step_q >= 2'd2 && quad_q[0]) ? (~quad_q[1]) : quad_q[1];
         sin_s    = quad_q[1];
         cos_s    = quad_q[0] ^ quad_q[1];
@@ -1248,9 +1339,9 @@ module fpu_trans
         case (st_q)
             S_DISPATCH: begin
                 if ((op_q <= TOP_FPREM1) && any_nan_q) begin
-                    t_opa_nan = 1'b1;
+                    raw_t_opa_nan = 1'b1;
                 end else if (op_q == TOP_F2XM1 && !(ca_q == CLS_ZERO || ca_q == CLS_INF || a_one_q || !opa_ge_16379_q)) begin
-                    t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                    raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                     pack_exp = small_exp_c; pack_sgn = opa[79];
                 end else if ((op_q == TOP_FPREM || op_q == TOP_FPREM1) && !(ca_q == CLS_INF || cb_q == CLS_ZERO || ca_q == CLS_ZERO || cb_q == CLS_INF)) begin
                     sh_hi_op = 3'd1; sh_lo_op = 3'd4; div_sel = 2'd1;
@@ -1262,20 +1353,20 @@ module fpu_trans
             end
 
             S_DONE_ROM: if (sub_wait_q) begin
-                if (rom_to_b_q) begin t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1; end
-                else            begin t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1; end
+                if (rom_to_b_q) begin raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1; end
+                else            begin raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1; end
             end
 
             S_RD_A: if (sub_wait_q) begin
-                t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
             end
             S_RD_B: begin
-                t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1;
+                raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1;
             end
 
             S_EXEC: begin
                 if (u_op == U_MOV) begin
-                    t_opa_hdr_we = 1'b1;
+                    raw_t_opa_hdr_we = 1'b1;
                     pack_sgn     = (u_arg[2:0] == 3'd1) ? (~opa[79]) : (u_arg[2:0] == 3'd3) ? sign_y_q : opa[79];
                     pack_exp     = (u_arg[2:0] == 3'd2 || u_arg[2:0] == 3'd4)
                                    ? ((in_cls_a == CLS_ZERO) ? 15'd0 :
@@ -1287,23 +1378,23 @@ module fpu_trans
             end
 
             S_HORN_LD: if (sub_wait_q) begin
-                t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1;
+                raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1;
             end
             S_HORN_MUL: if (sub_step_q == 2'd1) begin
-                t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
             end
             S_HORN_MUL_W: if (mul_hi_done) begin
-                t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
             end
             S_HORN_ADD: begin
-                t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1;
+                raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1;
             end
             S_HORN_ADD_W: if (add_done && (horn_idx_q != horn_stop_q)) begin
-                t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1;
+                raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1;
             end
 
             S_TRED_LD: if (sub_wait_q) begin
-                t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1;
+                raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1;
             end
             S_TRED_MUL: if (sub_wait_q && raw_mul_done && sub_step_q == 2'd0) begin
                 sh_hi_op = 3'd1; sh_lo_op = 3'd5;
@@ -1315,12 +1406,12 @@ module fpu_trans
             end
             S_TRED_NEG: begin sh_hi_op = 3'd3; sh_lo_op = 3'd3; end
             S_TRED_NORM: begin
-                if (sh_q[127:0] != 128'd0 && !sh_q[127]) begin sh_hi_op = 3'd2; sh_lo_op = 3'd2; end
-                else if (sh_q[127])                      begin sh_hi_op = 3'd3; sh_lo_op = 3'd3; end
+                if (sh_q[127])                                                     begin sh_hi_op = 3'd3; sh_lo_op = 3'd3; end
+                else if (DOS_ULTIMATE ? (cnt_q != 7'd0) : (sh_q[127:0] != 128'd0)) begin sh_hi_op = 3'd2; sh_lo_op = 3'd2; end
             end
             S_TRED_W1: begin
                 if (!sub_wait_q) begin
-                    t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                    raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                     pack_exp     = sh_q[63] ? exp_q[14:0] : 15'd0;
                     pack_sgn     = (sub_step_q == 2'd2 && !sh_q[63]) ? 1'b0 : sgn_q;
                     if (sub_step_q == 2'd0 && sh_q[63]) sh_hi_op = 3'd3;
@@ -1331,27 +1422,27 @@ module fpu_trans
             S_TRED_NLO: if (!sh_z64 && !sh_q[63]) sh_lo_op = 3'd2;
 
             S_SPEC_RD: if (sub_wait_q) begin
-                if (sub_step_q == 2'd0) begin t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1; end
-                else                    begin t_opb_hdr_we = 1'b1; t_opb_sig_we = 1'b1; end
+                if (sub_step_q == 2'd0) begin raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1; end
+                else                    begin raw_t_opb_hdr_we = 1'b1; raw_t_opb_sig_we = 1'b1; end
             end
 
             S_SPEC_ACT: begin
                 if (u_arg[3:0] == 4'd1) begin
-                    t_opa_hdr_we = 1'b1;
+                    raw_t_opa_hdr_we = 1'b1;
                     pack_sgn     = opa[79] ^ ((op_q == TOP_FSIN) ? quad_q[1] : ~quad_q[1]);
                     pack_exp     = opa[78:64];
                 end else if (u_arg[3:0] == 4'd2) begin
                     if (!sub_wait_q) begin
-                        t_opa_hdr_we = 1'b1;
+                        raw_t_opa_hdr_we = 1'b1;
                         pack_sgn     = opa[79] ^ ((op_q == TOP_FCOS) ? cos_s : sin_s);
                         pack_exp     = opa[78:64];
                     end else begin
-                        t_opb_hdr_we = 1'b1;
+                        raw_t_opb_hdr_we = 1'b1;
                         pack_sgn     = opb[79] ^ cos_s;
                         pack_exp     = opb[78:64];
                     end
                 end else if (u_arg[3:0] == 4'd4 && opa_ge_16379_q) begin
-                    t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                    raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                     pack_exp     = small_exp_c - 15'd3; pack_sgn = 1'b0;
                 end else if (u_arg[3:0] == 4'd5) begin
                     sh_lo_op = 3'd4;
@@ -1363,17 +1454,17 @@ module fpu_trans
                     2'd0: if (!sub_wait_q) begin
                         if (!sh_q[63]) sh_lo_op = 3'd2;
                         else begin
-                            t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                            raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                             pack_exp = 15'h3FFF; pack_sgn = 1'b0;
                         end
                     end
                     2'd1: if (!sub_wait_q) begin
-                        t_opa_hdr_we  = 1'b1; t_opa_sig_we = 1'b1;
+                        raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                         pack_exp      = (exp_q == -18'sd1 && idx5_n == 5'd16) ? 15'h4000 : 15'h3FFF;
                         pack_sgn      = 1'b0;
                     end
                     2'd2: if (!sub_wait_q) begin
-                        t_opb_hdr_we = 1'b1;
+                        raw_t_opb_hdr_we = 1'b1;
                         pack_sgn     = opb[79]; pack_exp = ee_sub[14:0];
                         sh_lo_op     = 3'd7;
                     end
@@ -1381,7 +1472,7 @@ module fpu_trans
                         if (!carry_q) begin
                             if (!sh_z64 && !sh_q[63]) sh_lo_op = 3'd2;
                         end else begin
-                            t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                            raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                             pack_exp = sh_q[63] ? exp_q[14:0] : 15'd0;
                             pack_sgn = sh_q[63] ? sgn_q       : 1'b0;
                         end
@@ -1390,7 +1481,7 @@ module fpu_trans
             end
 
             S_TAN_OR: if (!sub_wait_q && flag_q) begin
-                t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
             end
 
             S_PREM_NORM: begin
@@ -1398,13 +1489,13 @@ module fpu_trans
                 if (!div_q[63]) div_sel  = 2'd3;
             end
             S_PREM_LOOP: begin
-                if (cnt_last_q) sh_lo_op = alu_res[65] ? 3'd5 : 3'd0;
-                else            sh_lo_op = alu_res[65] ? 3'd5 : 3'd2;
+                if (cnt_last_q) sh_lo_op = prem_loop_r[65] ? 3'd5 : 3'd0;
+                else            sh_lo_op = prem_loop_r[65] ? 3'd5 : 3'd2;
             end
             S_PREM1_CHK: if (sub_step_q[0] || sub_wait_q) sh_lo_op = 3'd5;
             S_PREM_PACK: begin
                 if (carry_q) begin
-                    t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                    raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                     pack_exp = sh_q[63] ? exp_q[14:0] : 15'd0; pack_sgn = sgn_q;
                 end else if (sh_q[64:0] != 65'd0) begin
                     if (sh_q[64] || (exp_q < 18'sd1)) begin
@@ -1426,14 +1517,14 @@ module fpu_trans
                             div_sel = 2'd2; sh_hi_op = 3'd5; sh_lo_op = 3'd7; sh_shl4_in = 4'd0;
                         end
                     end else if (sub_step_q == 2'd1) begin
-                        t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                        raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                         pack_exp = sh_q[63] ? exp_q[14:0] : 15'd0; pack_sgn = sgn_q;
                     end else if (!sh_z64 && !sh_q[63]) begin
                         sh_lo_op = 3'd2;
                     end
                 end else begin
                     if (cnt_q == 7'd0) begin
-                        t_opa_hdr_we = 1'b1; t_opa_sig_we = 1'b1;
+                        raw_t_opa_hdr_we = 1'b1; raw_t_opa_sig_we = 1'b1;
                         pack_exp = {7'd0, sh_q[71:64]}; pack_sgn = sgn_q;
                     end else if (horn_idx_q != 8'd0) begin
                         sh_hi_op = 3'd5; sh_lo_op = 3'd7; sh_shl4_in = bcd_nib_adj;
@@ -1451,10 +1542,10 @@ module fpu_trans
         else                    pack_sig = sh_q[63:0];
 
         case (t_wsel)
-            2'd0:    t_wdata = {(st_q == S_TAN_OR) ? (sp_rdata[79] ^ tan_flip) : sp_rdata[79], sp_rdata[78:0]};
-            2'd1:    t_wdata = {(st_q == S_DONE_ROM && flag_q && !rom_to_b_q) ? sgn_q : rom_data[79], rom_data[78:0]};
-            2'd2:    t_wdata = rnd_fp80;
-            default: t_wdata = {pack_sgn, pack_exp, pack_sig};
+            2'd0:    raw_t_wdata = {(st_q == S_TAN_OR) ? (sp_rdata[79] ^ tan_flip) : sp_rdata[79], sp_rdata[78:0]};
+            2'd1:    raw_t_wdata = {(st_q == S_DONE_ROM && flag_q && !rom_to_b_q) ? sgn_q : rom_data[79], rom_data[78:0]};
+            2'd2:    raw_t_wdata = rnd_fp80;
+            default: raw_t_wdata = {pack_sgn, pack_exp, pack_sig};
         endcase
 
         case (div_sel)
@@ -1465,43 +1556,56 @@ module fpu_trans
         endcase
     end
 
+    assign t_opa_nan    = DOS_ULTIMATE ? t_opa_nan_q    : raw_t_opa_nan;
+    assign t_opa_hdr_we = DOS_ULTIMATE ? t_opa_hdr_we_q : raw_t_opa_hdr_we;
+    assign t_opa_sig_we = DOS_ULTIMATE ? t_opa_sig_we_q : raw_t_opa_sig_we;
+    assign t_opb_hdr_we = DOS_ULTIMATE ? t_opb_hdr_we_q : raw_t_opb_hdr_we;
+    assign t_opb_sig_we = DOS_ULTIMATE ? t_opb_sig_we_q : raw_t_opb_sig_we;
+    assign t_wdata      = DOS_ULTIMATE ? t_wdata_q      : raw_t_wdata;
+
     // Reset-free datapath register updates
     always_ff @(posedge clk_cpu) begin
-        div_q <= div_next;
-        if ((st_q == S_PREP) || (st_q == S_SPEC_RD && sub_step_q == 2'd0)) begin
-            k_mag_q        <= k_mag_next_c;
-            opa_ge_16379_q <= (km_src_c[78:64] >= 15'd16379);
+        if (DOS_ULTIMATE && !twb_hold_q && raw_twb_any)
+            t_wdata_q <= raw_t_wdata;
+
+        if (!(DOS_ULTIMATE && twb_hold_q)) begin
+            div_q <= div_next;
+            if ((st_q == S_PREP) || (st_q == S_SPEC_RD && sub_step_q == 2'd0)) begin
+                k_mag_q        <= k_mag_next_c;
+                opa_ge_16379_q <= (km_src_c[78:64] >= 15'd16379);
+            end
+
+            case (sh_hi_op)
+                3'd1: sh_q[193:64] <= 130'd0;
+                3'd2: sh_q[193:64] <= sh_q[192:63];
+                3'd3: sh_q[193:64] <= {2'b00, alu_res[63:0], sh_q[191:128]};
+                3'd4: sh_q[193:64] <= {122'd0, opa[71:64]};
+                3'd5: sh_q[193:64] <= {122'd0, sh_q[67:60]};
+                default: begin
+                    if (st_q == S_PREM_LOOP)
+                        sh_q[64] <= cnt_last_q ? (prem_loop_r[65] ? prem_loop_r[64] : sh_q[64]) :
+                                                 (prem_loop_r[65] ? prem_loop_r[63] : sh_q[63]);
+                    else if (st_q == S_PREM1_CHK && (sub_step_q[0] || sub_wait_q))
+                        sh_q[64] <= alu_res[64];
+                end
+            endcase
+
+            case (sh_lo_op)
+                3'd1: sh_q[63:0] <= 64'd0;
+                3'd2: sh_q[63:0] <= {sh_q[62:0], sh_shl1_in};
+                3'd3: sh_q[63:0] <= sh_q[127:64];
+                3'd4: sh_q[63:0] <= opa[63:0];
+                3'd5: sh_q[63:0] <= (st_q == S_PREM_LOOP) ? (cnt_last_q ? prem_loop_r[63:0] : {prem_loop_r[62:0], 1'b0})
+                                                          : alu_res[63:0];
+                3'd6: sh_q[63:0] <= {sh_q[64], sh_q[63:1]};
+                3'd7: begin
+                    logic [17:0] emag;
+                    emag       = (exp_q == -18'sd1) ? 18'd0 : (exp_q[17] ? (18'd0 - exp_q) : exp_q);
+                    sh_q[63:0] <= (st_q == S_SPEC_NORM) ? {emag, 46'd0} : {sh_q[59:0], sh_shl4_in};
+                end
+                default: ;
+            endcase
         end
-
-        case (sh_hi_op)
-            3'd1: sh_q[193:64] <= 130'd0;
-            3'd2: sh_q[193:64] <= sh_q[192:63];
-            3'd3: sh_q[193:64] <= {2'b00, alu_res[63:0], sh_q[191:128]};
-            3'd4: sh_q[193:64] <= {122'd0, opa[71:64]};
-            3'd5: sh_q[193:64] <= {122'd0, sh_q[67:60]};
-            default: begin
-                if (st_q == S_PREM_LOOP)
-                    sh_q[64] <= cnt_last_q ? (alu_res[65] ? alu_res[64] : sh_q[64]) :
-                                             (alu_res[65] ? alu_res[63] : sh_q[63]);
-                else if (st_q == S_PREM1_CHK && (sub_step_q[0] || sub_wait_q))
-                    sh_q[64] <= alu_res[64];
-            end
-        endcase
-
-        case (sh_lo_op)
-            3'd1: sh_q[63:0] <= 64'd0;
-            3'd2: sh_q[63:0] <= {sh_q[62:0], sh_shl1_in};
-            3'd3: sh_q[63:0] <= sh_q[127:64];
-            3'd4: sh_q[63:0] <= opa[63:0];
-            3'd5: sh_q[63:0] <= (st_q == S_PREM_LOOP && !cnt_last_q) ? {alu_res[62:0], 1'b0} : alu_res[63:0];
-            3'd6: sh_q[63:0] <= {sh_q[64], sh_q[63:1]};
-            3'd7: begin
-                logic [17:0] emag;
-                emag       = (exp_q == -18'sd1) ? 18'd0 : (exp_q[17] ? (18'd0 - exp_q) : exp_q);
-                sh_q[63:0] <= (st_q == S_SPEC_NORM) ? {emag, 46'd0} : {sh_q[59:0], sh_shl4_in};
-            end
-            default: ;
-        endcase
     end
 
 endmodule

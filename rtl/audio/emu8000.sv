@@ -124,11 +124,11 @@ module emu8000
         if (init_we) init_ram[init_waddr] <= init_wdata;
     end
 
-    // Global EMU8000 registers
+    // Global EMU8000 registers (HWCF1..3 stored in init_ram[137..139]; shadow bit 2 of HWCF3)
     logic [7:0]  ptr_q;          // {reg[2:0], ch[4:0]}
     logic        frame_tog_q;    // Bit 12 (0x1000) of Pointer read
     logic [15:0] wc_q;           // 44.1 kHz sample counter
-    logic [15:0] hwcf1_q, hwcf2_q, hwcf3_q;
+    logic        hwcf3_en_q;
 
     // Sample memory streaming (SMALR/SMARR/SMALW/SMARW + SMLD/SMRD with 1-word prefetch)
     logic [23:0] smalr_q, smarr_q, smalw_q, smarw_q;
@@ -185,12 +185,29 @@ module emu8000
     logic signed [23:0] d_hp_q;
     logic signed [23:0] d_z1_new_q, d_z2_new_q;
     logic signed [23:0] d_vol_s_q;
+    logic [15:0]        d_slew_fc_q;
+    logic [23:0]        d_a_next_q;
 
-    // Single time-shared signed 24x18 DSP multiplier for the 32-voice pipeline (1 DSP)
-    logic signed [23:0] vmul_a;
-    logic signed [17:0] vmul_b;
-    logic signed [41:0] vmul_p;
-    assign vmul_p = vmul_a * vmul_b;
+    // Dedicated low-mux DSP multipliers (uses Cyclone V idle DSPs to eliminate 27:1 mux bloat)
+    logic signed [15:0] fir_a;
+    (* multstyle = "dsp" *) wire signed [31:0] fir_p = fir_a * $signed(lut_q);
+
+    logic signed [7:0]  eg_mul_a;
+    logic signed [7:0]  eg_mul_b;
+    (* multstyle = "dsp" *) wire signed [15:0] eg_mul_p = eg_mul_a * eg_mul_b;
+
+    logic signed [23:0] lpf_a;
+    logic signed [17:0] lpf_b;
+    (* multstyle = "dsp" *) wire signed [41:0] lpf_p = lpf_a * lpf_b;
+
+    logic [7:0]         pan_b;
+    (* multstyle = "dsp" *) wire signed [32:0] pan_p = d_vol_s_q * $signed({1'b0, pan_b});
+
+    logic [14:0]        oct_pow2_w;
+    always_comb begin
+        oct_pow2_w = 15'd1 << d_cpf_q[15:12];
+    end
+    (* multstyle = "dsp" *) wire [30:0] oct_mul_p = lut_q * oct_pow2_w;
 
     // 4-Bus Voice Accumulators in 4x30 M10K + single time-shared 30-bit adder/saturator
     (* ramstyle = "M10K" *) logic signed [29:0] bus_ram [0:3];
@@ -213,16 +230,17 @@ module emu8000
     logic [12:0] fx_cho_lfo_q;
     logic signed [15:0] fx_t1_q, fx_t2_q, fx_t3_q, fx_t4_q, fx_cho_tap_q;
     logic signed [23:0] fx_damp_q;
-    logic signed [23:0] fx_eq_lp_l_q, fx_eq_lp_r_q;
     logic signed [23:0] fx_rev_wr_q, fx_cho_wr_q;
     logic signed [23:0] fx_wet_l_q, fx_wet_r_q;
     logic signed [23:0] pcm_l_q, pcm_r_q;
 
-    // Dedicated signed 24x18 DSP multiplier for the 64-step FX engine (1 DSP)
-    logic signed [23:0] fmul_a;
-    logic signed [17:0] fmul_b;
-    logic signed [41:0] fmul_p;
-    assign fmul_p = fmul_a * fmul_b;
+    // Split FX DSP multipliers: reverb (3:1 mux) + chorus (2:1 mux on B only)
+    logic signed [23:0] fx_rev_a;
+    logic signed [17:0] fx_rev_b;
+    (* multstyle = "dsp" *) wire signed [41:0] fx_rev_p = fx_rev_a * fx_rev_b;
+
+    logic signed [17:0] fx_cho_b;
+    (* multstyle = "dsp" *) wire signed [39:0] fx_cho_p = $signed({{6{fx_cho_tap_q[15]}}, fx_cho_tap_q}) * fx_cho_b;
 
     // Reverb & Chorus parameters (default Hall Reverb + Chorus, tunable via INIT4)
     logic [15:0] fx_rev_fb_q;
@@ -368,16 +386,34 @@ module emu8000
     wire        do_pf      = (slot_idx == 6'd63) || (slot_idx <= 6'd30);
     wire [17:0] d_f_step_w = {2'b00, d_cpf_q[15:0]} + {d_cpf_q[31:16], 2'b00};
 
+    // Single shared slew_1_32 unit (sub 10 = cvcf_lo, sub 11 = cpf_hi, sub 12 = cvcf_hi)
+    wire [15:0] slew_cur_w = (slot_sub == 4'd10) ? d_cvcf_q[15:0]  :
+                             (slot_sub == 4'd11) ? d_cpf_q[31:16]  : d_cvcf_q[31:16];
+    wire [15:0] slew_tgt_w = (slot_sub == 4'd10) ? d_vtft_q[15:0]  :
+                             (slot_sub == 4'd11) ? d_ptrx_q[31:16] : d_vtft_q[31:16];
+    wire [15:0] slew_out_w = slew_1_32(slew_cur_w, slew_tgt_w);
+
+    // Narrow explicit write-data selectors + single shared wrap_emu_addr (DSP at sub 12, prefetch at sub 13..15)
+    logic [3:0]  va_wsel_c;
+    logic [2:0]  vb_wsel_c;
+    wire  [1:0]  wrap_off_w  = (slot_sub == 4'd12) ? d_f_step_w[17:16] :
+                               (slot_sub == 4'd13) ? 2'd1 :
+                               (slot_sub == 4'd14) ? 2'd2 : 2'd3;
+    wire  [23:0] wrap_base_w = (slot_sub == 4'd12) ? d_ccca_q[23:0] : pf_ccca_q[23:0];
+    wire  [23:0] wrap_psst_w = (slot_sub == 4'd12) ? d_psst_q[23:0] : pf_psst_q[23:0];
+    wire  [23:0] wrap_csl_w  = (slot_sub == 4'd12) ? d_csl_q[23:0]  : pf_csl_q[23:0];
+    wire  [23:0] wrap_out_w  = wrap_emu_addr(wrap_base_w + {22'd0, wrap_off_w}, wrap_psst_w, wrap_csl_w);
+
     // M10K & LUT Address/Write Mux
     always_comb begin
         va_raddr   = 9'd0;
         va_waddr   = 9'd0;
         va_we      = 1'b0;
-        va_wdata   = 32'd0;
+        va_wsel_c  = 4'd0;
         vb_raddr   = 8'd0;
         vb_waddr   = 8'd0;
         vb_we      = 1'b0;
-        vb_wdata   = 32'd0;
+        vb_wsel_c  = 3'd0;
         init_raddr = 8'd0;
         init_waddr = 8'd0;
         init_we    = 1'b0;
@@ -385,22 +421,19 @@ module emu8000
         lut_addr   = 10'd0;
 
         if (rst_sweep_q) begin
-            va_we    = 1'b1;
-            va_waddr = rst_idx_q;
-            case (rst_idx_q[3:0])
-                4'd10:        va_wdata = 32'h8000_8080;
-                4'd12:        va_wdata = 32'h8000_8000;
-                4'd13:        va_wdata = 32'hFFFF_E000;
-                default:      va_wdata = 32'd0;
-            endcase
+            va_we     = 1'b1;
+            va_waddr  = rst_idx_q;
+            va_wsel_c = 4'd1;
             if (rst_idx_q < 9'd256) begin
                 vb_we      = 1'b1;
                 vb_waddr   = rst_idx_q[7:0];
-                vb_wdata   = ((rst_idx_q[2:0] == 3'd3) || (rst_idx_q[2:0] == 3'd4)) ? 32'hC000_0000 : 32'd0;
+                vb_wsel_c  = 3'd1;
                 init_we    = 1'b1;
                 init_waddr = rst_idx_q[7:0];
                 init_wdata = (rst_idx_q[7:0] == 8'd130) ? 16'h0083 :
-                             (rst_idx_q[7:0] == 8'd133) ? 16'h8000 : 16'd0;
+                             (rst_idx_q[7:0] == 8'd133) ? 16'h8000 :
+                             (rst_idx_q[7:0] == 8'd137) ? 16'h0059 :
+                             (rst_idx_q[7:0] == 8'd138) ? 16'h0023 : 16'd0;
             end
         end else begin
             if (slot_idx >= 6'd32) begin
@@ -436,47 +469,37 @@ module emu8000
                     4'd8: va_raddr = {dsp_v, 4'd7}; // CSL
                     4'd9: begin
                         if (slot_idx == 6'd63) va_raddr = {5'd0, 4'd8}; // Prefetch v0 CCCA
-                        va_we    = d_active_q;
-                        va_waddr = {dsp_v, 4'd5}; // Write Z1
-                        va_wdata = {d_z1_new_q, 8'd0};
+                        va_we     = d_active_q;
+                        va_waddr  = {dsp_v, 4'd5}; // Write Z1
+                        va_wsel_c = 4'd2;
                     end
                     4'd10: begin
                         if (slot_idx == 6'd63) va_raddr = {5'd0, 4'd6}; // Prefetch v0 PSST
-                        va_we    = d_active_q;
-                        va_waddr = {dsp_v, 4'd4}; // Write Z2
-                        va_wdata = {d_z2_new_q, 8'd0};
+                        va_we     = d_active_q;
+                        va_waddr  = {dsp_v, 4'd4}; // Write Z2
+                        va_wsel_c = 4'd3;
                     end
-                    4'd11, 4'd12: begin
-                        logic [15:0] slew_hi;
-                        slew_hi = slew_1_32((slot_sub == 4'd11) ? d_cpf_q[31:16]  : d_cvcf_q[31:16],
-                                            (slot_sub == 4'd11) ? d_ptrx_q[31:16] : d_vtft_q[31:16]);
-                        if (slot_sub == 4'd11) begin
-                            if (slot_idx == 6'd63) va_raddr = {5'd0, 4'd7}; // Prefetch v0 CSL
-                            va_we    = d_active_q;
-                            va_waddr = {dsp_v, 4'd0}; // Write CPF
-                            va_wdata = {slew_hi, d_f_step_w[15:0]};
-                        end else begin
-                            if (slot_idx == 6'd63) vb_raddr = {5'd0, 3'd2}; // Prefetch v0 Tag
-                            va_we    = d_active_q;
-                            va_waddr = {dsp_v, 4'd2}; // Write CVCF
-                            va_wdata = {slew_hi, slew_1_32(d_cvcf_q[15:0], d_vtft_q[15:0])};
-                        end
+                    4'd11: begin
+                        if (slot_idx == 6'd63) va_raddr = {5'd0, 4'd7}; // Prefetch v0 CSL
+                        va_we     = d_active_q;
+                        va_waddr  = {dsp_v, 4'd0}; // Write CPF
+                        va_wsel_c = 4'd4;
+                    end
+                    4'd12: begin
+                        if (slot_idx == 6'd63) vb_raddr = {5'd0, 3'd2}; // Prefetch v0 Tag
+                        va_we     = d_active_q;
+                        va_waddr  = {dsp_v, 4'd2}; // Write CVCF
+                        va_wsel_c = 4'd5;
                     end
                     4'd13: begin
-                        begin
-                            logic [23:0] a_next;
-                            a_next   = wrap_emu_addr(d_ccca_q[23:0] + {22'd0, d_f_step_w[17:16]},
-                                                     d_psst_q[23:0], d_csl_q[23:0]);
-                            va_we    = d_active_q;
-                            va_waddr = {dsp_v, 4'd8}; // Write CCCA
-                            va_wdata = {d_ccca_q[31:24], a_next};
-                        end
+                        va_we     = d_active_q;
+                        va_waddr  = {dsp_v, 4'd8}; // Write CCCA
+                        va_wsel_c = 4'd6;
                     end
                     default: ;
                 endcase
             end else begin
                 // Slots 0..31: EG/LFO (slots 0..2 sub 3..8), Prefetch (sub 9..12)
-
                 if (slot_idx == 6'd0) begin
                     case (slot_sub)
                         4'd3: begin va_raddr = {eg_v_q, 4'd9};  vb_raddr = {eg_v_q, 3'd3}; end
@@ -490,8 +513,8 @@ module emu8000
                 end else if (slot_idx == 6'd1) begin
                     case (slot_sub)
                         4'd3: va_raddr = {eg_v_q, 4'd15};
-                        4'd7: begin vb_we = 1'b1; vb_waddr = {eg_v_q, 3'd3}; vb_wdata = d_ptrx_q; end
-                        4'd8: begin vb_we = 1'b1; vb_waddr = {eg_v_q, 3'd4}; vb_wdata = d_vtft_q; end
+                        4'd7: begin vb_we = 1'b1; vb_waddr = {eg_v_q, 3'd3}; vb_wsel_c = 3'd2; end
+                        4'd8: begin vb_we = 1'b1; vb_waddr = {eg_v_q, 3'd4}; vb_wsel_c = 3'd3; end
                         default: ;
                     endcase
                 end else if (slot_idx == 6'd2) begin
@@ -500,20 +523,20 @@ module emu8000
                         4'd4: begin
                             logic [8:0] att_idx;
                             logic [7:0] eg2_att;
-                            eg2_att  = 8'hFF - d_ptrx_q[15:8];
-                            att_idx  = {1'b0, d_psst_q[23:16]} + {1'b0, eg2_att};
-                            lut_addr = {2'b10, (att_idx > 9'd255) ? 8'd255 : att_idx[7:0]};
-                            va_raddr = {eg_v_q, 4'd1};
-                            vb_we    = 1'b1;
-                            vb_waddr = {eg_v_q, 3'd5};
-                            vb_wdata = {d_s1_q, d_s0_q};
+                            eg2_att   = 8'hFF - d_ptrx_q[15:8];
+                            att_idx   = {1'b0, d_psst_q[23:16]} + {1'b0, eg2_att};
+                            lut_addr  = {2'b10, (att_idx > 9'd255) ? 8'd255 : att_idx[7:0]};
+                            va_raddr  = {eg_v_q, 4'd1};
+                            vb_we     = 1'b1;
+                            vb_waddr  = {eg_v_q, 3'd5};
+                            vb_wsel_c = 3'd4;
                         end
-                        4'd5: begin vb_we = 1'b1; vb_waddr = {eg_v_q, 3'd6}; vb_wdata = {d_s3_q, d_s2_q}; end
+                        4'd5: begin vb_we = 1'b1; vb_waddr = {eg_v_q, 3'd6}; vb_wsel_c = 3'd5; end
                         4'd6: if (eg_update_targets_q) begin
-                            va_we = 1'b1; va_waddr = {eg_v_q, 4'd3}; va_wdata = d_z2_q;
+                            va_we = 1'b1; va_waddr = {eg_v_q, 4'd3}; va_wsel_c = 4'd7;
                         end
                         4'd7: if (eg_update_targets_q) begin
-                            va_we = 1'b1; va_waddr = {eg_v_q, 4'd1}; va_wdata = d_z1_q;
+                            va_we = 1'b1; va_waddr = {eg_v_q, 4'd1}; va_wsel_c = 4'd8;
                         end
                         default: ;
                     endcase
@@ -532,12 +555,9 @@ module emu8000
 
             // Voice sample-cache writeback (slots 1..32, sub 0..2; writes wb_v_q to vreg_b)
             if (wb_pend_q && (slot_idx <= 6'd32) && (slot_sub <= 4'd2)) begin
-                vb_we = 1'b1;
-                case (slot_sub)
-                    4'd0:    begin vb_waddr = {wb_v_q, 3'd0}; vb_wdata = {wb_s1_q, wb_s0_q}; end
-                    4'd1:    begin vb_waddr = {wb_v_q, 3'd1}; vb_wdata = {wb_s3_q, wb_s2_q}; end
-                    default: begin vb_waddr = {wb_v_q, 3'd2}; vb_wdata = {1'b1, 7'd0, wb_base_q}; end
-                endcase
+                vb_we     = 1'b1;
+                vb_waddr  = {wb_v_q, 1'b0, slot_sub[1:0]};
+                vb_wsel_c = (slot_sub == 4'd0) ? 3'd6 : (slot_sub == 4'd1) ? 3'd7 : 3'd0;
             end
 
             // Host ISA register read/write override in guaranteed free cycles
@@ -546,13 +566,13 @@ module emu8000
                 if (h_is_init_q) init_raddr = h_init_addr_q;
             end else if (h_st_q == H_WR) begin
                 if (h_is_va_q) begin
-                    va_we    = 1'b1;
-                    va_waddr = {h_ch_q, h_va_slot_q};
-                    va_wdata = h_va_hi_q ? {h_wdata_q, va_q[15:0]} : {va_q[31:16], h_wdata_q};
+                    va_we     = 1'b1;
+                    va_waddr  = {h_ch_q, h_va_slot_q};
+                    va_wsel_c = 4'd9;
                     if ((h_va_slot_q == 4'd8) && !h_va_hi_q) begin
-                        vb_we    = 1'b1;
-                        vb_waddr = {h_ch_q, 3'd2};
-                        vb_wdata = 32'd0;
+                        vb_we     = 1'b1;
+                        vb_waddr  = {h_ch_q, 3'd2};
+                        vb_wsel_c = 3'd1;
                     end
                 end
                 if (h_is_init_q) begin
@@ -562,67 +582,80 @@ module emu8000
                 end
             end
         end
+
+        case (va_wsel_c)
+            4'd1: begin
+                case (rst_idx_q[3:0])
+                    4'd10:   va_wdata = 32'h8000_8080;
+                    4'd12:   va_wdata = 32'h8000_8000;
+                    4'd13:   va_wdata = 32'hFFFF_E000;
+                    default: va_wdata = 32'd0;
+                endcase
+            end
+            4'd2:    va_wdata = {d_z1_new_q, 8'd0};
+            4'd3:    va_wdata = {d_z2_new_q, 8'd0};
+            4'd4:    va_wdata = {slew_out_w, d_f_step_w[15:0]};
+            4'd5:    va_wdata = {slew_out_w, d_slew_fc_q};
+            4'd6:    va_wdata = {d_ccca_q[31:24], d_a_next_q};
+            4'd7:    va_wdata = d_z2_q;
+            4'd8:    va_wdata = d_z1_q;
+            4'd9:    va_wdata = h_va_hi_q ? {h_wdata_q, va_q[15:0]} : {va_q[31:16], h_wdata_q};
+            default: va_wdata = 32'd0;
+        endcase
+
+        case (vb_wsel_c)
+            3'd0:    vb_wdata = {1'b1, 7'd0, wb_base_q};
+            3'd1:    vb_wdata = (rst_sweep_q && ((rst_idx_q[2:0] == 3'd3) || (rst_idx_q[2:0] == 3'd4))) ? 32'hC000_0000 : 32'd0;
+            3'd2:    vb_wdata = d_ptrx_q;
+            3'd3:    vb_wdata = d_vtft_q;
+            3'd4:    vb_wdata = {d_s1_q, d_s0_q};
+            3'd5:    vb_wdata = {d_s3_q, d_s2_q};
+            3'd6:    vb_wdata = {wb_s1_q, wb_s0_q};
+            default: vb_wdata = {wb_s3_q, wb_s2_q};
+        endcase
     end
 
-    // Single time-shared Voice DSP multiplier operand mux (reused by EG/LFO on slots 1..2!)
+    // Split low-mux DSP operand muxes
     always_comb begin
-        vmul_a = 24'sd0;
-        vmul_b = 18'sd0;
-        if (slot_idx == 6'd1) begin
-            case (slot_sub)
-                4'd5: begin vmul_a = {{16{d_csl_q[15]}},  d_csl_q[15:8]};   vmul_b = {13'd0, d_vtft_q[15:11]}; end
-                4'd6: begin vmul_a = {{16{d_csl_q[31]}},  d_csl_q[31:24]};  vmul_b = {{13{eg_l1_tri_q[8]}}, eg_l1_tri_q[8:4]}; end
-                4'd7: begin vmul_a = {{16{d_ccca_q[31]}}, d_ccca_q[31:24]}; vmul_b = {{13{eg_l2_tri_q[8]}}, eg_l2_tri_q[8:4]}; end
-                4'd8: begin vmul_a = {{16{d_csl_q[7]}},   d_csl_q[7:0]};    vmul_b = {11'd0, d_vtft_q[15:9]}; end
-                default: ;
-            endcase
-        end else if ((slot_idx == 6'd2) && (slot_sub == 4'd3)) begin
-            vmul_a = {{16{d_csl_q[23]}}, d_csl_q[23:16]};
-            vmul_b = {{12{eg_l1_tri_q[8]}}, eg_l1_tri_q[8:3]};
-        end else if (slot_idx >= 6'd32) begin
-            case (slot_sub)
-                4'd2: begin vmul_a = {{8{d_s0_q[15]}}, d_s0_q}; vmul_b = {{2{lut_q[15]}}, lut_q}; end
-                4'd3: begin vmul_a = {{8{d_s1_q[15]}}, d_s1_q}; vmul_b = {{2{lut_q[15]}}, lut_q}; end
-                4'd4: begin vmul_a = {{8{d_s2_q[15]}}, d_s2_q}; vmul_b = {{2{lut_q[15]}}, lut_q}; end
-                4'd5: begin vmul_a = {{8{d_s3_q[15]}}, d_s3_q}; vmul_b = {{2{lut_q[15]}}, lut_q}; end
-                4'd7: begin
-                    vmul_a = d_z1_q[31:8];
-                    vmul_b = {2'b00, q_damp_lut(va_q[31:28])};
-                end
-                4'd8: begin
-                    vmul_a = d_hp_q;
-                    vmul_b = {2'b00, d_flt_g_q};
-                end
-                4'd9: begin
-                    vmul_a = d_z1_new_q;
-                    vmul_b = {2'b00, d_flt_g_q};
-                end
-                4'd10: begin
-                    vmul_a = d_z2_new_q;
-                    vmul_b = {2'b00, d_cvcf_q[31:16]};
-                end
-                4'd11: begin
-                    vmul_a = d_vol_s_q;
-                    vmul_b = {10'd0, d_psst_q[31:24]};
-                end
-                4'd12: begin
-                    vmul_a = d_vol_s_q;
-                    vmul_b = {10'd0, 8'hFF - d_psst_q[31:24]};
-                end
-                4'd13: begin
-                    vmul_a = d_vol_s_q;
-                    vmul_b = {10'd0, d_ptrx_q[15:8]};
-                end
-                4'd14: begin
-                    vmul_a = d_vol_s_q;
-                    vmul_b = {10'd0, d_csl_q[31:24]};
-                end
-                default: ;
+        // 1. 4-tap FIR DSP (4:1 mux on slot_sub 2..5)
+        case (slot_sub[1:0])
+            2'd2:    fir_a = $signed(d_s0_q);
+            2'd3:    fir_a = $signed(d_s1_q);
+            2'd0:    fir_a = $signed(d_s2_q);
+            default: fir_a = $signed(d_s3_q);
+        endcase
+
+        // 2. EG/LFO 8x8 DSP (5:1 tiny mux on slots 1..2)
+        if (slot_idx == 6'd2) begin
+            eg_mul_a = $signed(d_csl_q[23:16]);
+            eg_mul_b = {{2{eg_l1_tri_q[8]}}, eg_l1_tri_q[8:3]};
+        end else begin
+            case (slot_sub[1:0])
+                2'd1: begin eg_mul_a = $signed(d_csl_q[15:8]);   eg_mul_b = {3'd0, d_vtft_q[15:11]}; end
+                2'd2: begin eg_mul_a = $signed(d_csl_q[31:24]);  eg_mul_b = {{3{eg_l1_tri_q[8]}}, eg_l1_tri_q[8:4]}; end
+                2'd3: begin eg_mul_a = $signed(d_ccca_q[31:24]); eg_mul_b = {{3{eg_l2_tri_q[8]}}, eg_l2_tri_q[8:4]}; end
+                default: begin eg_mul_a = $signed(d_csl_q[7:0]); eg_mul_b = {1'b0, d_vtft_q[15:9]}; end
             endcase
         end
+
+        // 3. LPF & Volume 24x18 DSP (4:1 mux on slot_sub 7..10)
+        case (slot_sub[1:0])
+            2'd3: begin lpf_a = d_z1_q[31:8]; lpf_b = {2'b00, q_damp_lut(va_q[31:28])}; end
+            2'd0: begin lpf_a = d_hp_q;       lpf_b = {2'b00, d_flt_g_q}; end
+            2'd1: begin lpf_a = d_z1_new_q;   lpf_b = {2'b00, d_flt_g_q}; end
+            default: begin lpf_a = d_z2_new_q; lpf_b = {2'b00, d_cvcf_q[31:16]}; end
+        endcase
+
+        // 4. 4-Bus Pan/Send 24x9 DSP (zero mux on A, 4:1 8-bit mux on B)
+        case (slot_sub[1:0])
+            2'd3:    pan_b = d_psst_q[31:24];
+            2'd0:    pan_b = 8'hFF - d_psst_q[31:24];
+            2'd1:    pan_b = d_ptrx_q[15:8];
+            default: pan_b = d_csl_q[31:24];
+        endcase
     end
 
-    // Dedicated 64-step FX DSP multiplier operand mux (slots 34..35) with shared 4-tap sum/diff tree
+    // Split FX DSP operand muxes (Reverb 3:1 + Chorus 2:1 on B only)
     always_comb begin
         logic               neg24, neg34;
         logic signed [17:0] p12, p34;
@@ -637,37 +670,20 @@ module emu8000
         p_all = $signed({{6{p12[17]}}, p12}) +
                 (neg34 ? -$signed({{6{p34[17]}}, p34}) : $signed({{6{p34[17]}}, p34}));
 
-        fmul_a = 24'sd0;
-        fmul_b = 18'sd0;
         if (slot_idx == 6'd34) begin
-            case (slot_sub)
-                4'd0: begin
-                    fmul_a = $signed({p_all[19:2], 6'd0}) - fx_damp_q;
-                    fmul_b = {2'b00, fx_rev_damp_q};
-                end
-                4'd1: begin
-                    fmul_a = fx_damp_q;
-                    fmul_b = {2'b00, fx_rev_fb_q};
-                end
-                default: ;
-            endcase
-        end else if (slot_idx == 6'd35) begin
-            case (slot_sub)
-                4'd0: begin
-                    fmul_a = {{8{fx_cho_tap_q[15]}}, fx_cho_tap_q} <<< 6;
-                    fmul_b = 18'sd11468; // 0.35 chorus feedback
-                end
-                4'd2, 4'd3: begin
-                    fmul_a = p_all <<< 5;
-                    fmul_b = {2'b00, fx_rev_wet_q};
-                end
-                4'd4: begin
-                    fmul_a = {{8{fx_cho_tap_q[15]}}, fx_cho_tap_q} <<< 6;
-                    fmul_b = {2'b00, fx_cho_wet_q};
-                end
-                default: ;
-            endcase
+            if (slot_sub == 4'd0) begin
+                fx_rev_a = $signed({p_all[19:2], 6'd0}) - fx_damp_q;
+                fx_rev_b = {2'b00, fx_rev_damp_q};
+            end else begin
+                fx_rev_a = fx_damp_q;
+                fx_rev_b = {2'b00, fx_rev_fb_q};
+            end
+        end else begin
+            fx_rev_a = p_all <<< 5;
+            fx_rev_b = {2'b00, fx_rev_wet_q};
         end
+
+        fx_cho_b = (slot_sub == 4'd0) ? 18'sd11468 : {2'b00, fx_cho_wet_q};
     end
 
     // FX SDRAM Tank Slot Requests (slots 32..35, 16K x 16b at AUD_EMU_FX_WORD_BASE)
@@ -739,7 +755,7 @@ module emu8000
     assign bus_we_c    = !rst_aud && !rst_sweep_q && (slot_idx >= 6'd32) &&
                          (slot_sub >= 4'd11) && (slot_sub <= 4'd14);
     assign bus_next_c  = ((dsp_v == 5'd0) ? 30'sd0 : bus_q) +
-                         (d_active_q ? {{6{vmul_p[31]}}, vmul_p[31:8]} : 30'sd0);
+                         (d_active_q ? {{6{pan_p[31]}}, pan_p[31:8]} : 30'sd0);
     assign bus_sat_c   = (bus_next_c > 30'sd8388607) ? 24'sd8388607 :
                          (bus_next_c < -30'sd8388608) ? 24'sh800000 : bus_next_c[23:0];
 
@@ -756,9 +772,7 @@ module emu8000
             ptr_q               <= 8'd0;
             frame_tog_q         <= 1'b0;
             wc_q                <= 16'd0;
-            hwcf1_q             <= 16'h0059;
-            hwcf2_q             <= 16'h0023;
-            hwcf3_q             <= 16'h0000;
+            hwcf3_en_q          <= 1'b0;
 
             smalr_q             <= 24'd0;
             smarr_q             <= 24'd0;
@@ -802,8 +816,6 @@ module emu8000
             fx_t4_q             <= 16'sd0;
             fx_cho_tap_q        <= 16'sd0;
             fx_damp_q           <= 24'sd0;
-            fx_eq_lp_l_q        <= 24'sd0;
-            fx_eq_lp_r_q        <= 24'sd0;
             fx_rev_wr_q         <= 24'sd0;
             fx_cho_wr_q         <= 24'sd0;
             fx_wet_l_q          <= 24'sd0;
@@ -922,9 +934,14 @@ module emu8000
                                 end
                                 5'd26: h_st_q <= H_WAIT;
                                 5'd27: h_rdata_q <= wc_q;
-                                5'd29: if (reg_wr) hwcf1_q <= reg_wdata; else h_rdata_q <= hwcf1_q | 16'h0058;
-                                5'd30: if (reg_wr) hwcf2_q <= reg_wdata; else h_rdata_q <= hwcf2_q | 16'h0003;
-                                5'd31: if (reg_wr) hwcf3_q <= reg_wdata; else h_rdata_q <= hwcf3_q;
+                                5'd29, 5'd30, 5'd31: begin
+                                    h_is_init_q   <= 1'b1;
+                                    h_init_addr_q <= {6'b100010, c[1:0]}; // 137=HWCF1, 138=HWCF2, 139=HWCF3
+                                    h_wdata_q     <= (c == 5'd29) ? (reg_wdata | 16'h0058) :
+                                                     (c == 5'd30) ? (reg_wdata | 16'h0003) : reg_wdata;
+                                    if (reg_wr && (c == 5'd31)) hwcf3_en_q <= reg_wdata[2];
+                                    h_st_q        <= H_WAIT;
+                                end
                                 default: h_rdata_q <= 16'd0;
                             endcase
                         end else if (((port_sel == 3'd2) || (port_sel == 3'd3)) && ((r == 3'd2) || (r == 3'd3))) begin
@@ -1017,10 +1034,6 @@ module emu8000
 
             // Prefetch next voice's SDRAM sample cache request (sub 10..15 of slot 63 and 0..30)
             if (!rst_sweep_q && do_pf) begin
-                logic [1:0]  pf_off;
-                logic [23:0] pf_wrap_c;
-                pf_off    = (slot_sub == 4'd13) ? 2'd1 : (slot_sub == 4'd14) ? 2'd2 : 2'd3;
-                pf_wrap_c = wrap_emu_addr(pf_ccca_q[23:0] + {22'd0, pf_off}, pf_psst_q[23:0], pf_csl_q[23:0]);
                 case (slot_sub)
                     4'd10: pf_ccca_q <= va_q;
                     4'd11: pf_psst_q <= va_q;
@@ -1030,10 +1043,10 @@ module emu8000
                         cache_hit  = vb_q[31] && (vb_q[23:0] == pf_ccca_q[23:0]);
                         pf_valid_q <= en_awe && !pf_ccca_q[26] && !cache_hit;
                         pf_a0_q    <= emu_to_sdram(pf_ccca_q[23:0]);
-                        pf_a1_q    <= emu_to_sdram(pf_wrap_c);
+                        pf_a1_q    <= emu_to_sdram(wrap_out_w);
                     end
-                    4'd14: pf_a2_q <= emu_to_sdram(pf_wrap_c);
-                    4'd15: pf_a3_q <= emu_to_sdram(pf_wrap_c);
+                    4'd14: pf_a2_q <= emu_to_sdram(wrap_out_w);
+                    4'd15: pf_a3_q <= emu_to_sdram(wrap_out_w);
                     default: ;
                 endcase
             end
@@ -1079,7 +1092,7 @@ module emu8000
                         (slot_sub == 4'd3) ? d_cvcf_q[15:0] : d_z1_q[15:0],
                         (slot_sub == 4'd3)
                     );
-                    acc_sum = $signed(d_fir_acc_q[17:0]) + $signed(vmul_p[17:0]);
+                    acc_sum = $signed(d_fir_acc_q[17:0]) + {{2{eg_mul_p[15]}}, eg_mul_p};
                     case (slot_sub)
                         4'd3: d_ptrx_q <= eg_step_out;
                         4'd4: begin
@@ -1104,31 +1117,28 @@ module emu8000
                                                        ($signed({1'b0, l2_ph[14:7]})  - 9'sd128);
                             eg_update_targets_q <= !d_cvcf_q[7];
                         end
-                        4'd5: d_fir_acc_q[17:0] <= $signed({2'b00, d_psst_q[15:0]}) + $signed(vmul_p[17:0]);
+                        4'd5: d_fir_acc_q[17:0] <= $signed({2'b00, d_psst_q[15:0]}) + {{2{eg_mul_p[15]}}, eg_mul_p};
                         4'd6: d_fir_acc_q[17:0] <= acc_sum;
                         4'd7: begin
                             if (acc_sum < 18'sd0)          d_cpf_q[15:0] <= 16'd0;
                             else if (acc_sum > 18'sd65535) d_cpf_q[15:0] <= 16'hFFFF;
                             else                           d_cpf_q[15:0] <= acc_sum[15:0];
                         end
-                        4'd8: d_fir_acc_q[17:0] <= $signed({2'b00, d_psst_q[31:24], 8'd0}) + $signed(vmul_p[17:0]);
+                        4'd8: d_fir_acc_q[17:0] <= $signed({2'b00, d_psst_q[31:24], 8'd0}) + {{2{eg_mul_p[15]}}, eg_mul_p};
                         default: ;
                     endcase
                 end else if (slot_idx == 6'd2) begin
                     case (slot_sub)
                         4'd3: begin
                             logic signed [17:0] fm;
-                            fm = $signed(d_fir_acc_q[17:0]) + $signed(vmul_p[17:0]);
+                            fm = $signed(d_fir_acc_q[17:0]) + {{2{eg_mul_p[15]}}, eg_mul_p};
                             if (fm < 18'sd0)          d_z2_q[15:0] <= 16'd0;
                             else if (fm > 18'sd65535) d_z2_q[15:0] <= 16'hFFFF;
                             else                      d_z2_q[15:0] <= fm[15:0];
                         end
                         4'd4: begin
-                            logic [3:0] oct;
-                            oct = d_cpf_q[15:12];
-                            if (oct == 4'hF)      d_z1_q[31:16] <= (lut_q >= 16'h8000) ? 16'hFFFF : (lut_q << 1);
-                            else if (oct == 4'hE) d_z1_q[31:16] <= lut_q;
-                            else                  d_z1_q[31:16] <= lut_q >> (4'hE - oct);
+                            if (d_cpf_q[15:12] == 4'hF) d_z1_q[31:16] <= (lut_q >= 16'h8000) ? 16'hFFFF : (lut_q << 1);
+                            else                        d_z1_q[31:16] <= oct_mul_p[29:14];
                         end
                         4'd5: begin
                             d_z2_q[31:16] <= {lut_q[14:0], 1'b0};
@@ -1146,7 +1156,7 @@ module emu8000
                 logic signed [23:0] z_sat;
 
                 z_base = (slot_sub == 4'd8) ? d_z1_q[31:8] : d_z2_q[31:8];
-                z_tmp  = $signed({z_base[23], z_base}) + $signed({vmul_p[39], vmul_p[38:15]});
+                z_tmp  = $signed({z_base[23], z_base}) + $signed({lpf_p[39], lpf_p[38:15]});
                 z_sat  = (z_tmp > 25'sd8388607)  ? 24'sd8388607 :
                          (z_tmp < -25'sd8388608) ? 24'sh800000  : z_tmp[23:0];
 
@@ -1160,18 +1170,18 @@ module emu8000
                         d_ptrx_q    <= va_q;
                         d_s2_q      <= vb_q[15:0];
                         d_s3_q      <= vb_q[31:16];
-                        d_fir_acc_q <= vmul_p[31:0];
+                        d_fir_acc_q <= fir_p;
                     end
-                    4'd3: begin d_cvcf_q <= va_q; d_fir_acc_q <= d_fir_acc_q + vmul_p[31:0]; end
-                    4'd4: begin d_vtft_q <= va_q; d_fir_acc_q <= d_fir_acc_q + vmul_p[31:0]; end
+                    4'd3: begin d_cvcf_q <= va_q; d_fir_acc_q <= d_fir_acc_q + fir_p; end
+                    4'd4: begin d_vtft_q <= va_q; d_fir_acc_q <= d_fir_acc_q + fir_p; end
                     4'd5: begin
                         logic signed [31:0] fsum;
                         d_z2_q <= va_q;
-                        fsum   = d_fir_acc_q + vmul_p[31:0];
-                        if ((dsp_v == 5'd30) && hwcf3_q[2] && (d_cvcf_q[31:16] != 16'd0) && (d_cpf_q[31:16] == 16'd0)) begin
+                        fsum   = d_fir_acc_q + fir_p;
+                        if ((dsp_v == 5'd30) && hwcf3_en_q && (d_cvcf_q[31:16] != 16'd0) && (d_cpf_q[31:16] == 16'd0)) begin
                             d_fir_out_q      <= {{2{opl3_l[15]}}, opl3_l, 6'd0};
                             ch30_31_active_q <= 1'b1;
-                        end else if ((dsp_v == 5'd31) && hwcf3_q[2] && (d_cvcf_q[31:16] != 16'd0) && (d_cpf_q[31:16] == 16'd0)) begin
+                        end else if ((dsp_v == 5'd31) && hwcf3_en_q && (d_cvcf_q[31:16] != 16'd0) && (d_cpf_q[31:16] == 16'd0)) begin
                             d_fir_out_q      <= {{2{opl3_r[15]}}, opl3_r, 6'd0};
                             ch30_31_active_q <= 1'b1;
                         end else begin
@@ -1188,7 +1198,7 @@ module emu8000
                         d_ccca_q   <= va_q;
                         d_active_q <= en_awe && !va_q[26] &&
                                       ((d_cvcf_q[31:16] != 16'd0) || (d_vtft_q[31:16] != 16'd0));
-                        damp_z1     = vmul_p[37:14];
+                        damp_z1     = lpf_p[37:14];
                         hp_tmp      = $signed({{2{d_fir_out_q[23]}}, d_fir_out_q}) -
                                       $signed({{2{d_z2_q[31]}}, d_z2_q[31:8]}) -
                                       $signed({{2{damp_z1[23]}}, damp_z1});
@@ -1204,9 +1214,15 @@ module emu8000
                         d_csl_q     <= va_q;
                         d_z2_new_q  <= z_sat;
                     end
-                    4'd10: d_vol_s_q <= d_active_q ? vmul_p[39:16] : 24'sd0;
+                    4'd10: begin
+                        d_vol_s_q   <= d_active_q ? lpf_p[39:16] : 24'sd0;
+                        d_slew_fc_q <= slew_out_w;
+                    end
                     4'd11: if (dsp_v == 5'd31) fx_in_dry_l_q <= bus_sat_c;
-                    4'd12: if (dsp_v == 5'd31) fx_in_dry_r_q <= bus_sat_c;
+                    4'd12: begin
+                        d_a_next_q <= wrap_out_w;
+                        if (dsp_v == 5'd31) fx_in_dry_r_q <= bus_sat_c;
+                    end
                     4'd13: if (dsp_v == 5'd31) fx_in_rev_q   <= bus_sat_c;
                     4'd14: if (dsp_v == 5'd31) fx_in_cho_q   <= bus_sat_c;
                     default: ;
@@ -1228,10 +1244,10 @@ module emu8000
 
             if (!rst_sweep_q && (slot_idx == 6'd34)) begin
                 if (slot_sub == 4'd0) begin
-                    fx_damp_q <= fx_damp_q + fmul_p[38:15];
+                    fx_damp_q <= fx_damp_q + fx_rev_p[38:15];
                 end else if (slot_sub == 4'd1) begin
                     logic signed [24:0] rwr;
-                    rwr = $signed({fx_in_rev_q[23], fx_in_rev_q}) + $signed({fmul_p[39], fmul_p[38:15]});
+                    rwr = $signed({fx_in_rev_q[23], fx_in_rev_q}) + $signed({fx_rev_p[39], fx_rev_p[38:15]});
                     if (rwr > 25'sd8388607)       fx_rev_wr_q <= 24'sd8388607;
                     else if (rwr < -25'sd8388608) fx_rev_wr_q <= 24'sh800000;
                     else                          fx_rev_wr_q <= rwr[23:0];
@@ -1242,17 +1258,17 @@ module emu8000
                 case (slot_sub)
                     4'd0: begin
                         logic signed [24:0] cwr;
-                        cwr = $signed({fx_in_cho_q[23], fx_in_cho_q}) + $signed({fmul_p[39], fmul_p[38:15]});
+                        cwr = $signed({fx_in_cho_q[23], fx_in_cho_q}) + $signed({fx_cho_p[33], fx_cho_p[32:9]});
                         if (cwr > 25'sd8388607)       fx_cho_wr_q <= 24'sd8388607;
                         else if (cwr < -25'sd8388608) fx_cho_wr_q <= 24'sh800000;
                         else                          fx_cho_wr_q <= cwr[23:0];
                     end
-                    4'd2: fx_wet_l_q <= fmul_p[38:15];
-                    4'd3: fx_wet_r_q <= fmul_p[38:15];
+                    4'd2: fx_wet_l_q <= fx_rev_p[38:15];
+                    4'd3: fx_wet_r_q <= fx_rev_p[38:15];
                     4'd4: begin
                         logic signed [25:0] sum_l, sum_r;
                         logic signed [23:0] cho_wet;
-                        cho_wet = fmul_p[38:15];
+                        cho_wet = fx_cho_p[32:9];
                         sum_l   = $signed({{2{fx_in_dry_l_q[23]}}, fx_in_dry_l_q}) +
                                   $signed({{2{fx_wet_l_q[23]}},    fx_wet_l_q}) +
                                   $signed({{2{cho_wet[23]}},       cho_wet});
@@ -1260,10 +1276,7 @@ module emu8000
                                   $signed({{2{fx_wet_r_q[23]}},    fx_wet_r_q}) -
                                   $signed({{2{cho_wet[23]}},       cho_wet});
 
-                        fx_eq_lp_l_q <= fx_eq_lp_l_q + ((sum_l[23:0] - fx_eq_lp_l_q) >>> 5);
-                        fx_eq_lp_r_q <= fx_eq_lp_r_q + ((sum_r[23:0] - fx_eq_lp_r_q) >>> 5);
-
-                        if (!en_awe || !hwcf3_q[2]) begin
+                        if (!en_awe || !hwcf3_en_q) begin
                             pcm_l_q <= 24'sd0;
                             pcm_r_q <= 24'sd0;
                         end else begin
@@ -1284,7 +1297,7 @@ module emu8000
 
     assign reg_ready             = (h_st_q == H_DONE);
     assign reg_rdata             = h_rdata_q;
-    assign fm_passthrough_active = en_awe && hwcf3_q[2] && ch30_31_active_q;
+    assign fm_passthrough_active = en_awe && hwcf3_en_q && ch30_31_active_q;
 
     assign v_sdram_valid         = pf_valid_q;
     assign v_sdram_addr0         = pf_a0_q;

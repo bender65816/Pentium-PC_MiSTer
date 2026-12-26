@@ -3,15 +3,17 @@
 //
 // P55C EX-stage 32/16/8-bit Integer ALU:
 //   - 1-cycle fast cone: single shared 33-bit adder/subtractor, bitwise logic,
-//     MOV/PASS, MOVZX/MOVSX, BSWAP, SETcc.
-//   - 2-cycle pipelined cone (s1_latch -> Cycle 2): 66-bit funnel shifter/rotator
-//     split into Cycle-1 coarse byte shift + Cycle-2 fine 0..7 bit shift,
+//     33-bit barrel shifts (SHL/SHR/SAR), MOV/PASS, MOVZX/MOVSX, BSWAP, SETcc.
+//   - 2-cycle pipelined cone (s1_latch -> Cycle 2): 66-bit funnel rotator/double-shifter
+//     (ROL/ROR/RCL/RCR/SHLD/SHRD) split into Cycle-1 coarse + Cycle-2 fine shift,
 //     BT/BTS/BTR/BTC, 2-level tree BSF/BSR, and BCD (DAA/DAS/AAA/AAS).
 // Reference: Intel Pentium Processor Family Developer's Manual (243192 Vol. 3).
 
 module p55c_alu
     import cpu_p55c_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
     input  logic        s1_latch,
@@ -22,6 +24,9 @@ module p55c_alu
     input  logic        is_inc_dec_i,
     input  logic        is_neg_i,
     input  logic        is_logic_i,
+    input  logic        is_shift_i,
+    input  logic        is_shl_i,
+    input  logic        is_sar_i,
     input  logic [1:0]  logic_sel_i,
     input  logic [31:0] a,
     input  logic [31:0] b,
@@ -115,10 +120,19 @@ module p55c_alu
     // =========================================================================
     wire        cf_in     = flags_in[FL_CF];
     wire        is_sub_op = is_sub_i;
+    wire        rhs_use_b = !is_inc_dec_i && !is_neg_i;
     wire [31:0] add_lhs   = is_neg_i ? 32'd0 : am;
     wire [31:0] add_rhs   = is_inc_dec_i ? 32'd1 :
                             is_neg_i     ? am : bm;
-    wire [31:0] rhs_eff   = is_sub_op ? (~add_rhs & wmask) : add_rhs;
+    // Compute rhs_eff in a single LUT6 per bit directly from {a, b, wmask, is_inc_dec, is_neg, is_sub}
+    // instead of serial bm -> add_rhs -> rhs_eff layers ahead of the 33-bit carry chain.
+    logic [31:0] rhs_eff;
+    always_comb begin
+        rhs_eff[0] = (is_inc_dec_i ? 1'b1 : (is_neg_i ? a[0] : b[0])) ^ is_sub_op;
+        for (int i = 1; i < 32; i = i + 1) begin
+            rhs_eff[i] = wmask[i] & ((rhs_use_b ? b[i] : (is_neg_i ? a[i] : 1'b0)) ^ is_sub_op);
+        end
+    end
     wire        add_cin   = (op == ALU_ADC) ? cf_in :
                             (op == ALU_SBB) ? ~cf_in : is_sub_op;
     wire [32:0] sum33     = {1'b0, add_lhs} + {1'b0, rhs_eff} + {32'd0, add_cin};
@@ -128,17 +142,91 @@ module p55c_alu
     wire        raw_cout  = (sz == OSZ_8) ? sum33[8] : (sz == OSZ_16) ? sum33[16] : sum33[32];
     wire        add_cf    = is_sub_op ? ~raw_cout : raw_cout;
     wire        add_af    = is_sub_op ? ~sum5[4]  : sum5[4];
-    wire [31:0] r_logic = (logic_sel_i == 2'd0) ? (am & bm) :
-                          (logic_sel_i == 2'd1) ? (am | bm) : (am ^ bm);
+    wire [31:0] r_logic  = (logic_sel_i == 2'd0) ? (am & bm) :
+                           (logic_sel_i == 2'd1) ? (am | bm) : (am ^ bm);
+    wire        sh_msb_a = (sz == OSZ_8) ? a[7] : (sz == OSZ_16) ? a[15] : a[31];
+    wire        sh_sfill = is_sar_i && sh_msb_a;
+
+    // Dedicated radix-4 2-LUT6-stage left and zero-filled right barrel shifters (SAR sign-fill mask
+    // is applied after shr_z33 so sh_msb_a never fans out ahead of the barrel-shift stages),
+    // plus parallel surviving-bit mask shift_zf (decoupling ZF/UZF from the barrel shifter).
+    logic [32:0] shl_s1, shl_s2, shl33;
+    logic [32:0] shr_s1, shr_s2, shr_z33;
+    logic [31:0] sh_zf_mask, sar_fill_mask;
+    always_comb begin
+        logic [32:0] shl_s0, shr_s0;
+        logic [5:0]  shl_max_idx;
+        logic        shl_keep_i;
+        shl_s0 = {1'b0, a};
+        case (sh_cnt_i[4:3])
+            2'd0:    shl_s1 = shl_s0;
+            2'd1:    shl_s1 = {shl_s0[24:0], 8'd0};
+            2'd2:    shl_s1 = {shl_s0[16:0], 16'd0};
+            default: shl_s1 = {shl_s0[8:0],  24'd0};
+        endcase
+        case (sh_cnt_i[2:1])
+            2'd0:    shl_s2 = shl_s1;
+            2'd1:    shl_s2 = {shl_s1[30:0], 2'd0};
+            2'd2:    shl_s2 = {shl_s1[28:0], 4'd0};
+            default: shl_s2 = {shl_s1[26:0], 6'd0};
+        endcase
+        shl33 = sh_cnt_i[0] ? {shl_s2[31:0], 1'b0} : shl_s2;
+
+        shr_s0 = {a, 1'b0};
+        case (sh_cnt_i[4:3])
+            2'd0:    shr_s1 = shr_s0;
+            2'd1:    shr_s1 = {8'd0,  shr_s0[32:8]};
+            2'd2:    shr_s1 = {16'd0, shr_s0[32:16]};
+            default: shr_s1 = {24'd0, shr_s0[32:24]};
+        endcase
+        case (sh_cnt_i[2:1])
+            2'd0:    shr_s2 = shr_s1;
+            2'd1:    shr_s2 = {2'd0, shr_s1[32:2]};
+            2'd2:    shr_s2 = {4'd0, shr_s1[32:4]};
+            default: shr_s2 = {6'd0, shr_s1[32:6]};
+        endcase
+        shr_z33 = sh_cnt_i[0] ? {1'b0, shr_s2[32:1]} : shr_s2;
+
+        shl_max_idx = (sz == OSZ_8) ? 6'd7 : (sz == OSZ_16) ? 6'd15 : 6'd31;
+        for (int i = 0; i < 32; i = i + 1) begin
+            shl_keep_i       = ({1'b0, 5'(i)} + {1'b0, sh_cnt_i}) <= shl_max_idx;
+            sar_fill_mask[i] = wmask[i] && !shl_keep_i;
+            sh_zf_mask[i]    = is_shl_i ? shl_keep_i : ((5'(i) >= sh_cnt_i) && wmask[i]);
+        end
+    end
+
+    // Fuse 1-bit shift + SAR fill + wmask into 1 LUT per direction, then fold is_shift_i /
+    // is_shl_i directly into the final fast_res LUT (-2 LUT levels on mem_rdata -> dst_val).
+    logic [31:0] shl_m_c, shr_m_c;
+    always_comb begin
+        for (int i = 0; i < 32; i = i + 1) begin
+            logic shl_bit, shr_bit;
+            shl_bit    = sh_cnt_i[0] ? ((i == 0)  ? 1'b0 : shl_s2[i-1]) : shl_s2[i];
+            shr_bit    = sh_cnt_i[0] ? ((i == 31) ? 1'b0 : shr_s2[i+2]) : shr_s2[i+1];
+            shl_m_c[i] = wmask[i] & shl_bit;
+            shr_m_c[i] = wmask[i] & ((sh_sfill && sar_fill_mask[i]) | shr_bit);
+        end
+    end
+    wire        shr_cf_c        = shr_z33[0] ||
+                                  (sh_sfill && (((sz == OSZ_8)  && (sh_cnt_i > 5'd8)) ||
+                                                ((sz == OSZ_16) && (sh_cnt_i > 5'd16))));
+    wire [31:0] r_shift         = is_shl_i ? shl_m_c : shr_m_c;
     (* keep = 1 *) wire add_zf_lo8  = (sum33[7:0]   == 8'd0);
     (* keep = 1 *) wire add_zf_mid8 = (sum33[15:8]  == 8'd0);
     (* keep = 1 *) wire add_zf_h0   = (sum33[20:16] == 5'd0);
     (* keep = 1 *) wire add_zf_h1   = (sum33[26:21] == 6'd0);
     (* keep = 1 *) wire add_zf_h2   = (sum33[31:27] == 5'd0);
-    (* keep = 1 *) wire logic_zf  = (r_logic == 32'd0);
+    (* keep = 1 *) wire logic_zf    = (r_logic == 32'd0);
+    (* keep = 1 *) wire shift_zf    = !sh_sfill && ((a & sh_zf_mask) == 32'd0);
     wire        add_zf_lo16 = (sz == OSZ_8) ? add_zf_lo8 : (add_zf_lo8 && add_zf_mid8);
     wire        add_zf_all  = add_zf_lo16 && ((sz != OSZ_32) || (add_zf_h0 && add_zf_h1 && add_zf_h2));
-    wire [31:0] r_zsp       = is_logic_i ? r_logic : (sum33[31:0] & wmask);
+    wire [31:0] r_zsp       = is_shift_i ? r_shift : (is_logic_i ? r_logic : (sum33[31:0] & wmask));
+    wire        add_pf_c    = parity8(sum33[7:0]);
+    wire        logic_pf_c  = parity8(r_logic[7:0]);
+    wire        shl_pf_c    = parity8(shl_m_c[7:0]);
+    wire        shr_pf_c    = parity8(shr_m_c[7:0]);
+    wire        fast_pf_c   = is_shift_i ? (is_shl_i ? shl_pf_c : shr_pf_c) :
+                              (is_logic_i ? logic_pf_c : add_pf_c);
 
     always_comb begin
         logic [31:0] r, fl;
@@ -187,14 +275,32 @@ module p55c_alu
             ALU_MOVSX8:  r = {{24{b[7]}}, b[7:0]};
             ALU_MOVSX16: r = {{16{b[15]}}, b[15:0]};
             ALU_SETCC:   r = {31'd0, eval_cc(cc, flags_in)};
+
+            ALU_SHL: begin
+                if (sh_cnt_i != 5'd0) begin
+                    msb_r   = (sz == OSZ_8) ? r_shift[7] : (sz == OSZ_16) ? r_shift[15] : r_shift[31];
+                    cf      = (sz == OSZ_8) ? shl33[8] : (sz == OSZ_16) ? shl33[16] : shl33[32];
+                    of      = msb_r ^ cf;
+                    upd_zsp = 1'b1;
+                end
+            end
+
+            ALU_SHR, ALU_SAR: begin
+                if (sh_cnt_i != 5'd0) begin
+                    cf      = shr_cf_c;
+                    of      = is_sar_i ? 1'b0 : sh_msb_a;
+                    upd_zsp = 1'b1;
+                end
+            end
+
             default:     r = a;
         endcase
 
-        zf_r = is_logic_i ? logic_zf : add_zf_all;
+        zf_r = is_shift_i ? shift_zf : (is_logic_i ? logic_zf : add_zf_all);
         if (upd_zsp) begin
             zf = zf_r;
             sf = (sz == OSZ_8) ? r_zsp[7] : (sz == OSZ_16) ? r_zsp[15] : r_zsp[31];
-            pf = parity8(r_zsp[7:0]);
+            pf = DOS_ULTIMATE ? fast_pf_c : parity8(r_zsp[7:0]);
         end
 
         fl[FL_CF]  = cf;
@@ -204,7 +310,9 @@ module p55c_alu
         fl[FL_SF]  = sf;
         fl[FL_OF]  = of;
 
-        fast_res   = r;
+        // When sh_cnt_i == 0, shl_m_c == shr_m_c == am already; 5-input final LUT fuses
+        // {is_shift_i, is_shl_i, shl_m_c, shr_m_c, r} in 1 LUT after barrel stage 2.
+        fast_res   = is_shift_i ? (is_shl_i ? shl_m_c : shr_m_c) : r;
         fast_flags = fl;
         fast_uzf   = zf_r;
     end
@@ -217,32 +325,15 @@ module p55c_alu
 
     always_comb begin
         logic [4:0]  cnt5;
-        logic        msb_a;
         logic [65:0] fun_in;
         logic [79:0] fun_pad;
         logic [5:0]  fun_amt;
 
         cnt5    = sh_cnt_i;
-        msb_a   = (sz == OSZ_8) ? am[7] : (sz == OSZ_16) ? am[15] : am[31];
         fun_in  = 66'd0;
         fun_amt = 6'd0;
 
         case (op)
-            ALU_SHL: begin
-                fun_in  = {2'b00, am, 32'd0};
-                fun_amt = 6'd32 - {1'b0, cnt5};
-            end
-            ALU_SHR: begin
-                fun_in  = {33'd0, am, 1'b0};
-                fun_amt = {1'b0, cnt5};
-            end
-            ALU_SAR: begin
-                logic [31:0] s_in;
-                s_in    = (sz == OSZ_8)  ? {{24{am[7]}}, am[7:0]} :
-                          (sz == OSZ_16) ? {{16{am[15]}}, am[15:0]} : am;
-                fun_in  = {{33{msb_a}}, s_in, 1'b0};
-                fun_amt = {1'b0, cnt5};
-            end
             ALU_ROL: begin
                 case (sz)
                     OSZ_8:   begin fun_in = {50'd0, am[7:0], am[7:0]};   fun_amt = 6'd8  - {3'd0, cnt5[2:0]}; end
@@ -352,6 +443,8 @@ module p55c_alu
         logic [7:0]  al0, al1;
         logic [15:0] ax16;
         logic        c0, c1, a1;
+        logic        bt_rep, is_das, szf_r;
+        logic [31:0] sh_r;
 
         r        = s1_am_q;
         fl       = s1_fl_q;
@@ -368,6 +461,8 @@ module p55c_alu
         c0       = 1'b0;
         c1       = 1'b0;
         a1       = 1'b0;
+        bt_rep   = 1'b0;
+        is_das   = 1'b0;
 
         msb_a    = (sz == OSZ_8) ? s1_am_q[7] : (sz == OSZ_16) ? s1_am_q[15] : s1_am_q[31];
         msb_r    = 1'b0;
@@ -377,31 +472,6 @@ module p55c_alu
         bit_val  = |(s1_am_q & bit_mask);
 
         case (op)
-            ALU_SHL: begin
-                if (s1_cnt_nz_q) begin
-                    r       = fun_out[31:0] & wmask;
-                    msb_r   = (sz == OSZ_8) ? r[7] : (sz == OSZ_16) ? r[15] : r[31];
-                    cf      = (sz == OSZ_8) ? fun_out[8] : (sz == OSZ_16) ? fun_out[16] : fun_out[32];
-                    of      = msb_r ^ cf;
-                    upd_zsp = 1'b1;
-                end
-            end
-            ALU_SHR: begin
-                if (s1_cnt_nz_q) begin
-                    r       = fun_out[32:1] & wmask;
-                    cf      = fun_out[0];
-                    of      = msb_a;
-                    upd_zsp = 1'b1;
-                end
-            end
-            ALU_SAR: begin
-                if (s1_cnt_nz_q) begin
-                    r       = fun_out[32:1] & wmask;
-                    cf      = fun_out[0];
-                    of      = 1'b0;
-                    upd_zsp = 1'b1;
-                end
-            end
             ALU_ROL: begin
                 if (s1_cnt_nz_q) begin
                     r     = fun_out[31:0] & wmask;
@@ -452,10 +522,15 @@ module p55c_alu
                 end
             end
 
-            ALU_BT:  begin r = s1_am_q; cf = bit_val; end
-            ALU_BTS: begin r = s1_am_q | bit_mask;  cf = bit_val; end
-            ALU_BTR: begin r = s1_am_q & ~bit_mask; cf = bit_val; end
-            ALU_BTC: begin r = s1_am_q ^ bit_mask;  cf = bit_val; end
+            ALU_BT, ALU_BTS, ALU_BTR, ALU_BTC: begin
+                cf     = bit_val;
+                bt_rep = (op == ALU_BTS) ? 1'b1 :
+                         (op == ALU_BTR) ? 1'b0 :
+                         (op == ALU_BTC) ? ~bit_val : bit_val;
+                for (int i = 0; i < 32; i = i + 1) begin
+                    r[i] = (bit_idx == 5'(i)) ? bt_rep : s1_am_q[i];
+                end
+            end
 
             ALU_BSF: begin
                 if (s1_bm_q == 32'd0) begin
@@ -483,46 +558,21 @@ module p55c_alu
                 end
             end
 
-            ALU_DAA: begin
-                al0 = s1_am_q[7:0];
-                c0  = s1_fl_q[FL_CF];
+            ALU_DAA, ALU_DAS: begin
+                is_das = (op == ALU_DAS);
+                al0    = s1_am_q[7:0];
+                c0     = s1_fl_q[FL_CF];
                 if ((al0[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
-                    {c1, al1} = {1'b0, al0} + 9'h006;
-                    c1 = c0 | c1;
-                    a1 = 1'b1;
+                    {c1, al1} = is_das ? ({1'b0, al0} - 9'h006) : ({1'b0, al0} + 9'h006);
+                    c1        = is_das ? (c0 | c1) : 1'b0;
+                    a1        = 1'b1;
                 end else begin
                     al1 = al0;
-                    c1  = c0;
+                    c1  = is_das ? c0 : 1'b0;
                     a1  = 1'b0;
                 end
                 if ((al0 > 8'h99) || c0) begin
-                    al1 = al1 + 8'h60;
-                    c1  = 1'b1;
-                end else begin
-                    c1  = 1'b0;
-                end
-                r  = {s1_a_hi_q, al1};
-                cf = c1;
-                af = a1;
-                zf = (al1 == 8'd0);
-                sf = al1[7];
-                pf = parity8(al1);
-            end
-
-            ALU_DAS: begin
-                al0 = s1_am_q[7:0];
-                c0  = s1_fl_q[FL_CF];
-                if ((al0[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
-                    {c1, al1} = {1'b0, al0} - 9'h006;
-                    c1 = c0 | c1;
-                    a1 = 1'b1;
-                end else begin
-                    al1 = al0;
-                    c1  = c0;
-                    a1  = 1'b0;
-                end
-                if ((al0 > 8'h99) || c0) begin
-                    al1 = al1 - 8'h60;
+                    al1 = al1 + (is_das ? 8'hA0 : 8'h60);
                     c1  = 1'b1;
                 end
                 r  = {s1_a_hi_q, al1};
@@ -533,10 +583,10 @@ module p55c_alu
                 pf = parity8(al1);
             end
 
-            ALU_AAA: begin
+            ALU_AAA, ALU_AAS: begin
                 ax16 = {s1_a_hi_q[7:0], s1_am_q[7:0]};
                 if ((ax16[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
-                    ax16 = ax16 + 16'h0106;
+                    ax16 = (op == ALU_AAS) ? (ax16 - 16'h0106) : (ax16 + 16'h0106);
                     af   = 1'b1;
                     cf   = 1'b1;
                 end else begin
@@ -546,45 +596,27 @@ module p55c_alu
                 r = {s1_a_hi_q[23:8], ax16[15:8], 4'd0, ax16[3:0]};
             end
 
-            ALU_AAS: begin
-                ax16 = {s1_a_hi_q[7:0], s1_am_q[7:0]};
-                if ((ax16[3:0] > 4'd9) || s1_fl_q[FL_AF]) begin
-                    ax16       = ax16 - 16'd6;
-                    ax16[15:8] = ax16[15:8] - 8'd1;
-                    af         = 1'b1;
-                    cf         = 1'b1;
-                end else begin
-                    af         = 1'b0;
-                    cf         = 1'b0;
-                end
-                r = {s1_a_hi_q[23:8], ax16[15:8], 4'd0, ax16[3:0]};
-            end
-
             default: r = s1_am_q;
         endcase
 
-        begin
-            logic        szf_r;
-            logic [31:0] sh_r;
-            sh_r  = ((op == ALU_SHL || op == ALU_SHLD) ? fun_out[31:0] : fun_out[32:1]) & wmask;
-            szf_r = (sh_r == 32'd0);
-            if (upd_zsp) begin
-                zf = szf_r;
-                sf = (sz == OSZ_8) ? sh_r[7] : (sz == OSZ_16) ? sh_r[15] : sh_r[31];
-                pf = parity8(sh_r[7:0]);
-            end
-
-            fl[FL_CF]  = cf;
-            fl[FL_PF]  = pf;
-            fl[FL_AF]  = af;
-            fl[FL_ZF]  = zf;
-            fl[FL_SF]  = sf;
-            fl[FL_OF]  = of;
-
-            slow_res   = r;
-            slow_flags = fl;
-            slow_uzf   = szf_r;
+        sh_r  = ((op == ALU_SHLD) ? fun_out[31:0] : fun_out[32:1]) & wmask;
+        szf_r = (sh_r == 32'd0);
+        if (upd_zsp) begin
+            zf = szf_r;
+            sf = (sz == OSZ_8) ? sh_r[7] : (sz == OSZ_16) ? sh_r[15] : sh_r[31];
+            pf = parity8(sh_r[7:0]);
         end
+
+        fl[FL_CF]  = cf;
+        fl[FL_PF]  = pf;
+        fl[FL_AF]  = af;
+        fl[FL_ZF]  = zf;
+        fl[FL_SF]  = sf;
+        fl[FL_OF]  = of;
+
+        slow_res   = r;
+        slow_flags = fl;
+        slow_uzf   = szf_r;
     end
 
 endmodule

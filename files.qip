@@ -6,6 +6,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/ddr3_map_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/p55c_fpu_mmx_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/host_bus_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/pci_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/et6000_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/isa_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/aud_sdram_pkg.sv
 
@@ -60,6 +61,15 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_vga_dac.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_scanout.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_storm.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/mga2064w_top.sv
+
+# Track ET6K: Tseng Labs ET6000 PCI, 135 MHz CLKDAC, ACL 2D & 12-M10K MDRAM SDRAM controller
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_00_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_bios_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_vga_dac.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_scanout.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_acl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_mdram_ctrl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/et6000_top.sv
 
 # Track P1F: AWE32 + GUS GF1 audio subsystem & GPIO SDRAM controller
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/audio/aud_sdram_ctrl.sv

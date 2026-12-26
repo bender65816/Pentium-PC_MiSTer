@@ -7,7 +7,9 @@
 // IRQ5, DMA1/DMA5, 0x388, 0x620/0xA20/0xE20) so legacy DOS software runs
 // immediately without CTCM.
 
-module sb16_awe_pnp (
+module sb16_awe_pnp #(
+    parameter bit ENABLE_EMU8000 = 1'b1
+) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
     input  logic        rst,
@@ -39,19 +41,21 @@ module sb16_awe_pnp (
     output logic [15:0] emu_base2
 );
 
-    // 72-bit PnP Serial Identifier: CTL0044 (0x0E, 0x8C, 0x00, 0x44), serial 0x00000001, LFSR csum 0x2C
+    // 72-bit PnP Serial Identifier:
+    //   ENABLE_EMU8000=1: CTL0044 (0x0E, 0x8C, 0x00, 0x44), serial 0x00000001, LFSR csum 0x2C
+    //   ENABLE_EMU8000=0: CTL0028 (0x0E, 0x8C, 0x00, 0x28), serial 0x00000001, LFSR csum 0xE6
     localparam logic [71:0] SERIAL_ID = {
-        8'h2C,       // LFSR checksum over low 64 bits (seed 0x6A)
-        32'h00000001,// Serial number
-        8'h44,       // Product ID low  ('0044')
-        8'h00,       // Product ID high
-        8'h8C,       // Vendor ID low   ('CTL')
-        8'h0E        // Vendor ID high
+        ENABLE_EMU8000 ? 8'h2C : 8'hE6, // LFSR checksum over low 64 bits (seed 0x6A)
+        32'h00000001,                   // Serial number
+        ENABLE_EMU8000 ? 8'h44 : 8'h28, // Product ID low ('0044' AWE32 / '0028' SB16)
+        8'h00,                          // Product ID high
+        8'h8C,                          // Vendor ID low  ('CTL')
+        8'h0E                           // Vendor ID high
     };
 
     // Resource Data (0x04) starts at byte 9, immediately past the 9-byte Serial Identifier
     localparam logic [6:0] RES_START_IDX = 7'd9;
-    localparam logic [6:0] RES_END_IDX   = 7'd118;
+    localparam logic [6:0] RES_END_IDX   = ENABLE_EMU8000 ? 7'd118 : 7'd88;
 
     typedef enum logic [1:0] {
         PNP_WAIT_KEY  = 2'd0,
@@ -125,6 +129,14 @@ module sb16_awe_pnp (
         res_rom_mem[111]= 8'h0E; res_rom_mem[112]= 8'h80; res_rom_mem[113]= 8'h0E;
         res_rom_mem[114]= 8'h20; res_rom_mem[115]= 8'h04; res_rom_mem[116]= 8'h79;
         res_rom_mem[117]= 8'hCE;
+        if (!ENABLE_EMU8000) begin
+            res_rom_mem[3]  = 8'h28; res_rom_mem[8]  = 8'hE6;
+            res_rom_mem[18] = "1";   res_rom_mem[19] = "6";   res_rom_mem[20] = " ";
+            res_rom_mem[21] = "P";   res_rom_mem[22] = "n";   res_rom_mem[23] = "P";
+            res_rom_mem[24] = " ";   res_rom_mem[25] = " ";   res_rom_mem[26] = " ";
+            res_rom_mem[86] = 8'h79; res_rom_mem[87] = 8'h79;
+            for (int i = 88; i < 128; i = i + 1) res_rom_mem[i] = 8'hFF;
+        end
     end
 
     logic is_pnp_addr_wr, is_pnp_data_wr, is_pnp_rd, pnp_drive_rd;
@@ -292,7 +304,7 @@ module sb16_awe_pnp (
             ldn_q       <= 3'd0;
             ldn0_act_q  <= 1'b1;
             ldn1_act_q  <= 1'b0;
-            ldn2_act_q  <= 1'b1;
+            ldn2_act_q  <= ENABLE_EMU8000;
             sb_base_q   <= 16'h0220;
             mpu_base_q  <= 16'h0330;
             opl_base_q  <= 16'h0388;
@@ -312,7 +324,7 @@ module sb16_awe_pnp (
                     case (ldn_q)
                         3'd0: ldn0_act_q <= wdata[0];
                         3'd1: ldn1_act_q <= wdata[0];
-                        3'd2: ldn2_act_q <= wdata[0];
+                        3'd2: if (ENABLE_EMU8000) ldn2_act_q <= wdata[0];
                         default: ;
                     endcase
                 end
@@ -358,7 +370,7 @@ module sb16_awe_pnp (
     end
 
     assign ldn0_active   = en_awe && ldn0_act_q;
-    assign ldn2_active   = en_awe && ldn2_act_q;
+    assign ldn2_active   = ENABLE_EMU8000 && en_awe && ldn2_act_q;
     assign sb_base       = sb_base_q;
     assign mpu_base      = mpu_base_q;
     assign opl_base      = opl_base_q;

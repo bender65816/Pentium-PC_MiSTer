@@ -8,7 +8,9 @@
 
 module fpu_regfile
     import fpu_00_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
     input  logic        fninit_we,
@@ -17,6 +19,8 @@ module fpu_regfile
     input  logic [2:0]  rd_b_phys,
     output logic [79:0] rd_a_data,
     output logic [79:0] rd_b_data,
+    output fp_class_e   rd_a_cls,
+    output logic        rd_a_ge_16447,
     output logic        rd_a_empty,
     output logic        rd_b_empty,
     output logic [7:0]  st_empty,
@@ -61,9 +65,10 @@ module fpu_regfile
     (* ramstyle = "MLAB, no_rw_check" *) logic [79:0] mem_env_a [0:7];
     (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] mem_env_b [0:7];
 
-    logic        wr_pend_q, wr_pend_tag_we_q, wr_tag_s2_we_q;
-    logic [2:0]  wr_pend_addr_q, wr_tag_s2_addr_q;
-    logic [79:0] wr_pend_data_q;
+    (* maxfan = 16 *) logic wr_pend_q;
+    logic        wr_pend_tag_we_q, wr_tag_s2_we_q;
+    (* maxfan = 16 *) logic [2:0] wr_pend_addr_q;
+    logic [2:0]  wr_tag_s2_addr_q;
     logic [1:0]  pend_tag_s2_q;
 
     logic [1:0]  phys_tag_q   [0:7];
@@ -71,23 +76,40 @@ module fpu_regfile
     logic [2:0]  rename_q     [0:7];
     logic [2:0]  st_phys_q    [0:7];
 
-    logic [1:0] pend_tag;
+    logic [79:0] wr_pend_data_w;
+    logic [1:0]  pend_tag;
     always_comb begin
-        if (wr_pend_data_q[78:64] == 15'd0)
-            pend_tag = (wr_pend_data_q[63:0] == 64'd0) ? TAG_ZERO : TAG_SPECIAL;
-        else if ((wr_pend_data_q[78:64] != 15'h7FFF) && wr_pend_data_q[63])
+        if (wr_pend_data_w[78:64] == 15'd0)
+            pend_tag = (wr_pend_data_w[63:0] == 64'd0) ? TAG_ZERO : TAG_SPECIAL;
+        else if ((wr_pend_data_w[78:64] != 15'h7FFF) && wr_pend_data_w[63])
             pend_tag = TAG_VALID;
         else
             pend_tag = TAG_SPECIAL;
     end
 
+    generate
+        if (!DOS_ULTIMATE) begin : gen_pend_std
+            (* altera_attribute = "-name ALLOW_SYNCH_CTRL_USAGE OFF" *) logic [79:0] wr_pend_data_q;
+            always_ff @(posedge clk_cpu) begin
+                if (data_we) wr_pend_data_q <= wr_indef ? FP80_QNAN_IND : wr_data;
+            end
+            assign wr_pend_data_w = wr_pend_data_q;
+        end else begin : gen_pend_ult
+            logic [79:0] wr_pend_data_q;
+            always_ff @(posedge clk_cpu) begin
+                if (data_we) wr_pend_data_q <= wr_indef ? FP80_QNAN_IND : wr_data;
+            end
+            assign wr_pend_data_w = wr_pend_data_q;
+        end
+    endgenerate
+
     // Reset-free MLAB write & deferred data/tag registers
     always_ff @(posedge clk_cpu) begin
         if (wr_pend_q) begin
-            mem_a[wr_pend_addr_q]     <= wr_pend_data_q;
-            mem_b[wr_pend_addr_q]     <= wr_pend_data_q;
-            mem_env_a[wr_pend_addr_q] <= wr_pend_data_q;
-            mem_env_b[wr_pend_addr_q] <= wr_pend_data_q[15:0];
+            mem_a[wr_pend_addr_q]     <= wr_pend_data_w;
+            mem_b[wr_pend_addr_q]     <= wr_pend_data_w;
+            mem_env_a[wr_pend_addr_q] <= wr_pend_data_w;
+            mem_env_b[wr_pend_addr_q] <= wr_pend_data_w[15:0];
         end
         if (wr_pend_tag_we_q) begin
             pend_tag_s2_q    <= pend_tag;
@@ -95,7 +117,6 @@ module fpu_regfile
         end
         if (data_we) begin
             wr_pend_addr_q <= data_phys;
-            wr_pend_data_q <= wr_indef ? FP80_QNAN_IND : wr_data;
         end
     end
 
@@ -171,13 +192,21 @@ module fpu_regfile
         end
     end
 
-    logic [1:0] phys_tag_eff [0:7];
+    (* keep = 1, maxfan = 20 *) logic byp_a_c, byp_b_c;
+    logic [79:0] mem_a_rd_c, mem_b_rd_c;
+    logic [1:0]  phys_tag_eff [0:7];
     always_comb begin
         for (int i = 0; i < 8; i = i + 1) begin
             phys_tag_eff[i] = (wr_tag_s2_we_q && (wr_tag_s2_addr_q == i[2:0])) ? pend_tag_s2_q : phys_tag_q[i];
         end
-        rd_a_data     = (wr_pend_q && (wr_pend_addr_q == rd_a_phys)) ? wr_pend_data_q : mem_a[rd_a_phys];
-        rd_b_data     = (wr_pend_q && (wr_pend_addr_q == rd_b_phys)) ? wr_pend_data_q : mem_b[rd_b_phys];
+        mem_a_rd_c    = mem_a[rd_a_phys];
+        mem_b_rd_c    = mem_b[rd_b_phys];
+        byp_a_c       = wr_pend_q && (wr_pend_addr_q == rd_a_phys);
+        byp_b_c       = wr_pend_q && (wr_pend_addr_q == rd_b_phys);
+        rd_a_data     = byp_a_c ? wr_pend_data_w : mem_a_rd_c;
+        rd_b_data     = byp_b_c ? wr_pend_data_w : mem_b_rd_c;
+        rd_a_cls      = byp_a_c ? fp80_classify(wr_pend_data_w) : fp80_classify(mem_a_rd_c);
+        rd_a_ge_16447 = byp_a_c ? (wr_pend_data_w[78:64] >= 15'd16447) : (mem_a_rd_c[78:64] >= 15'd16447);
         env_rd_a_data = mem_env_a[env_rd_a_phys];
         env_rd_b_lo16 = mem_env_b[env_rd_b_phys];
         rd_a_empty    = phys_empty_q[rd_a_phys];

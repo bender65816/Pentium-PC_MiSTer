@@ -4,15 +4,22 @@
 `timescale 1ns/10ps
 `endif
 
-module pll_sys (
+module pll_sys #(
+    parameter OUT_FREQ_STR = "80.000000 MHz",
+    parameter VCO_FREQ_STR = "800.0 MHz",
+    parameter integer M_HI = 8,
+    parameter integer M_LO = 8,
+    parameter M_ODD_STR    = "false"
+) (
     input  wire        refclk,
     input  wire        rst,
     input  wire [63:0] reconfig_to_pll,
     output wire [63:0] reconfig_from_pll,
-    output wire        outclk_0, // clk_cpu: 80.0 MHz default (runtime 75/80/90/100 MHz via pll_cfg)
+    output wire        outclk_0, // clk_cpu: 80..100 MHz default (runtime 80..120 MHz via pll_cfg)
     output wire        locked
 );
 `ifdef VERILATOR
+    wire _unused_ok          = &{1'b0, OUT_FREQ_STR[0], VCO_FREQ_STR[0], M_HI, M_LO, M_ODD_STR[0]};
     assign outclk_0          = refclk;
     assign locked            = ~rst;
     assign reconfig_from_pll = 64'd0;
@@ -22,7 +29,7 @@ module pll_sys (
         .reference_clock_frequency("50.0 MHz"),
         .operation_mode("direct"),
         .number_of_clocks(1),
-        .output_clock_frequency0("80.000000 MHz"),
+        .output_clock_frequency0(OUT_FREQ_STR),
         .phase_shift0("0 ps"),
         .duty_cycle0(50),
         .output_clock_frequency1("0 MHz"),
@@ -78,13 +85,13 @@ module pll_sys (
         .duty_cycle17(50),
         .pll_type("Cyclone V"),
         .pll_subtype("Reconfigurable"),
-        .m_cnt_hi_div(8),
-        .m_cnt_lo_div(8),
+        .m_cnt_hi_div(M_HI),
+        .m_cnt_lo_div(M_LO),
         .n_cnt_hi_div(256),
         .n_cnt_lo_div(256),
         .m_cnt_bypass_en("false"),
         .n_cnt_bypass_en("true"),
-        .m_cnt_odd_div_duty_en("false"),
+        .m_cnt_odd_div_duty_en(M_ODD_STR),
         .n_cnt_odd_div_duty_en("false"),
         .c_cnt_hi_div0(5),
         .c_cnt_lo_div0(5),
@@ -215,7 +222,7 @@ module pll_sys (
         .pll_vco_div(1),
         .pll_cp_current(20),
         .pll_bwctrl(4000),
-        .pll_output_clk_frequency("800.0 MHz"),
+        .pll_output_clk_frequency(VCO_FREQ_STR),
         .mimic_fbclk_type("gclk"),
         .pll_fbclk_mux_1("glb"),
         .pll_fbclk_mux_2("m_cnt"),

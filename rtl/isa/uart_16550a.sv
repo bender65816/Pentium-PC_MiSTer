@@ -6,11 +6,13 @@
 // Reference: PC16550D Datasheet and Winbond W83977TF Datasheet.
 
 module uart_16550a #(
-    parameter bit USE_EXT_SPEED = 1'b1
+    parameter bit USE_EXT_SPEED = 1'b1,
+    parameter bit USE_MLAB      = 1'b0
 ) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
-    input  logic [1:0]  cfg_cpu_freq,
+    input  logic [2:0]  cfg_cpu_freq,
+    input  logic        cfg_pci_div3,
     input  logic        std_18432_tick,
     input  logic        rst,
     input  logic        io_sel,
@@ -57,11 +59,22 @@ module uart_16550a #(
     logic [15:0] dl_cnt_q;
 
     always_comb begin
-        case (cfg_cpu_freq)
-            2'd0: ext_dds_mod = 23'd5000000; // 40.00 MHz / 8
-            2'd1: ext_dds_mod = 23'd4687500; // 37.50 MHz / 8
-            2'd2: ext_dds_mod = 23'd3750000; // 30.00 MHz / 8
-            2'd3: ext_dds_mod = 23'd4166667; // 33.33 MHz / 8
+        case ({cfg_pci_div3, cfg_cpu_freq})
+            4'b0_000: ext_dds_mod = 23'd5000000; // 40.00 MHz (80/2) / 8
+            4'b1_000: ext_dds_mod = 23'd3333333; // 26.67 MHz (80/3) / 8
+            4'b0_001: ext_dds_mod = 23'd5312500; // 42.50 MHz (85/2) / 8
+            4'b1_001: ext_dds_mod = 23'd3541667; // 28.33 MHz (85/3) / 8
+            4'b0_010,
+            4'b1_010: ext_dds_mod = 23'd3750000; // 30.00 MHz (90/3) / 8
+            4'b0_100,
+            4'b1_100: ext_dds_mod = 23'd4583333; // 36.67 MHz (110/3) / 8
+            4'b0_101,
+            4'b1_101: ext_dds_mod = 23'd5000000; // 40.00 MHz (120/3) / 8
+            4'b0_110,
+            4'b1_110: ext_dds_mod = 23'd3958333; // 31.67 MHz (95/3) / 8
+            4'b0_111,
+            4'b1_111: ext_dds_mod = 23'd4375000; // 35.00 MHz (105/3) / 8
+            default:  ext_dds_mod = 23'd4166667; // 33.33 MHz (100/3) / 8
         endcase
     end
 
@@ -145,7 +158,7 @@ module uart_16550a #(
     wire         tx_pop_ev  = (tx_st_q == TX_IDLE) && !tx_empty;
     wire         tx_push_ev = thr_wr_ev && (!tx_full || !fcr_en_q);
 
-    sio_fifo_m10k #(.WIDTH(8)) u_tx_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_tx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (fcr_clr_tx),
@@ -199,7 +212,7 @@ module uart_16550a #(
     wire        rx_push_ev     = rx_stop_sample;
     wire [10:0] rx_push_word   = {rx_bi_cur, rx_fe_cur, rx_pe_q, rx_masked_data};
 
-    sio_fifo_m10k #(.WIDTH(11)) u_rx_fifo (
+    sio_fifo_m10k #(.WIDTH(11), .USE_MLAB(USE_MLAB)) u_rx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (fcr_clr_rx),

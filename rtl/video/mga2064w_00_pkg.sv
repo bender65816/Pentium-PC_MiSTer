@@ -74,9 +74,15 @@ package mga2064w_00_pkg;
         logic        dot8_mode;        // SR01[0] (1 = 8px/char, 0 = 9px/char)
         logic        line_gfx_en;      // AR10[2]
         logic        blink_en;         // AR10[3]
-        logic        double_scan;      // CR09[7] or VGA 200-line doubling
+        logic        double_scan;      // CR09[7] scan doubling
         logic        double_horiz;     // VGA 320px horizontal pixel doubling
         logic [4:0]  char_max_scan;    // CR09[4:0]
+        logic [8:0]  h_chars;          // CR01 + 1 (1..256 VGA character cells per line)
+        logic [4:0]  preset_row_scan;  // CR08[4:0]
+        logic [1:0]  byte_pan;         // CR08[6:5]
+        logic [3:0]  pel_pan;          // AR13[3:0]
+        logic        ppm_en;           // AR10[5] (zero byte/pel pan after Line Compare)
+        logic [1:0]  vga_wrap_mode;    // 00=20b MGA, 01=15b 256KB planar, 11=13b 64KB Chain-4/Text
         logic [11:0] h_total;          // Pixels per scanline (1..4095)
         logic [11:0] h_disp;           // Active pixels per scanline
         logic [11:0] h_sync_start;

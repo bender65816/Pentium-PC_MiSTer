@@ -1,0 +1,228 @@
+# --------------------------------------------------------------------------
+#
+# MiSTer Pentium-PC_ET6000 (P55C DOS_ULTIMATE / 430TX / PIIX4 / Tseng ET6000 / SB16+OPL3)
+#
+# WARNING: Do not add files to project in Quartus IDE!
+# Add RTL files manually to files.qip.
+#
+# --------------------------------------------------------------------------
+
+set_global_assignment -name TOP_LEVEL_ENTITY sys_top
+set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top
+set_global_assignment -name PARTITION_FITTER_PRESERVATION_LEVEL PLACEMENT_AND_ROUTING -section_id Top
+set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
+
+set_global_assignment -name LAST_QUARTUS_VERSION "17.0.2 Lite Edition"
+
+set_global_assignment -name GENERATE_RBF_FILE ON
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
+set_global_assignment -name SAVE_DISK_SPACE OFF
+set_global_assignment -name SMART_RECOMPILE OFF
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP "-40"
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
+set_global_assignment -name POWER_PRESET_COOLING_SOLUTION "23 MM HEAT SINK WITH 200 LFPM AIRFLOW"
+set_global_assignment -name POWER_BOARD_THERMAL_MODEL "NONE (CONSERVATIVE)"
+set_global_assignment -name TIMEQUEST_MULTICORNER_ANALYSIS ON
+set_global_assignment -name TIMEQUEST_DO_REPORT_TIMING ON
+set_global_assignment -name OPTIMIZE_HOLD_TIMING "ALL PATHS"
+set_global_assignment -name OPTIMIZE_MULTI_CORNER_TIMING ON
+set_global_assignment -name OPTIMIZE_POWER_DURING_FITTING OFF
+set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS
+set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+set_global_assignment -name OPTIMIZATION_MODE BALANCED
+set_global_assignment -name ALLOW_POWER_UP_DONT_CARE ON
+set_global_assignment -name QII_AUTO_PACKED_REGISTERS AUTO
+set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION AUTO
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF
+set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
+set_global_assignment -name MUX_RESTRUCTURE ON
+set_global_assignment -name REMOVE_REDUNDANT_LOGIC_CELLS ON
+set_global_assignment -name AUTO_DELAY_CHAINS_FOR_HIGH_FANOUT_INPUT_PINS ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA OFF
+set_global_assignment -name SYNTH_TIMING_DRIVEN_SYNTHESIS ON
+set_global_assignment -name ADV_NETLIST_OPT_SYNTH_WYSIWYG_REMAP ON
+set_global_assignment -name SYNTH_GATED_CLOCK_CONVERSION ON
+set_global_assignment -name PRE_MAPPING_RESYNTHESIS OFF
+set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON
+set_global_assignment -name ECO_OPTIMIZE_TIMING ON
+set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION AUTOMATICALLY
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0
+set_global_assignment -name ALLOW_ANY_RAM_SIZE_FOR_RECOGNITION OFF
+set_global_assignment -name AUTO_RESOURCE_SHARING ON
+set_global_assignment -name DSP_BLOCK_BALANCING "DSP BLOCKS"
+set_global_assignment -name SEED 9
+
+set_global_assignment -name VERILOG_MACRO "PENTIUM_VIDEO_ET6000=1"
+set_global_assignment -name VERILOG_MACRO "PENTIUM_ET6K_DEF_MHZ=80"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ADAPTIVE=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ALSA=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_YC=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_SMALL_VBUF=1"
+
+source sys/sys.tcl
+source sys/sys_analog.tcl
+source files.qip
+
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu"
+
+# P55C Integer Core (DOS_ULTIMATE=1: AREA top + SPEED critical hubs/decode/L1D/TLB/sys_exec)
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|*"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|*"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_alu:u_alu"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_decode:u_decode"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_l1d:u_l1d"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_l1d:u_l1d"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_tlb_ptw:u_tlb_ptw"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_muldiv:u_muldiv"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_muldiv:u_muldiv"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_muldiv:u_muldiv"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_muldiv:u_muldiv"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_muldiv:u_muldiv"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_sys_exec:u_sys_exec"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_sys_exec:u_sys_exec"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core|p55c_sys_exec:u_sys_exec"
+
+# 5-DSP x87 FPU & MMX (DOS_ULTIMATE=1: AREA + sharing/packing for congestion relief, SPEED regfile)
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|*"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|*"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_regfile:u_regfile"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_regfile:u_regfile"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_regfile:u_regfile"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_regfile:u_regfile"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_divsqrt:u_divsqrt"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_divsqrt:u_divsqrt"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_divsqrt:u_divsqrt"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_divsqrt:u_divsqrt"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_trans:u_trans"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_trans:u_trans|*"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_trans:u_trans"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_trans:u_trans|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_trans:u_trans"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_trans:u_trans"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|fpu_mul64:u_mul64"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx|mmx_alu:u_mmx"
+
+# 256 KB L2 Cache & 430TX/PIIX4 Chipset (direct L2->DDR3 + 1-cyc Host->ET6000 fastpath)
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache|*"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache|*"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache|*"
+
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|*"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|*"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_ide_bm:u_ide"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_ide_bm:u_ide"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_pic_pit:u_pic_pit"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_pic_pit:u_pic_pit"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_rtc_spd:u_rtc_spd"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_rtc_spd:u_rtc_spd"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_dma_8237:u_dma8237"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_dma_8237:u_dma8237"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_acpi_smb:u_acpi_smb"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|piix4_acpi_smb:u_acpi_smb"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|chipset_bios_flash:u_flash"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|chipset_430tx_piix4:u_chipset|chipset_bios_flash:u_flash"
+
+# Tseng Labs ET6000 PCI + 120 MHz 12-M10K MDRAM GPIO SDRAM Controller
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|*"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|*"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_bios_rom:u_bios_rom"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_bios_rom:u_bios_rom"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_acl:u_acl"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_acl:u_acl"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_acl:u_acl"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_vga_dac:u_vga_dac"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_vga_dac:u_vga_dac"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_vga_dac:u_vga_dac"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_scanout:u_scanout"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_scanout:u_scanout"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_scanout:u_scanout"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_scanout:u_scanout"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_scanout:u_scanout"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_mdram_ctrl:gen_et6000.u_et6000_mdram"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_mdram_ctrl:gen_et6000.u_et6000_mdram"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_mdram_ctrl:gen_et6000.u_et6000_mdram"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_mdram_ctrl:gen_et6000.u_et6000_mdram"
+
+# I/O & SB16+OPL3 Audio Subsystems
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio|*"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio|*"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio|*"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|superio_w83977tf:u_superio|*"
+
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio|*"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio|*"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio|*"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"
+set_instance_assignment -name MUX_RESTRUCTURE ON -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|pentium_pc_top:u_pentium_pc|audio_subsys:u_audio|*"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON -to "emu:emu|cpu_pll_reconfig:u_cpu_pll_reconfig"
+
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|audio_out_resampler:u_audio_out_resampler"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA" -to "emu:emu|audio_out_resampler:u_audio_out_resampler"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|audio_out_resampler:u_audio_out_resampler"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|audio_out_resampler:u_audio_out_resampler"
+
+# Clock spine & audio/video datapath settings (zero hps_io / pll_cfg overrides)
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "audio_out:audio_out"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "audio_out:audio_out|*"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "audio_out:audio_out"
+set_instance_assignment -name MUX_RESTRUCTURE AUTO -to "audio_out:audio_out|*"
+set_instance_assignment -name GLOBAL_SIGNAL "REGIONAL CLOCK" -to "pll_hdmi:pll_hdmi|pll_hdmi_0002:pll_hdmi_inst|altera_pll:altera_pll_i|altera_cyclonev_pll:cyclonev_pll|divclk[0]"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|pll_sys:pll_sys_inst|altera_pll:altera_pll_i|altera_cyclonev_pll:cyclonev_pll|divclk[0]"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|pll_aud:pll_aud_inst|altera_pll:gen_aud_only.altera_pll_i|outclk_wire[0]"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|pll_vram:pll_vram_inst|altera_pll:gen_with_vga.altera_pll_i|outclk_wire[0]"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|pll_vram:pll_vram_inst|altera_pll:gen_with_vga.altera_pll_i|outclk_wire[2]"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|pll_vram:pll_vram_inst|altera_pll:gen_with_vga.altera_pll_i|outclk_wire[3]"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "ascal:ascal"
+set_instance_assignment -name DSP_BLOCK_BALANCING "DSP BLOCKS" -to "ascal:ascal"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "ascal:ascal"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "vga_out:vga_scaler_out"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "osd:hdmi_osd"
+set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "osd:hdmi_osd"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "osd:hdmi_osd"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "osd:hdmi_osd"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "osd:hdmi_osd"
+set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

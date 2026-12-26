@@ -4,10 +4,13 @@
 // IEEE-1284 LPT1 (SPP/PS2/EPP/ECP 16B M10K FIFO) + Covox/Disney Sound Source 8-bit DAC (LDN 1).
 // Reference: Winbond W83977TF Datasheet and Microsoft ECP ISA Specification v1.06.
 
-module lpt_ieee1284 (
+module lpt_ieee1284 #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_cpu,
     input  logic               pci_ce,
-    input  logic [1:0]         cfg_cpu_freq,
+    input  logic [2:0]         cfg_cpu_freq,
+    input  logic               cfg_pci_div3,
     input  logic               rst,
     input  logic               io_sel_base,   // base + 0..7 (default 0x378..0x37F)
     input  logic               io_sel_ecp,    // base + 0x400..0x402 (default 0x778..0x77A)
@@ -47,11 +50,22 @@ module lpt_ieee1284 (
     logic        dss_active_q;
 
     always_comb begin
-        case (cfg_cpu_freq)
-            2'd0: dss_tick_max = 13'd5713; // 40.00 MHz / 7000 Hz - 1
-            2'd1: dss_tick_max = 13'd5356; // 37.50 MHz / 7000 Hz - 1
-            2'd2: dss_tick_max = 13'd4285; // 30.00 MHz / 7000 Hz - 1
-            2'd3: dss_tick_max = 13'd4761; // 33.33 MHz / 7000 Hz - 1
+        case ({cfg_pci_div3, cfg_cpu_freq})
+            4'b0_000: dss_tick_max = 13'd5713; // 40.00 MHz (80/2) / 7000 Hz - 1
+            4'b1_000: dss_tick_max = 13'd3809; // 26.67 MHz (80/3) / 7000 Hz - 1
+            4'b0_001: dss_tick_max = 13'd6070; // 42.50 MHz (85/2) / 7000 Hz - 1
+            4'b1_001: dss_tick_max = 13'd4047; // 28.33 MHz (85/3) / 7000 Hz - 1
+            4'b0_010,
+            4'b1_010: dss_tick_max = 13'd4285; // 30.00 MHz (90/3) / 7000 Hz - 1
+            4'b0_100,
+            4'b1_100: dss_tick_max = 13'd5237; // 36.67 MHz (110/3) / 7000 Hz - 1
+            4'b0_101,
+            4'b1_101: dss_tick_max = 13'd5713; // 40.00 MHz (120/3) / 7000 Hz - 1
+            4'b0_110,
+            4'b1_110: dss_tick_max = 13'd4523; // 31.67 MHz (95/3) / 7000 Hz - 1
+            4'b0_111,
+            4'b1_111: dss_tick_max = 13'd4999; // 35.00 MHz (105/3) / 7000 Hz - 1
+            default:  dss_tick_max = 13'd4761; // 33.33 MHz (100/3) / 7000 Hz - 1
         endcase
     end
 
@@ -79,7 +93,7 @@ module lpt_ieee1284 (
                          ((ecr_mode == 3'b110) || ((ecr_mode == 3'b011) && ctrl_q[5]));
     wire ecp_pop_ev    = (ecp_pop_io || dma_rd_ev) && !ecp_empty;
 
-    sio_fifo_m10k #(.WIDTH(8)) u_ecp_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_ecp_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (ecr_rst_fifo),
@@ -102,7 +116,7 @@ module lpt_ieee1284 (
     wire dss_tick_ev = pci_ce && (dss_div_q == dss_tick_max);
     wire dss_pop_ev  = dss_tick_ev && !dss_empty;
 
-    sio_fifo_m10k #(.WIDTH(8)) u_dss_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_dss_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (1'b0),

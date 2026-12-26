@@ -8,14 +8,16 @@
 //            SFF-8038i Rev 1.0, ATA/ATAPI-4 (NCITS 317-1998).
 
 module chipset_430tx_piix4
-    import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*;
-(
+    import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*, et6000_pkg::*;
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic             clk_cpu,
     input  logic             pci_ce,
     input  logic             rst,
     input  logic             por_rst,
     input  logic             fdd0_present,
-    input  logic [1:0]       cfg_cpu_freq,
+    input  logic [2:0]       cfg_cpu_freq,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,   // 0=256MB, 1=128MB, 2=64MB, 3=32MB, 4=16MB
     input  logic [64:0]      hps_rtc,
@@ -42,7 +44,10 @@ module chipset_430tx_piix4
     input  logic             kbc_rc_pulse,
     output logic             pc_spkr_out,
     output logic             acpi_soft_off,
-    output logic [7:0]       port80_post
+    output logic [7:0]       port80_post,
+    input  et6k_fast_cfg_t   et6k_fast_cfg,
+    output vram_fast_req_t   vram_fast_req,
+    input  vram_fast_rsp_t   vram_fast_rsp
 );
 
     // -------------------------------------------------------------------------
@@ -238,7 +243,9 @@ module chipset_430tx_piix4
         .ddr_rsp     (flash_ddr_rsp)
     );
 
-    piix4_pic_pit u_pic_pit (
+    piix4_pic_pit #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_pic_pit (
         .clk_cpu     (clk_cpu),
         .rst         (rst),
         .cfg_cpu_freq(cfg_cpu_freq),
@@ -408,10 +415,12 @@ module chipset_430tx_piix4
         H_PCI_WAIT    = 4'd6,
         H_ISA_WAIT    = 4'd7,
         H_IO_INT      = 4'd8,
-        H_RSP_ONE     = 4'd9,
-        H_BUS_RD_DONE = 4'd10,
-        H_IO_DEC      = 4'd11,
-        H_MEM_DEC     = 4'd12
+        H_RSP_ONE      = 4'd9,
+        H_BUS_RD_DONE  = 4'd10,
+        H_IO_DEC       = 4'd11,
+        H_MEM_DEC      = 4'd12,
+        H_VRAM_FAST_RD = 4'd13,
+        H_VRAM_FAST_DAT= 4'd14
     } host_fsm_e;
 
     host_fsm_e   h_fsm_q;
@@ -659,15 +668,17 @@ module chipset_430tx_piix4
     assign int_io_any_claim = pic_claim | dma8237_claim | rtc_claim | acpi_claim | ide_claim | sel_io_f0;
 
     always_comb begin
+        logic [7:0] int_io_rbyte;
         int_io_ready   = (io_dma_hit_q ? dma8237_ready : 1'b1) &&
                          (io_rtc_hit_q ? rtc_ready     : 1'b1) &&
                          (io_ide_hit_q ? ide_ready     : 1'b1);
-        int_io_rdata32 = (io_pic_hit_q  ? {4{pic_rdata}}     : 32'd0) |
-                         (io_dma_hit_q  ? {4{dma8237_rdata}} : 32'd0) |
-                         (io_rtc_hit_q  ? {4{rtc_rdata}}     : 32'd0) |
-                         (io_acpi_hit_q ? acpi_rdata         : 32'd0) |
-                         (io_ide_hit_q  ? ide_rdata          : 32'd0) |
-                         (io_f0_hit_q   ? 32'hFFFF_FFFF      : 32'd0);
+        int_io_rbyte   = (io_pic_hit_q ? pic_rdata     : 8'd0) |
+                         (io_dma_hit_q ? dma8237_rdata : 8'd0) |
+                         (io_rtc_hit_q ? rtc_rdata     : 8'd0) |
+                         (io_f0_hit_q  ? 8'hFF         : 8'd0);
+        int_io_rdata32 = {4{int_io_rbyte}} |
+                         (io_acpi_hit_q ? acpi_rdata : 32'd0) |
+                         (io_ide_hit_q  ? ide_rdata  : 32'd0);
     end
 
     assign flash_req_valid  = (h_fsm_q == H_FLASH_REQ);
@@ -844,16 +855,62 @@ module chipset_430tx_piix4
 
     assign isa_req = isa_req_q;
 
+    // Direct 64-bit host-bus -> ET6000 VRAM fastpath (2-entry registered skid pipe + burst4 read)
+    logic        vf_wr_valid_q, vf_wr_skid_v_q;
+    logic [21:3] vf_wr_qw_q, vf_wr_skid_qw_q, vf_rd_qw_q;
+    logic [63:0] vf_wr_wdata_q, vf_wr_skid_wdata_q;
+    logic [7:0]  vf_wr_be_q, vf_wr_skid_be_q;
+
+    wire host_smram_a0000_open = smram_q[3] && ((smram_q[6] && !smram_q[4]) ||
+                                 (!host_req.smiact_n && (host_req.is_code || !smram_q[5])));
+    wire fast_bar0_hit  = DOS_ULTIMATE && (host_req.addr[31:28] != 4'h0) &&
+                          et6k_bar0_lfb_hit(et6k_fast_cfg, host_req.addr);
+    wire fast_a0000_hit = DOS_ULTIMATE &&
+                          et6k_a0000_fast_hit(et6k_fast_cfg, host_req.addr, host_smram_a0000_open);
+    wire fast_vram_hit  = DOS_ULTIMATE && !cfg_sweep_q && host_req.valid &&
+                          !host_req.is_special && !host_req.is_io && (fast_bar0_hit || fast_a0000_hit);
+    wire [21:3] fast_qw_c = fast_a0000_hit
+                          ? {(host_req.we ? et6k_fast_cfg.wr_bank : et6k_fast_cfg.rd_bank), host_req.addr[15:3]}
+                          : host_req.addr[21:3];
+
+    always_comb begin
+        vram_fast_req = VRAM_FAST_REQ_IDLE;
+        if (DOS_ULTIMATE) begin
+            if (vf_wr_valid_q) begin
+                vram_fast_req.valid   = 1'b1;
+                vram_fast_req.we      = 1'b1;
+                vram_fast_req.qw_addr = vf_wr_qw_q;
+                vram_fast_req.wdata   = vf_wr_wdata_q;
+                vram_fast_req.be      = vf_wr_be_q;
+            end else if (h_fsm_q == H_VRAM_FAST_RD) begin
+                vram_fast_req.valid   = 1'b1;
+                vram_fast_req.we      = 1'b0;
+                vram_fast_req.qw_addr = {vf_rd_qw_q[21:5], h_burst4_q ? (vf_rd_qw_q[4:3] ^ h_beat_q) : vf_rd_qw_q[4:3]};
+                vram_fast_req.be      = 8'hFF;
+            end
+        end
+    end
+
+    // Registered backpressure cuts vram_fast_rsp.ready -> host_rsp.ready -> l2_cache -> p55c_l1d
+    wire vf_wr_can_accept = !DOS_ULTIMATE || !vf_wr_skid_v_q;
+    wire vf_wr_push       = DOS_ULTIMATE && (h_fsm_q == H_IDLE) && !cfg_sweep_q &&
+                            vf_wr_can_accept && host_req.valid && fast_vram_hit &&
+                            host_req.we && (host_req.be != 8'h00);
+    wire vf_wr_pop        = DOS_ULTIMATE && vf_wr_valid_q && vram_fast_rsp.ready;
+
     always_comb begin
         host_rsp       = host_rsp_idle();
-        host_rsp.ready = (h_fsm_q == H_IDLE) && !cfg_sweep_q;
+        host_rsp.ready = (h_fsm_q == H_IDLE) && !cfg_sweep_q && vf_wr_can_accept;
         host_rsp.ken_n = h_ken_n_q;
 
         host_rsp.rvalid = ((h_fsm_q == H_DRAM_DAT) && ddr_rd_busy_q && (ddr_rd_owner_q == 2'd0) && ddr3_rsp.rvalid) ||
                           ((h_fsm_q == H_FLASH_DAT) && flash_rsp_rvalid) ||
+                          (DOS_ULTIMATE && (h_fsm_q == H_VRAM_FAST_DAT) && vram_fast_rsp.rvalid) ||
                           (h_fsm_q == H_RSP_ONE);
         host_rsp.rdata  = (h_fsm_q == H_DRAM_DAT)  ? ddr3_rsp.rdata :
-                          ((h_fsm_q == H_FLASH_DAT) ? flash_rsp_rdata : h_rdata_q);
+                          (h_fsm_q == H_FLASH_DAT) ? flash_rsp_rdata :
+                          (DOS_ULTIMATE && (h_fsm_q == H_VRAM_FAST_DAT)) ? vram_fast_rsp.rdata :
+                                                                           h_rdata_q;
     end
 
     // Single shared 32-bit local-register write-back mux for h_rdata_q
@@ -864,7 +921,7 @@ module chipset_430tx_piix4
         hrd_wr_hi  = 1'b0;
         hrd_wr_val = 32'hFFFF_FFFF;
 
-        if ((h_fsm_q == H_IDLE) && !cfg_sweep_q && host_req.valid) begin
+        if ((h_fsm_q == H_IDLE) && !cfg_sweep_q && vf_wr_can_accept && host_req.valid) begin
             if (host_req.is_special && (host_req.special_cyc == HOST_SPEC_INTA)) begin
                 hrd_wr_lo  = 1'b1;
                 hrd_wr_val = {24'd0, inta_vec};
@@ -899,7 +956,7 @@ module chipset_430tx_piix4
         end
     end
 
-    assign smi_ack_pulse = (h_fsm_q == H_IDLE) && !cfg_sweep_q && host_req.valid &&
+    assign smi_ack_pulse = (h_fsm_q == H_IDLE) && !cfg_sweep_q && vf_wr_can_accept && host_req.valid &&
                            host_req.is_special && (host_req.special_cyc == HOST_SPEC_SMIACK);
 
     always_ff @(posedge clk_cpu) begin
@@ -997,8 +1054,45 @@ module chipset_430tx_piix4
             cfg_byte_step_q  <= 3'd0;
             cfg_rd_acc_q     <= 24'd0;
             inta_req         <= 1'b0;
+            vf_wr_valid_q      <= 1'b0;
+            vf_wr_skid_v_q     <= 1'b0;
+            vf_wr_qw_q         <= 19'd0;
+            vf_wr_skid_qw_q    <= 19'd0;
+            vf_rd_qw_q         <= 19'd0;
+            vf_wr_wdata_q      <= 64'd0;
+            vf_wr_skid_wdata_q <= 64'd0;
+            vf_wr_be_q         <= 8'h00;
+            vf_wr_skid_be_q    <= 8'h00;
         end else begin
             inta_req <= 1'b0;
+            if (DOS_ULTIMATE) begin
+                case ({vf_wr_valid_q, vf_wr_skid_v_q, vf_wr_pop, vf_wr_push})
+                    4'b00_0_1,
+                    4'b10_1_1: begin
+                        vf_wr_valid_q <= 1'b1;
+                        vf_wr_qw_q    <= fast_qw_c;
+                        vf_wr_wdata_q <= host_req.wdata;
+                        vf_wr_be_q    <= host_req.be;
+                    end
+                    4'b10_1_0: begin
+                        vf_wr_valid_q <= 1'b0;
+                    end
+                    4'b10_0_1: begin
+                        vf_wr_skid_v_q     <= 1'b1;
+                        vf_wr_skid_qw_q    <= fast_qw_c;
+                        vf_wr_skid_wdata_q <= host_req.wdata;
+                        vf_wr_skid_be_q    <= host_req.be;
+                    end
+                    4'b11_1_0: begin
+                        vf_wr_valid_q  <= 1'b1;
+                        vf_wr_qw_q     <= vf_wr_skid_qw_q;
+                        vf_wr_wdata_q  <= vf_wr_skid_wdata_q;
+                        vf_wr_be_q     <= vf_wr_skid_be_q;
+                        vf_wr_skid_v_q <= 1'b0;
+                    end
+                    default: ;
+                endcase
+            end
             if (cpurst_cnt_q != 4'd0) begin
                 cpurst_cnt_q <= cpurst_cnt_q - 4'd1;
                 if (cpurst_cnt_q == 4'd1) rc_0cf9_q[2] <= 1'b0;
@@ -1064,7 +1158,7 @@ module chipset_430tx_piix4
                     pci_m2t_q        <= PCI_M2T_IDLE;
                     pci_m2t_active_q <= 1'b0;
                 end
-            end else if (h_fsm_q == H_PCI_WAIT) begin
+            end else if ((h_fsm_q == H_PCI_WAIT) && (!DOS_ULTIMATE || !vf_wr_valid_q)) begin
                 pci_m2t_q        <= PCI_M2T_IDLE;
                 pci_m2t_q.valid  <= 1'b1;
                 pci_m2t_q.space  <= h_pci_space_q;
@@ -1090,7 +1184,7 @@ module chipset_430tx_piix4
             end else if (pci_ce && dma8237_bus_active) begin
                 isa_req_q     <= dma8237_isa_req;
                 isa_own_dma_q <= 1'b1;
-            end else if (pci_ce && (h_fsm_q == H_ISA_WAIT)) begin
+            end else if (pci_ce && (h_fsm_q == H_ISA_WAIT) && (!DOS_ULTIMATE || !vf_wr_valid_q)) begin
                 isa_req_q        <= ISA_REQ_IDLE;
                 isa_req_q.ior    <=  h_is_io_q && !h_we_q;
                 isa_req_q.iow    <=  h_is_io_q &&  h_we_q;
@@ -1108,7 +1202,7 @@ module chipset_430tx_piix4
             // Host Bus Transaction FSM
             case (h_fsm_q)
                 H_IDLE: begin
-                    if (!cfg_sweep_q && host_req.valid) begin
+                    if (!cfg_sweep_q && vf_wr_can_accept && host_req.valid) begin
                         automatic logic        lo_act = (host_req.be[3:0] != 4'h0);
                         automatic logic        hi_act = (host_req.be[7:4] != 4'h0);
                         automatic logic        dw_hi  = !lo_act;
@@ -1166,6 +1260,11 @@ module chipset_430tx_piix4
                             end else begin
                                 h_pci_space_q <= PCI_IO; h_isa_fallback_q <= 1'b1; h_fsm_q <= H_IO_DEC;
                             end
+                        end else if (fast_vram_hit) begin
+                            if (!host_req.we) begin
+                                vf_rd_qw_q <= fast_qw_c;
+                                h_fsm_q    <= H_VRAM_FAST_RD;
+                            end
                         end else begin
                             h_fsm_q <= H_MEM_DEC;
                         end
@@ -1203,6 +1302,23 @@ module chipset_430tx_piix4
                 H_FLASH_REQ: if (flash_rsp_ready) begin h_beat_q <= 2'd0; h_fsm_q <= h_we_q ? H_IDLE : H_FLASH_DAT; end
                 H_FLASH_DAT: if (flash_rsp_rvalid) begin
                     if (!h_burst4_q || (h_beat_q == 2'd3)) h_fsm_q <= H_IDLE; else h_beat_q <= h_beat_q + 2'd1;
+                end
+
+                H_VRAM_FAST_RD: begin
+                    if (!vf_wr_valid_q && vram_fast_rsp.ready) begin
+                        h_fsm_q <= H_VRAM_FAST_DAT;
+                    end
+                end
+
+                H_VRAM_FAST_DAT: begin
+                    if (vram_fast_rsp.rvalid) begin
+                        if (!h_burst4_q || (h_beat_q == 2'd3)) begin
+                            h_fsm_q <= H_IDLE;
+                        end else begin
+                            h_beat_q <= h_beat_q + 2'd1;
+                            h_fsm_q  <= H_VRAM_FAST_RD;
+                        end
+                    end
                 end
 
                 H_CFG_INT: begin

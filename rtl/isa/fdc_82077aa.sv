@@ -48,13 +48,11 @@ module fdc_82077aa
         ram_q_hi <= sec_hi[ram_addr];
     end
 
-    // Drive geometry latched from img_mounted / img_size (360K..2.88M).
+    // Drive geometry latched from img_mounted / img_size (3-bit code: 0=360K..7=2.88M).
     logic       drv_mounted_q [0:1];
     logic       drv_ro_q      [0:1];
     logic       drv_dskchg_q  [0:1];
-    logic [6:0] drv_cyls_q    [0:1];
-    logic [1:0] drv_heads_q   [0:1];
-    logic [5:0] drv_spt_q     [0:1];
+    logic [2:0] drv_geom_q    [0:1];
     logic [7:0] cur_cyl_q     [0:1];
 
     // Standard 82077AA host registers.
@@ -91,17 +89,18 @@ module fdc_82077aa
         ST_HPS_WR_WAIT = 4'd10,
         ST_FMT_ID      = 4'd11,
         ST_FMT_FILL    = 4'd12,
-        ST_RESULT      = 4'd13
+        ST_SEC_DONE    = 4'd13,
+        ST_RESULT      = 4'd14
     } fdc_state_e;
 
-    (* syn_encoding = "user" *) fdc_state_e state_q;
+    fdc_state_e  state_q;
 
     // Result presentation mode: 0=7-byte std, 1=1/2-byte {res_b0,res_b1}, 2=10-byte DUMPREG.
     logic [1:0]  res_mode_q;
     logic [7:0]  res_b0_q;
     logic [7:0]  res_b1_q;
     logic [3:0]  phase_idx_q;
-    logic [3:0]  phase_len_q;
+    logic [3:0]  phase_last_q;
 
     logic [7:0]  cmd_op_q;
     logic        cmd_mt_q;
@@ -119,7 +118,6 @@ module fdc_82077aa
     logic [1:0]  fmt_id_idx_q;
     logic [8:0]  byte_idx_q;
     logic [8:0]  sec_len_m1_q;
-    logic [7:0]  fill_word_q;
     logic        tc_seen_q;
     logic        is_write_op_q;
     logic        is_format_op_q;
@@ -129,53 +127,57 @@ module fdc_82077aa
     logic        sd_ack_seen_q;
 
     // Single shared 13-bit sector-count geometry decoder (360K..2.88M).
-    function automatic logic [14:0] decode_geom_sec(input logic [12:0] nsec);
-        if (nsec <= 13'd360)       return {7'd40, 2'd1, 6'd9};
-        else if (nsec <= 13'd640)  return {7'd40, 2'd2, 6'd8};
-        else if (nsec <= 13'd720)  return {7'd40, 2'd2, 6'd9};
-        else if (nsec <= 13'd1440) return {7'd80, 2'd2, 6'd9};
-        else if (nsec <= 13'd2400) return {7'd80, 2'd2, 6'd15};
-        else if (nsec <= 13'd2880) return {7'd80, 2'd2, 6'd18};
-        else if (nsec <= 13'd3360) return {7'd80, 2'd2, 6'd21};
-        else                       return {7'd80, 2'd2, 6'd36};
+    function automatic logic [2:0] decode_geom_code(input logic [12:0] nsec);
+        if (nsec <= 13'd360)       return 3'd0; // 40/1/9
+        else if (nsec <= 13'd640)  return 3'd1; // 40/2/8
+        else if (nsec <= 13'd720)  return 3'd2; // 40/2/9
+        else if (nsec <= 13'd1440) return 3'd3; // 80/2/9
+        else if (nsec <= 13'd2400) return 3'd4; // 80/2/15
+        else if (nsec <= 13'd2880) return 3'd5; // 80/2/18
+        else if (nsec <= 13'd3360) return 3'd6; // 80/2/21
+        else                       return 3'd7; // 80/2/36
     endfunction
 
-    // Single shared zero-DSP CHS -> 13-bit LBA translator (0..5759 for 2.88M).
-    wire [7:0]  lba_r_safe = (xfer_r_q == 8'd0) ? 8'd1 : xfer_r_q;
-    wire [7:0]  lba_trk_w  = (drv_heads_q[active_drv_q] == 2'd2) ? {xfer_c_q[6:0], xfer_h_q[0]} : xfer_c_q;
-    logic [12:0] lba_trk_x_spt;
+    wire [2:0] act_geom_w  = drv_geom_q[active_drv_q];
+    wire       act_80cyl_w = (act_geom_w >= 3'd3);
+    wire       act_2head_w = (act_geom_w != 3'd0);
+    logic [5:0] act_spt_w;
     always_comb begin
-        case (drv_spt_q[active_drv_q])
-            6'd8:    lba_trk_x_spt = {2'd0, lba_trk_w, 3'd0};
-            6'd9:    lba_trk_x_spt = {2'd0, lba_trk_w, 3'd0} + {5'd0, lba_trk_w};
-            6'd15:   lba_trk_x_spt = {1'd0, lba_trk_w, 4'd0} - {5'd0, lba_trk_w};
-            6'd18:   lba_trk_x_spt = {1'd0, lba_trk_w, 4'd0} + {4'd0, lba_trk_w, 1'd0};
-            6'd21:   lba_trk_x_spt = {1'd0, lba_trk_w, 4'd0} + {3'd0, lba_trk_w, 2'd0} + {5'd0, lba_trk_w};
-            default: lba_trk_x_spt = {lba_trk_w, 5'd0} + {3'd0, lba_trk_w, 2'd0};
+        case (act_geom_w)
+            3'd1:    act_spt_w = 6'd8;
+            3'd4:    act_spt_w = 6'd15;
+            3'd5:    act_spt_w = 6'd18;
+            3'd6:    act_spt_w = 6'd21;
+            3'd7:    act_spt_w = 6'd36;
+            default: act_spt_w = 6'd9;
         endcase
     end
-    wire [12:0] cur_lba_w = lba_trk_x_spt + {5'd0, (lba_r_safe - 8'd1)};
 
-    function automatic logic [3:0] cmd_total_len(input logic [7:0] op);
+    // 0-DSP shift-add CHS -> 13-bit LBA translator (0..5759 for 2.88M).
+    wire [7:0]  lba_r_safe = (xfer_r_q == 8'd0) ? 8'd1 : xfer_r_q;
+    wire [7:0]  lba_trk_w  = act_2head_w ? {xfer_c_q[6:0], xfer_h_q[0]} : xfer_c_q;
+    wire [13:0] trk_x9_w   = {3'd0, lba_trk_w, 3'b000} + {6'd0, lba_trk_w};
+    logic [13:0] lba_trk_mul_w;
+    always_comb begin
+        case (act_geom_w)
+            3'd1:    lba_trk_mul_w = {3'd0, lba_trk_w, 3'b000};                                            // *8
+            3'd4:    lba_trk_mul_w = {2'd0, lba_trk_w, 4'b0000} - {6'd0, lba_trk_w};                       // *15
+            3'd5:    lba_trk_mul_w = {trk_x9_w[12:0], 1'b0};                                               // *18
+            3'd6:    lba_trk_mul_w = {2'd0, lba_trk_w, 4'b0000} + {4'd0, lba_trk_w, 2'b00} + {6'd0, lba_trk_w}; // *21
+            3'd7:    lba_trk_mul_w = {trk_x9_w[11:0], 2'b00};                                              // *36
+            default: lba_trk_mul_w = trk_x9_w;                                                             // *9
+        endcase
+    end
+    wire [12:0] cur_lba_w = lba_trk_mul_w[12:0] + {5'd0, (lba_r_safe - 8'd1)};
+
+    function automatic logic [3:0] cmd_last_idx(input logic [7:0] op);
         case (op[4:0])
-            5'h02:   return 4'd9;
-            5'h03:   return 4'd3;
-            5'h04:   return 4'd2;
-            5'h05:   return 4'd9;
-            5'h06:   return 4'd9;
-            5'h07:   return 4'd2;
-            5'h08:   return 4'd1;
-            5'h09:   return 4'd9;
-            5'h0A:   return 4'd2;
-            5'h0C:   return 4'd9;
-            5'h0D:   return 4'd6;
-            5'h0E:   return 4'd1;
-            5'h0F:   return 4'd3;
-            5'h10:   return 4'd1;
-            5'h12:   return 4'd2;
-            5'h13:   return 4'd4;
-            5'h14:   return 4'd1;
-            default: return 4'd1;
+            5'h02, 5'h05, 5'h06, 5'h09, 5'h0C: return 4'd8;
+            5'h03, 5'h0F:                      return 4'd2;
+            5'h04, 5'h07, 5'h0A, 5'h12:        return 4'd1;
+            5'h0D:                             return 4'd5;
+            5'h13:                             return 4'd3;
+            default:                           return 4'd0;
         endcase
     endfunction
 
@@ -213,7 +215,7 @@ module fdc_82077aa
             ram_wdata_lo = hps_dout[7:0];
             ram_wdata_hi = hps_dout[15:8];
         end else if (state_q == ST_FMT_FILL) begin
-            ram_addr     = {active_drv_q, fill_word_q};
+            ram_addr     = {active_drv_q, byte_idx_q[7:0]};
             ram_we_lo    = 1'b1;
             ram_we_hi    = 1'b1;
             ram_wdata_lo = fmt_fill_q;
@@ -323,7 +325,7 @@ module fdc_82077aa
             next_h_w       = xfer_h_q;
             next_r_w       = xfer_r_q + 8'd1;
             has_more_sec_w = 1'b1;
-        end else if (cmd_mt_q && (xfer_h_q == 8'd0) && (drv_heads_q[active_drv_q] == 2'd2)) begin
+        end else if (cmd_mt_q && (xfer_h_q == 8'd0) && act_2head_w) begin
             next_c_w       = xfer_c_q;
             next_h_w       = 8'd1;
             next_r_w       = 8'd1;
@@ -336,7 +338,7 @@ module fdc_82077aa
         end
     end
 
-    wire [3:0]  op_clen_w    = cmd_total_len(io_wdata);
+    wire [3:0]  op_clast_w   = cmd_last_idx(io_wdata);
     wire        dor_wr_ev    = pci_ce && io_sel && io_wr && (io_addr == 3'd2);
     wire        dsr_wr_ev    = pci_ce && io_sel && io_wr && (io_addr == 3'd4);
     wire        dor_assert_r = dor_wr_ev && !io_wdata[2];
@@ -347,7 +349,11 @@ module fdc_82077aa
     wire        mnt_sel_d0   = fdd_blk_i[0].img_mounted;
     wire [12:0] mnt_nsec_w   = mnt_sel_d0 ? fdd_blk_i[0].img_size[21:9] : fdd_blk_i[1].img_size[21:9];
     wire        mnt_nz_w     = mnt_sel_d0 ? (|fdd_blk_i[0].img_size[23:9]) : (|fdd_blk_i[1].img_size[23:9]);
-    wire [14:0] mnt_geom_w   = decode_geom_sec(mnt_nsec_w);
+    wire [2:0]  mnt_geom_w   = decode_geom_code(mnt_nsec_w);
+
+    wire [1:0]  sis_drv_w    = pend_int_q[0] ? 2'd0 : pend_int_q[1] ? 2'd1 : pend_int_q[2] ? 2'd2 : 2'd3;
+    wire [3:0]  sis_clr_m    = 4'b0001 << sis_drv_w;
+    wire [3:0]  sis_rem_w    = pend_int_q & ~sis_clr_m;
 
     wire [7:0]  seek_cur_c_w = cmd_ds_q[1] ? 8'd0 : cur_cyl_q[cmd_ds_q[0]];
     logic [7:0] seek_new_c_w;
@@ -372,17 +378,13 @@ module fdc_82077aa
             for (int d = 0; d < 2; d = d + 1) begin
                 drv_mounted_q[d] <= 1'b0;
                 drv_ro_q[d]      <= 1'b0;
-                drv_cyls_q[d]    <= 7'd80;
-                drv_heads_q[d]   <= 2'd2;
-                drv_spt_q[d]     <= 6'd18;
+                drv_geom_q[d]    <= 3'd5;
             end
         end else if (fdd_blk_i[0].img_mounted) begin
             if (mnt_nz_w) begin
                 drv_mounted_q[0] <= 1'b1;
                 drv_ro_q[0]      <= fdd_blk_i[0].img_readonly;
-                drv_cyls_q[0]    <= mnt_geom_w[14:8];
-                drv_heads_q[0]   <= mnt_geom_w[7:6];
-                drv_spt_q[0]     <= mnt_geom_w[5:0];
+                drv_geom_q[0]    <= mnt_geom_w;
             end else begin
                 drv_mounted_q[0] <= 1'b0;
                 drv_ro_q[0]      <= 1'b0;
@@ -391,9 +393,7 @@ module fdc_82077aa
             if (mnt_nz_w) begin
                 drv_mounted_q[1] <= 1'b1;
                 drv_ro_q[1]      <= fdd_blk_i[1].img_readonly;
-                drv_cyls_q[1]    <= mnt_geom_w[14:8];
-                drv_heads_q[1]   <= mnt_geom_w[7:6];
-                drv_spt_q[1]     <= mnt_geom_w[5:0];
+                drv_geom_q[1]    <= mnt_geom_w;
             end else begin
                 drv_mounted_q[1] <= 1'b0;
                 drv_ro_q[1]      <= 1'b0;
@@ -410,7 +410,7 @@ module fdc_82077aa
             else if (fdd_blk_i[1].img_mounted) drv_dskchg_q[1] <= 1'b1;
 
             if (pci_ce && !in_reset_q && (state_q == ST_CMD_PARAMS) && fifo_wr_ev &&
-                (phase_idx_q == (phase_len_q - 4'd1))) begin
+                (phase_idx_q == phase_last_q)) begin
                 if ((cmd_op_q[4:0] == 5'h07) && !io_wdata[1] && drv_mounted_q[io_wdata[0]]) begin
                     drv_dskchg_q[io_wdata[0]] <= 1'b0;
                 end else if ((cmd_op_q[4:0] == 5'h0F) && !cmd_ds_q[1] && drv_mounted_q[cmd_ds_q[0]]) begin
@@ -442,7 +442,7 @@ module fdc_82077aa
             res_b0_q       <= 8'h00;
             res_b1_q       <= 8'h00;
             phase_idx_q    <= 4'd0;
-            phase_len_q    <= 4'd0;
+            phase_last_q   <= 4'd0;
             cmd_op_q       <= 8'h00;
             cmd_mt_q       <= 1'b0;
             cmd_ds_q       <= 2'd0;
@@ -459,7 +459,6 @@ module fdc_82077aa
             fmt_id_idx_q   <= 2'd0;
             byte_idx_q     <= 9'd0;
             sec_len_m1_q   <= 9'd511;
-            fill_word_q    <= 8'd0;
             tc_seen_q      <= 1'b0;
             is_write_op_q  <= 1'b0;
             is_format_op_q <= 1'b0;
@@ -521,59 +520,41 @@ module fdc_82077aa
                 case (state_q)
                     ST_IDLE: begin
                         if (fifo_wr_ev) begin
-                            cmd_op_q    <= io_wdata;
-                            cmd_mt_q    <= io_wdata[7];
-                            phase_len_q <= op_clen_w;
-                            phase_idx_q <= 4'd1;
+                            cmd_op_q     <= io_wdata;
+                            cmd_mt_q     <= io_wdata[7];
+                            phase_last_q <= op_clast_w;
+                            phase_idx_q  <= 4'd1;
                             if (io_wdata[4:0] != 5'h08) begin
                                 pend_int_q <= pend_int_q & ~pend_rst_q;
                                 pend_rst_q <= 4'b0000;
                                 irq_q      <= |(pend_int_q & ~pend_rst_q);
                             end
-                            if (op_clen_w == 4'd1) begin
-                                phase_idx_q <= 4'd0;
-                                res_mode_q  <= 2'd1;
-                                state_q     <= ST_RESULT;
+                            if (op_clast_w == 4'd0) begin
+                                phase_idx_q  <= 4'd0;
+                                res_mode_q   <= 2'd1;
+                                phase_last_q <= 4'd0;
+                                state_q      <= ST_RESULT;
                                 case (io_wdata[4:0])
                                     5'h08: begin // SENSE INTERRUPT STATUS
-                                        if (pend_int_q[0]) begin
-                                            res_b0_q      <= pend_rst_q[0] ? 8'hC0 : {3'b001, 2'b00, pend_hd_q[0], 2'd0};
-                                            res_b1_q      <= cur_cyl_q[0];
-                                            phase_len_q   <= 4'd2;
-                                            pend_int_q[0] <= 1'b0;
-                                            irq_q         <= (pend_int_q[3:1] != 3'b000);
-                                        end else if (pend_int_q[1]) begin
-                                            res_b0_q      <= pend_rst_q[1] ? 8'hC1 : {3'b001, 2'b00, pend_hd_q[1], 2'd1};
-                                            res_b1_q      <= cur_cyl_q[1];
-                                            phase_len_q   <= 4'd2;
-                                            pend_int_q[1] <= 1'b0;
-                                            irq_q         <= (pend_int_q[3:2] != 2'b00);
-                                        end else if (pend_int_q[2]) begin
-                                            res_b0_q      <= pend_rst_q[2] ? 8'hC2 : {3'b001, 2'b00, pend_hd_q[2], 2'd2};
-                                            res_b1_q      <= 8'd0;
-                                            phase_len_q   <= 4'd2;
-                                            pend_int_q[2] <= 1'b0;
-                                            irq_q         <= pend_int_q[3];
-                                        end else if (pend_int_q[3]) begin
-                                            res_b0_q      <= pend_rst_q[3] ? 8'hC3 : {3'b001, 2'b00, pend_hd_q[3], 2'd3};
-                                            res_b1_q      <= 8'd0;
-                                            phase_len_q   <= 4'd2;
-                                            pend_int_q[3] <= 1'b0;
-                                            irq_q         <= 1'b0;
+                                        if (pend_int_q != 4'b0000) begin
+                                            res_b0_q     <= pend_rst_q[sis_drv_w] ? {6'b1100_00, sis_drv_w}
+                                                                                  : {3'b001, 2'b00, pend_hd_q[sis_drv_w], sis_drv_w};
+                                            res_b1_q     <= sis_drv_w[1] ? 8'd0 : cur_cyl_q[sis_drv_w[0]];
+                                            phase_last_q <= 4'd1;
+                                            pend_int_q   <= sis_rem_w;
+                                            irq_q        <= (sis_rem_w != 4'b0000);
                                         end else begin
-                                            res_b0_q    <= 8'h80;
-                                            phase_len_q <= 4'd1;
-                                            irq_q       <= 1'b0;
+                                            res_b0_q <= 8'h80;
+                                            irq_q    <= 1'b0;
                                         end
                                     end
-                                    5'h0E: begin res_mode_q <= 2'd2; phase_len_q <= 4'd10; end
-                                    5'h10: begin res_b0_q   <= 8'h90; phase_len_q <= 4'd1; end
+                                    5'h0E: begin res_mode_q <= 2'd2; phase_last_q <= 4'd9; end
+                                    5'h10: res_b0_q <= 8'h90;
                                     5'h14: begin
-                                        lock_q      <= io_wdata[7];
-                                        res_b0_q    <= {3'b000, io_wdata[7], 4'b0000};
-                                        phase_len_q <= 4'd1;
+                                        lock_q   <= io_wdata[7];
+                                        res_b0_q <= {3'b000, io_wdata[7], 4'b0000};
                                     end
-                                    default: begin res_b0_q <= 8'h80; phase_len_q <= 4'd1; end
+                                    default: res_b0_q <= 8'h80;
                                 endcase
                             end else begin
                                 state_q <= ST_CMD_PARAMS;
@@ -632,16 +613,16 @@ module fdc_82077aa
                                 default: ;
                             endcase
 
-                            if (phase_idx_q == (phase_len_q - 4'd1)) begin
+                            if (phase_idx_q == phase_last_q) begin
                                 case (cmd_op_q[4:0])
                                     5'h03, 5'h13: state_q <= ST_IDLE;
                                     5'h12: begin perp_cfg_q <= io_wdata[5:0]; state_q <= ST_IDLE; end
                                     5'h04: begin // SENSE DRIVE STATUS
-                                        res_b0_q    <= {1'b0, sds_wp_w, 1'b1, sds_t0_w, 1'b1, sds_hd_w, sds_ds_w};
-                                        res_mode_q  <= 2'd1;
-                                        phase_len_q <= 4'd1;
-                                        phase_idx_q <= 4'd0;
-                                        state_q     <= ST_RESULT;
+                                        res_b0_q     <= {1'b0, sds_wp_w, 1'b1, sds_t0_w, 1'b1, sds_hd_w, sds_ds_w};
+                                        res_mode_q   <= 2'd1;
+                                        phase_last_q <= 4'd0;
+                                        phase_idx_q  <= 4'd0;
+                                        state_q      <= ST_RESULT;
                                     end
                                     5'h07: begin // RECALIBRATE
                                         if (!sds_ds_w[1]) cur_cyl_q[sds_ds_w[0]] <= 8'd0;
@@ -660,17 +641,17 @@ module fdc_82077aa
                                         state_q              <= ST_IDLE;
                                     end
                                     5'h0A: begin // READ ID
-                                        res_b0_q    <= {(!sds_ds_w[1] && drv_mounted_q[sds_ds_w[0]]) ? 2'b00 : 2'b01, 3'b000, sds_hd_w, sds_ds_w};
-                                        res_b1_q    <= (!sds_ds_w[1] && drv_mounted_q[sds_ds_w[0]]) ? 8'h00 : 8'h01;
-                                        xfer_c_q    <= sds_cyl_w;
-                                        xfer_h_q    <= {7'd0, sds_hd_w};
-                                        xfer_r_q    <= 8'd1;
-                                        xfer_n_q    <= 8'd2;
-                                        res_mode_q  <= 2'd0;
-                                        phase_len_q <= 4'd7;
-                                        phase_idx_q <= 4'd0;
-                                        irq_q       <= 1'b1;
-                                        state_q     <= ST_RESULT;
+                                        res_b0_q     <= {(!sds_ds_w[1] && drv_mounted_q[sds_ds_w[0]]) ? 2'b00 : 2'b01, 3'b000, sds_hd_w, sds_ds_w};
+                                        res_b1_q     <= (!sds_ds_w[1] && drv_mounted_q[sds_ds_w[0]]) ? 8'h00 : 8'h01;
+                                        xfer_c_q     <= sds_cyl_w;
+                                        xfer_h_q     <= {7'd0, sds_hd_w};
+                                        xfer_r_q     <= 8'd1;
+                                        xfer_n_q     <= 8'd2;
+                                        res_mode_q   <= 2'd0;
+                                        phase_last_q <= 4'd6;
+                                        phase_idx_q  <= 4'd0;
+                                        irq_q        <= 1'b1;
+                                        state_q      <= ST_RESULT;
                                     end
                                     5'h02, 5'h05, 5'h06, 5'h09, 5'h0C: begin
                                         is_write_op_q  <= (cmd_op_q[4:0] == 5'h05) || (cmd_op_q[4:0] == 5'h09);
@@ -688,11 +669,11 @@ module fdc_82077aa
                                         state_q        <= ST_EXEC_PREP;
                                     end
                                     default: begin
-                                        res_b0_q    <= 8'h80;
-                                        res_mode_q  <= 2'd1;
-                                        phase_len_q <= 4'd1;
-                                        phase_idx_q <= 4'd0;
-                                        state_q     <= ST_RESULT;
+                                        res_b0_q     <= 8'h80;
+                                        res_mode_q   <= 2'd1;
+                                        phase_last_q <= 4'd0;
+                                        phase_idx_q  <= 4'd0;
+                                        state_q      <= ST_RESULT;
                                     end
                                 endcase
                             end else begin
@@ -702,46 +683,27 @@ module fdc_82077aa
                     end
 
                     ST_EXEC_PREP: begin
-                        if (cmd_ds_q[1] || !drv_mounted_q[active_drv_q]) begin
-                            res_b0_q    <= {2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
-                            res_b1_q    <= 8'h01;
-                            res_mode_q  <= 2'd0;
-                            phase_len_q <= 4'd7;
-                            phase_idx_q <= 4'd0;
-                            irq_q       <= 1'b1;
-                            state_q     <= ST_RESULT;
-                        end else if (is_write_op_q && drv_ro_q[active_drv_q]) begin
-                            res_b0_q    <= {2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
-                            res_b1_q    <= 8'h02;
-                            res_mode_q  <= 2'd0;
-                            phase_len_q <= 4'd7;
-                            phase_idx_q <= 4'd0;
-                            irq_q       <= 1'b1;
-                            state_q     <= ST_RESULT;
+                        if (cmd_ds_q[1] || !drv_mounted_q[active_drv_q] ||
+                            (is_write_op_q && drv_ro_q[active_drv_q]) ||
+                            (is_format_op_q && (fmt_sc_q == 8'd0)) ||
+                            (!is_format_op_q &&
+                             ((xfer_r_q == 8'd0) ||
+                              (xfer_r_q > {2'd0, act_spt_w}) ||
+                              (|xfer_h_q[7:1]) || (!act_2head_w && xfer_h_q[0]) ||
+                              (xfer_c_q >= (act_80cyl_w ? 8'd80 : 8'd40))))) begin
+                            automatic logic not_rdy = cmd_ds_q[1] || !drv_mounted_q[active_drv_q];
+                            automatic logic wr_prot = !not_rdy && is_write_op_q && drv_ro_q[active_drv_q];
+                            automatic logic fmt_z   = !not_rdy && !wr_prot && is_format_op_q;
+                            res_b0_q     <= {fmt_z ? 2'b00 : 2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
+                            res_b1_q     <= not_rdy ? 8'h01 : wr_prot ? 8'h02 : fmt_z ? 8'h00 : 8'h04;
+                            res_mode_q   <= 2'd0;
+                            phase_last_q <= 4'd6;
+                            phase_idx_q  <= 4'd0;
+                            irq_q        <= 1'b1;
+                            state_q      <= ST_RESULT;
                         end else if (is_format_op_q) begin
-                            if (fmt_sc_q == 8'd0) begin
-                                res_b0_q    <= {2'b00, 3'b000, xfer_h_q[0], cmd_ds_q};
-                                res_b1_q    <= 8'h00;
-                                res_mode_q  <= 2'd0;
-                                phase_len_q <= 4'd7;
-                                phase_idx_q <= 4'd0;
-                                irq_q       <= 1'b1;
-                                state_q     <= ST_RESULT;
-                            end else begin
-                                fmt_id_idx_q <= 2'd0;
-                                state_q      <= ST_FMT_ID;
-                            end
-                        end else if ((xfer_r_q == 8'd0) ||
-                                     (xfer_r_q > {2'd0, drv_spt_q[active_drv_q]}) ||
-                                     (xfer_h_q >= {6'd0, drv_heads_q[active_drv_q]}) ||
-                                     (xfer_c_q >= {1'b0, drv_cyls_q[active_drv_q]})) begin
-                            res_b0_q    <= {2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
-                            res_b1_q    <= 8'h04;
-                            res_mode_q  <= 2'd0;
-                            phase_len_q <= 4'd7;
-                            phase_idx_q <= 4'd0;
-                            irq_q       <= 1'b1;
-                            state_q     <= ST_RESULT;
+                            fmt_id_idx_q <= 2'd0;
+                            state_q      <= ST_FMT_ID;
                         end else begin
                             active_lba_q <= cur_lba_w;
                             byte_idx_q   <= 9'd0;
@@ -770,31 +732,8 @@ module fdc_82077aa
                     ST_RD_XFER: begin
                         if (xfer_rd_ev) begin
                             if ((!non_dma_q && dma_tc) || (byte_idx_q == sec_len_m1_q)) begin
-                                if (!non_dma_q && dma_tc) begin
-                                    xfer_c_q    <= next_c_w;
-                                    xfer_h_q    <= next_h_w;
-                                    xfer_r_q    <= next_r_w;
-                                    res_b0_q    <= {2'b00, 3'b000, next_h_w[0], cmd_ds_q};
-                                    res_b1_q    <= 8'h00;
-                                    res_mode_q  <= 2'd0;
-                                    phase_len_q <= 4'd7;
-                                    phase_idx_q <= 4'd0;
-                                    irq_q       <= 1'b1;
-                                    state_q     <= ST_RESULT;
-                                end else if (has_more_sec_w) begin
-                                    xfer_c_q <= next_c_w;
-                                    xfer_h_q <= next_h_w;
-                                    xfer_r_q <= next_r_w;
-                                    state_q  <= ST_EXEC_PREP;
-                                end else begin
-                                    res_b0_q    <= {non_dma_q ? 2'b00 : 2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
-                                    res_b1_q    <= non_dma_q ? 8'h00 : 8'h80;
-                                    res_mode_q  <= 2'd0;
-                                    phase_len_q <= 4'd7;
-                                    phase_idx_q <= 4'd0;
-                                    irq_q       <= 1'b1;
-                                    state_q     <= ST_RESULT;
-                                end
+                                tc_seen_q <= (!non_dma_q && dma_tc);
+                                state_q   <= ST_SEC_DONE;
                             end else begin
                                 byte_idx_q <= byte_idx_q + 9'd1;
                                 state_q    <= ST_RD_PREFETCH;
@@ -832,8 +771,8 @@ module fdc_82077aa
                                 2'd3: xfer_n_q <= xfer_wbyte;
                             endcase
                             if (fmt_id_idx_q == 2'd3) begin
-                                fill_word_q <= 8'd0;
-                                state_q     <= ST_FMT_FILL;
+                                byte_idx_q <= 9'd0;
+                                state_q    <= ST_FMT_FILL;
                             end else begin
                                 fmt_id_idx_q <= fmt_id_idx_q + 2'd1;
                             end
@@ -841,11 +780,11 @@ module fdc_82077aa
                     end
 
                     ST_FMT_FILL: begin
-                        if (fill_word_q == 8'd255) begin
+                        if (byte_idx_q[7:0] == 8'd255) begin
                             active_lba_q <= cur_lba_w;
                             state_q      <= ST_HPS_WR_REQ;
                         end else begin
-                            fill_word_q <= fill_word_q + 8'd1;
+                            byte_idx_q <= byte_idx_q + 9'd1;
                         end
                     end
 
@@ -860,53 +799,57 @@ module fdc_82077aa
                             sd_wr_q[active_drv_q] <= 1'b0;
                             sd_ack_seen_q         <= 1'b1;
                         end else if (sd_ack_seen_q) begin
-                            if (is_format_op_q) begin
-                                if (tc_seen_q || (fmt_sec_idx_q == (fmt_sc_q - 8'd1))) begin
-                                    res_b0_q    <= {2'b00, 3'b000, xfer_h_q[0], cmd_ds_q};
-                                    res_b1_q    <= 8'h00;
-                                    res_mode_q  <= 2'd0;
-                                    phase_len_q <= 4'd7;
-                                    phase_idx_q <= 4'd0;
-                                    irq_q       <= 1'b1;
-                                    state_q     <= ST_RESULT;
-                                end else begin
-                                    fmt_sec_idx_q <= fmt_sec_idx_q + 8'd1;
-                                    fmt_id_idx_q  <= 2'd0;
-                                    state_q       <= ST_FMT_ID;
-                                end
-                            end else if (tc_seen_q) begin
-                                xfer_c_q    <= next_c_w;
-                                xfer_h_q    <= next_h_w;
-                                xfer_r_q    <= next_r_w;
-                                res_b0_q    <= {2'b00, 3'b000, next_h_w[0], cmd_ds_q};
-                                res_b1_q    <= 8'h00;
-                                res_mode_q  <= 2'd0;
-                                phase_len_q <= 4'd7;
-                                phase_idx_q <= 4'd0;
-                                irq_q       <= 1'b1;
-                                state_q     <= ST_RESULT;
-                            end else if (has_more_sec_w) begin
-                                xfer_c_q <= next_c_w;
-                                xfer_h_q <= next_h_w;
-                                xfer_r_q <= next_r_w;
-                                state_q  <= ST_EXEC_PREP;
+                            state_q <= ST_SEC_DONE;
+                        end
+                    end
+
+                    ST_SEC_DONE: begin
+                        if (is_format_op_q) begin
+                            if (tc_seen_q || (fmt_sec_idx_q == (fmt_sc_q - 8'd1))) begin
+                                res_b0_q     <= {2'b00, 3'b000, xfer_h_q[0], cmd_ds_q};
+                                res_b1_q     <= 8'h00;
+                                res_mode_q   <= 2'd0;
+                                phase_last_q <= 4'd6;
+                                phase_idx_q  <= 4'd0;
+                                irq_q        <= 1'b1;
+                                state_q      <= ST_RESULT;
                             end else begin
-                                res_b0_q    <= {non_dma_q ? 2'b00 : 2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
-                                res_b1_q    <= non_dma_q ? 8'h00 : 8'h80;
-                                res_mode_q  <= 2'd0;
-                                phase_len_q <= 4'd7;
-                                phase_idx_q <= 4'd0;
-                                irq_q       <= 1'b1;
-                                state_q     <= ST_RESULT;
+                                fmt_sec_idx_q <= fmt_sec_idx_q + 8'd1;
+                                fmt_id_idx_q  <= 2'd0;
+                                state_q       <= ST_FMT_ID;
                             end
+                        end else if (tc_seen_q) begin
+                            xfer_c_q     <= next_c_w;
+                            xfer_h_q     <= next_h_w;
+                            xfer_r_q     <= next_r_w;
+                            res_b0_q     <= {2'b00, 3'b000, next_h_w[0], cmd_ds_q};
+                            res_b1_q     <= 8'h00;
+                            res_mode_q   <= 2'd0;
+                            phase_last_q <= 4'd6;
+                            phase_idx_q  <= 4'd0;
+                            irq_q        <= 1'b1;
+                            state_q      <= ST_RESULT;
+                        end else if (has_more_sec_w) begin
+                            xfer_c_q <= next_c_w;
+                            xfer_h_q <= next_h_w;
+                            xfer_r_q <= next_r_w;
+                            state_q  <= ST_EXEC_PREP;
+                        end else begin
+                            res_b0_q     <= {non_dma_q ? 2'b00 : 2'b01, 3'b000, xfer_h_q[0], cmd_ds_q};
+                            res_b1_q     <= non_dma_q ? 8'h00 : 8'h80;
+                            res_mode_q   <= 2'd0;
+                            phase_last_q <= 4'd6;
+                            phase_idx_q  <= 4'd0;
+                            irq_q        <= 1'b1;
+                            state_q      <= ST_RESULT;
                         end
                     end
 
                     ST_RESULT: begin
                         if (fifo_rd_ev) begin
                             if (phase_idx_q == 4'd0) irq_q <= (pend_int_q != 4'b0000);
-                            if (phase_idx_q == (phase_len_q - 4'd1)) state_q <= ST_IDLE;
-                            else                                     phase_idx_q <= phase_idx_q + 4'd1;
+                            if (phase_idx_q == phase_last_q) state_q <= ST_IDLE;
+                            else                             phase_idx_q <= phase_idx_q + 4'd1;
                         end
                     end
 

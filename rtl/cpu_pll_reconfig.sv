@@ -2,16 +2,23 @@
 // Copyright (c) 2026 bender
 //
 // Cyclone V runtime CPU PLL reconfiguration controller (50 MHz CLK_50M domain).
-// Programs integer 50%-duty M and C0 dividers via Altera pll_cfg for OSD presets:
-//   2'd0:  80.000 MHz (M = 16 [8+8],   VCO =  800 MHz, C0 = 10 [5+5])
-//   2'd1:  75.000 MHz (M = 18 [9+9],   VCO =  900 MHz, C0 = 12 [6+6])
-//   2'd2:  90.000 MHz (M = 18 [9+9],   VCO =  900 MHz, C0 = 10 [5+5])
-//   2'd3: 100.000 MHz (M = 20 [10+10], VCO = 1000 MHz, C0 = 10 [5+5])
+// Programs integer 50%-duty N and M dividers via lightweight pll_cfg_hdmi
+// (C0 stays fixed at 5+5 = 10 as configured in rtl/pll_sys.v) for OSD presets:
+//   3'd0:  80.000 MHz (N = 1, M = 16 [8+8],      VCO =  800 MHz, C0 = 10)
+//   3'd1:  85.000 MHz (N = 1, M = 17 [9+8 odd],  VCO =  850 MHz, C0 = 10)
+//   3'd2:  90.000 MHz (N = 1, M = 18 [9+9],      VCO =  900 MHz, C0 = 10)
+//   3'd3: 100.000 MHz (N = 1, M = 20 [10+10],    VCO = 1000 MHz, C0 = 10)
+//   3'd4: 110.000 MHz (N = 1, M = 22 [11+11],    VCO = 1100 MHz, C0 = 10)
+//   3'd5: 120.000 MHz (N = 1, M = 24 [12+12],    VCO = 1200 MHz, C0 = 10)
+//   3'd6:  95.000 MHz (N = 1, M = 19 [10+9 odd], VCO =  950 MHz, C0 = 10)
+//   3'd7: 105.000 MHz (N = 1, M = 21 [11+10 odd],VCO = 1050 MHz, C0 = 10)
 
-module cpu_pll_reconfig (
+module cpu_pll_reconfig #(
+    parameter logic [2:0] DEFAULT_FREQ_CODE = 3'd0
+) (
     input  logic        clk_50m,
     input  logic        rst,
-    input  logic [1:0]  cfg_cpu_freq,
+    input  logic [2:0]  cfg_cpu_freq,
     input  logic        pll_locked,
     output logic [63:0] reconfig_to_pll,
     input  logic [63:0] reconfig_from_pll,
@@ -22,7 +29,6 @@ module cpu_pll_reconfig (
     localparam logic [5:0] REG_START = 6'd2;
     localparam logic [5:0] REG_N     = 6'd3;
     localparam logic [5:0] REG_M     = 6'd4;
-    localparam logic [5:0] REG_C     = 6'd5;
 
     (* syn_encoding = "user" *)
     typedef enum logic [3:0] {
@@ -33,22 +39,20 @@ module cpu_pll_reconfig (
         ST_WR_N         = 4'd4,
         ST_GAP_N        = 4'd5,
         ST_WR_M         = 4'd6,
-        ST_GAP_M        = 4'd7,
-        ST_WR_C0        = 4'd8,
-        ST_GAP_C0_A     = 4'd9,
-        ST_GAP_C0_B     = 4'd10,
-        ST_WR_START     = 4'd11,
-        ST_START_SETTLE = 4'd12,
-        ST_WAIT_LOCK    = 4'd13,
-        ST_POST_HOLD    = 4'd14
+        ST_GAP_M_A      = 4'd7,
+        ST_GAP_M_B      = 4'd8,
+        ST_WR_START     = 4'd9,
+        ST_START_SETTLE = 4'd10,
+        ST_WAIT_LOCK    = 4'd11,
+        ST_POST_HOLD    = 4'd12
     } state_e;
 
     state_e      state_q;
-    logic [1:0]  freq_meta1_q, freq_meta2_q, freq_prev_q, freq_stable_q;
+    logic [2:0]  freq_meta1_q, freq_meta2_q, freq_prev_q, freq_stable_q;
     logic [2:0]  freq_stab_cnt_q;
     logic        lock_meta1_q, lock_meta2_q;
 
-    logic [1:0]  cur_freq_q, tgt_freq_q;
+    logic [2:0]  cur_freq_q, tgt_freq_q;
     logic [6:0]  hold_cnt_q;
     logic        reconfig_rst_q;
 
@@ -57,25 +61,17 @@ module cpu_pll_reconfig (
     logic [5:0]  mgmt_addr_q;
     logic [31:0] mgmt_wdata_q;
 
-    logic [31:0] m_reg_val, c0_reg_val;
+    logic [31:0] m_reg_val;
     always_comb begin
         case (tgt_freq_q)
-            2'd0: begin // 80 MHz: M = 8+8 = 16 (800 MHz), C0 = 5+5 = 10
-                m_reg_val  = {16'h0000, 8'd8,  8'd8};
-                c0_reg_val = {16'h0000, 8'd5,  8'd5};
-            end
-            2'd1: begin // 75 MHz: M = 9+9 = 18 (900 MHz), C0 = 6+6 = 12
-                m_reg_val  = {16'h0000, 8'd9,  8'd9};
-                c0_reg_val = {16'h0000, 8'd6,  8'd6};
-            end
-            2'd2: begin // 90 MHz: M = 9+9 = 18 (900 MHz), C0 = 5+5 = 10
-                m_reg_val  = {16'h0000, 8'd9,  8'd9};
-                c0_reg_val = {16'h0000, 8'd5,  8'd5};
-            end
-            2'd3: begin // 100 MHz: M = 10+10 = 20 (1000 MHz), C0 = 5+5 = 10
-                m_reg_val  = {16'h0000, 8'd10, 8'd10};
-                c0_reg_val = {16'h0000, 8'd5,  8'd5};
-            end
+            3'd0:    m_reg_val = {16'h0000, 8'd8,  8'd8};  //  80 MHz: M =  8+8  = 16 ( 800 MHz)
+            3'd1:    m_reg_val = {16'h0002, 8'd9,  8'd8};  //  85 MHz: M =  9+8  = 17 ( 850 MHz, odd)
+            3'd2:    m_reg_val = {16'h0000, 8'd9,  8'd9};  //  90 MHz: M =  9+9  = 18 ( 900 MHz)
+            3'd4:    m_reg_val = {16'h0000, 8'd11, 8'd11}; // 110 MHz: M = 11+11 = 22 (1100 MHz)
+            3'd5:    m_reg_val = {16'h0000, 8'd12, 8'd12}; // 120 MHz: M = 12+12 = 24 (1200 MHz)
+            3'd6:    m_reg_val = {16'h0002, 8'd10, 8'd9};  //  95 MHz: M = 10+9  = 19 ( 950 MHz, odd)
+            3'd7:    m_reg_val = {16'h0002, 8'd11, 8'd10}; // 105 MHz: M = 11+10 = 21 (1050 MHz, odd)
+            default: m_reg_val = {16'h0000, 8'd10, 8'd10}; // 100 MHz: M = 10+10 = 20 (1000 MHz)
         endcase
     end
 
@@ -86,11 +82,11 @@ module cpu_pll_reconfig (
         lock_meta2_q <= lock_meta1_q;
 
         if (rst) begin
-            freq_prev_q     <= 2'd0;
-            freq_stable_q   <= 2'd0;
+            freq_prev_q     <= DEFAULT_FREQ_CODE;
+            freq_stable_q   <= DEFAULT_FREQ_CODE;
             freq_stab_cnt_q <= 3'd0;
-            cur_freq_q      <= 2'd0;
-            tgt_freq_q      <= 2'd0;
+            cur_freq_q      <= DEFAULT_FREQ_CODE;
+            tgt_freq_q      <= DEFAULT_FREQ_CODE;
             hold_cnt_q      <= 7'd0;
             reconfig_rst_q  <= 1'b0;
             mgmt_write_q    <= 1'b0;
@@ -160,29 +156,15 @@ module cpu_pll_reconfig (
                 ST_WR_M: begin
                     if (!mgmt_waitrequest) begin
                         mgmt_write_q <= 1'b0;
-                        state_q      <= ST_GAP_M;
+                        state_q      <= ST_GAP_M_A;
                     end
                 end
 
-                ST_GAP_M: begin
-                    mgmt_addr_q  <= REG_C;
-                    mgmt_wdata_q <= c0_reg_val;
-                    mgmt_write_q <= 1'b1;
-                    state_q      <= ST_WR_C0;
+                ST_GAP_M_A: begin
+                    state_q <= ST_GAP_M_B;
                 end
 
-                ST_WR_C0: begin
-                    if (!mgmt_waitrequest) begin
-                        mgmt_write_q <= 1'b0;
-                        state_q      <= ST_GAP_C0_A;
-                    end
-                end
-
-                ST_GAP_C0_A: begin
-                    state_q <= ST_GAP_C0_B;
-                end
-
-                ST_GAP_C0_B: begin
+                ST_GAP_M_B: begin
                     mgmt_addr_q  <= REG_START;
                     mgmt_wdata_q <= 32'd0;
                     mgmt_write_q <= 1'b1;
@@ -235,13 +217,11 @@ module cpu_pll_reconfig (
     assign mgmt_waitrequest = 1'b0;
     assign reconfig_to_pll  = 64'd0;
 `else
-    pll_cfg u_pll_cfg (
+    pll_cfg_hdmi u_pll_cfg (
         .mgmt_clk          (clk_50m),
         .mgmt_reset        (rst),
         .mgmt_waitrequest  (mgmt_waitrequest),
-        .mgmt_read         (1'b0),
         .mgmt_write        (mgmt_write_q),
-        .mgmt_readdata     (),
         .mgmt_address      (mgmt_addr_q),
         .mgmt_writedata    (mgmt_wdata_q),
         .reconfig_to_pll   (reconfig_to_pll),

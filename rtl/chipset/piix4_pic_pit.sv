@@ -7,10 +7,12 @@
 // Port 0x61, Port 0x80, Port 0x92.
 // Reference: Intel PIIX4 Datasheet (290562-001), 8259A & 8254 Datasheets.
 
-module piix4_pic_pit (
+module piix4_pic_pit #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
-    input  logic [1:0]  cfg_cpu_freq,
+    input  logic [2:0]  cfg_cpu_freq,
 
     input  logic        io_valid,
     input  logic        io_we,
@@ -46,7 +48,7 @@ module piix4_pic_pit (
 );
 
     // -------------------------------------------------------------------------
-    // Shared 24-bit NCO: 80/75/90/100 MHz -> 3.579545 MHz (ACPI PMTMR) -> /3 = 1.193182 MHz (PIT)
+    // Shared 24-bit NCO: 80/85/90/100 MHz -> 3.579545 MHz (ACPI PMTMR) -> /3 = 1.193182 MHz (PIT)
     // -------------------------------------------------------------------------
     logic [23:0] nco_acc_q;
     logic [24:0] pmtmr_nco_inc;
@@ -55,10 +57,14 @@ module piix4_pic_pit (
 
     always_comb begin
         case (cfg_cpu_freq)
-            2'd0: pmtmr_nco_inc = 25'd750685; //  80.000 MHz
-            2'd1: pmtmr_nco_inc = 25'd800731; //  75.000 MHz
-            2'd2: pmtmr_nco_inc = 25'd667276; //  90.000 MHz
-            2'd3: pmtmr_nco_inc = 25'd600548; // 100.000 MHz
+            3'd0:    pmtmr_nco_inc = 25'd750685; //  80.000 MHz
+            3'd1:    pmtmr_nco_inc = 25'd706527; //  85.000 MHz
+            3'd2:    pmtmr_nco_inc = 25'd667276; //  90.000 MHz
+            3'd4:    pmtmr_nco_inc = 25'd545953; // 110.000 MHz
+            3'd5:    pmtmr_nco_inc = 25'd500457; // 120.000 MHz
+            3'd6:    pmtmr_nco_inc = 25'd632156; //  95.000 MHz
+            3'd7:    pmtmr_nco_inc = 25'd571951; // 105.000 MHz
+            default: pmtmr_nco_inc = 25'd600548; // 100.000 MHz
         endcase
     end
 
@@ -66,23 +72,27 @@ module piix4_pic_pit (
     assign pmtmr_tick = nco_next[24];
     assign pit_tick   = pmtmr_tick && (pit_div3_q == 2'd2);
 
-    // 3-cycle time-multiplexed PIT channel step (fires on pit_tick for ch 0, 1, 2)
-    logic [1:0] pit_step_q; // 0=idle, 1=ch0, 2=ch1, 3=ch2
+    // 9-cycle M10K-backed PIT channel step (3 cycles/ch on pit_tick for ch 0, 1, 2)
+    logic [2:0]  pit_init_q;     // 0..2: cnt[0..2]; 3..5: reload[0..2]; 6: done
+    logic [1:0]  pit_ch_q;       // active step channel (0..2)
+    logic [1:0]  pit_ph_q;       // 0=idle, 1=rd_cnt, 2=rd_rel, 3=wb_cnt
+    logic [15:0] pit_step_cnt_q; // shared: step cnt[sc] OR pending host reload write value
+    logic        pit_rel_pend_q; // 1 = write pit_step_cnt_q -> reload[pit_rel_ch_q]
+    logic [1:0]  pit_rel_ch_q;
+    logic [2:0]  pit_rb_lat_q;   // pending read-back count-latch channels
+    logic [2:0]  pit_rb_st_q;    // pending read-back status-latch channels
+    logic        pit_rb_ph_q;    // 0=read, 1=write
+    logic [1:0]  pit_rb_ch_q;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
             nco_acc_q  <= 24'd0;
             pit_div3_q <= 2'd0;
-            pit_step_q <= 2'd0;
         end else begin
             nco_acc_q <= nco_next[23:0];
             if (pmtmr_tick) begin
                 pit_div3_q <= (pit_div3_q == 2'd2) ? 2'd0 : (pit_div3_q + 2'd1);
             end
-            if (pit_tick)                pit_step_q <= 2'd1;
-            else if (pit_step_q == 2'd1) pit_step_q <= 2'd2;
-            else if (pit_step_q == 2'd2) pit_step_q <= 2'd3;
-            else                         pit_step_q <= 2'd0;
         end
     end
 
@@ -103,13 +113,24 @@ module piix4_pic_pit (
     assign nmi_out     = iochk_lat_q && !nmi_mask_70;
 
     // -------------------------------------------------------------------------
-    // 8254 3-Channel PIT (0x40..0x43) with single shared 16-bit ALU
+    // 8254 3-Channel PIT (0x40..0x43): 16x16 M10K (Port A R/W + Port B RO)
+    //   0..2: cnt[0..2], 4..6: reload[0..2], 8..10: latch[0..2], 12..14: {stat, wr_lsb}
     // -------------------------------------------------------------------------
-    logic [15:0] pit_cnt_q      [0:2];
-    logic [15:0] pit_reload_q   [0:2];
-    logic [15:0] pit_latch_q    [0:2];
+    (* ramstyle = "M10K" *) logic [15:0] pit_ram [0:15];
+    logic [3:0]  pit_a_addr, pit_b_addr;
+    logic        pit_a_we;
+    logic [15:0] pit_a_wdata, pit_rdata_a_q, pit_rdata_b_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (pit_a_we) pit_ram[pit_a_addr] <= pit_a_wdata;
+        pit_rdata_a_q <= pit_ram[pit_a_addr];
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        pit_rdata_b_q <= pit_ram[pit_b_addr];
+    end
+
     logic [2:0]  pit_latched_q;
-    logic [7:0]  pit_stat_q     [0:2];
     logic [2:0]  pit_stat_lat_q;
     logic [2:0]  pit_mode_q     [0:2];
     logic [1:0]  pit_rw_q       [0:2];
@@ -120,7 +141,6 @@ module piix4_pic_pit (
     logic [2:0]  pit_null_q;
     logic [2:0]  pit_armed_q;
     logic [2:0]  pit_gate_prev_q;
-    logic [7:0]  pit_wr_lsb_q   [0:2];
 
     logic [2:0] pit_gate;
     assign pit_gate    = {port61_q[0], 1'b1, 1'b1};
@@ -134,9 +154,9 @@ module piix4_pic_pit (
     logic [2:0]  sc_mode;
     logic        sc_out, sc_next_out, sc_ref_tog;
 
-    assign sc      = (pit_step_q == 2'd1) ? 2'd0 : ((pit_step_q == 2'd2) ? 2'd1 : 2'd2);
-    assign sc_cnt  = pit_cnt_q[sc];
-    assign sc_rel  = pit_reload_q[sc];
+    assign sc      = pit_ch_q;
+    assign sc_cnt  = pit_step_cnt_q;
+    assign sc_rel  = pit_rdata_a_q;
     assign sc_mode = pit_mode_q[sc];
     assign sc_out  = pit_out_q[sc];
 
@@ -312,26 +332,129 @@ module piix4_pic_pit (
     // -------------------------------------------------------------------------
     // I/O Decode & Read Mux
     // -------------------------------------------------------------------------
+    logic io_pg0, io_4dx;
     logic sel_pic_m, sel_pic_s, sel_elcr1, sel_elcr2;
     logic sel_pit, sel_port61, sel_port80, sel_port92;
 
-    assign sel_pic_m  = (io_addr == 16'h0020) || (io_addr == 16'h0021);
-    assign sel_pic_s  = (io_addr == 16'h00A0) || (io_addr == 16'h00A1);
-    assign sel_elcr1  = (io_addr == 16'h04D0);
-    assign sel_elcr2  = (io_addr == 16'h04D1);
-    assign sel_pit    = (io_addr >= 16'h0040) && (io_addr <= 16'h0043);
-    assign sel_port61 = (io_addr == 16'h0061);
-    assign sel_port80 = (io_addr == 16'h0080);
-    assign sel_port92 = (io_addr == 16'h0092);
+    assign io_pg0     = (io_addr[15:8] == 8'h00);
+    assign io_4dx     = (io_addr[15:4] == 12'h04D);
+    assign sel_pic_m  = io_pg0 && (io_addr[7:1] == 7'h10);
+    assign sel_pic_s  = io_pg0 && (io_addr[7:1] == 7'h50);
+    assign sel_elcr1  = io_4dx && (io_addr[3:0] == 4'h0);
+    assign sel_elcr2  = io_4dx && (io_addr[3:0] == 4'h1);
+    assign sel_pit    = io_pg0 && (io_addr[7:2] == 6'h10);
+    assign sel_port61 = io_pg0 && (io_addr[7:0] == 8'h61);
+    assign sel_port80 = io_pg0 && (io_addr[7:0] == 8'h80);
+    assign sel_port92 = io_pg0 && (io_addr[7:0] == 8'h92);
 
     assign io_claim = sel_pic_m | sel_pic_s | sel_elcr1 | sel_elcr2 |
                       sel_pit | sel_port61 | sel_port80 | sel_port92;
 
-    logic [7:0] io_rdata_comb;
-    always_ff @(posedge clk_cpu) begin
-        if (rst)          io_rdata <= 8'hFF;
-        else if (!io_valid) io_rdata <= io_rdata_comb;
+    logic [7:0] io_rdata_comb, io_rdata_q;
+    logic [1:0] pit_rd_sel_q; // 0=io_rdata_q, 1=pit_rdata_b_q[7:0], 2=pit_rdata_b_q[15:8]
+
+    // PIT M10K Port A (init, host writes, reload defer, read-back, step) & Port B (dedicated host read)
+    wire       pit_host_wr   = io_valid && io_we && sel_pit;
+    wire       pit_rb_active = (pit_rb_lat_q != 3'b000) || (pit_rb_st_q != 3'b000);
+    wire [1:0] pit_rb_pick   = pit_rb_lat_q[0] ? 2'd0 : pit_rb_lat_q[1] ? 2'd1 : pit_rb_lat_q[2] ? 2'd2 :
+                               pit_rb_st_q[0]  ? 2'd0 : pit_rb_st_q[1]  ? 2'd1 : 2'd2;
+    wire       pit_rb_is_lat = (pit_rb_lat_q != 3'b000);
+
+    logic [15:0] pit_host_wr_val;
+    logic        pit_host_wr_full;
+
+    always_comb begin
+        logic [1:0] ch;
+        logic [2:0] init_sub;
+        ch               = io_addr[1:0];
+        init_sub         = pit_init_q - 3'd3;
+        pit_host_wr_val  = (ch != 2'd3 && pit_rw_q[ch] == 2'b01) ? {8'h00, io_wdata} :
+                           (ch != 2'd3 && pit_rw_q[ch] == 2'b10) ? {io_wdata, 8'h00} :
+                                                                   {io_wdata, pit_rdata_b_q[7:0]};
+        pit_host_wr_full = pit_host_wr && (ch != 2'd3) && ((pit_rw_q[ch] != 2'b11) || pit_wr_hi_q[ch]);
+
+        // Port B: dedicated host pre-read (never collides with PIT step!)
+        pit_b_addr = 4'd0;
+        if (io_we) begin
+            pit_b_addr = (ch == 2'd3) ? {2'b00, io_wdata[7:6]} : {2'b11, ch};
+        end else if (ch != 2'd3) begin
+            pit_b_addr = pit_stat_lat_q[ch] ? {2'b11, ch} :
+                         pit_latched_q[ch]  ? {2'b10, ch} : {2'b00, ch};
+        end
+
+        // Port A: init > host write > pending reload write > read-back > PIT step
+        pit_a_addr  = 4'd0;
+        pit_a_we    = 1'b0;
+        pit_a_wdata = 16'd0;
+        if (pit_init_q != 3'd6) begin
+            pit_a_we    = 1'b1;
+            pit_a_addr  = (pit_init_q < 3'd3) ? {2'b00, pit_init_q[1:0]} : {2'b01, init_sub[1:0]};
+            pit_a_wdata = ((pit_init_q == 3'd1) || (pit_init_q == 3'd4)) ? 16'd18 : 16'd0;
+        end else if (pit_host_wr) begin
+            if (ch == 2'd3) begin
+                if ((io_wdata[7:6] != 2'b11) && (io_wdata[5:4] == 2'b00) && !pit_latched_q[io_wdata[7:6]]) begin
+                    pit_a_addr  = {2'b10, io_wdata[7:6]};
+                    pit_a_we    = 1'b1;
+                    pit_a_wdata = pit_rdata_b_q;
+                end
+            end else if (pit_host_wr_full) begin
+                pit_a_addr  = {2'b00, ch};
+                pit_a_we    = 1'b1;
+                pit_a_wdata = pit_host_wr_val;
+            end else begin
+                pit_a_addr  = {2'b11, ch};
+                pit_a_we    = 1'b1;
+                pit_a_wdata = {pit_rdata_b_q[15:8], io_wdata};
+            end
+        end else if (pit_rel_pend_q) begin
+            pit_a_addr  = {2'b01, pit_rel_ch_q};
+            pit_a_we    = 1'b1;
+            pit_a_wdata = pit_step_cnt_q;
+        end else if (pit_rb_active) begin
+            if (!pit_rb_ph_q) begin
+                pit_a_addr = pit_rb_is_lat ? {2'b00, pit_rb_pick} : {2'b11, pit_rb_pick};
+            end else if (pit_rb_lat_q[pit_rb_ch_q]) begin
+                pit_a_addr  = {2'b10, pit_rb_ch_q};
+                pit_a_we    = 1'b1;
+                pit_a_wdata = pit_rdata_a_q;
+            end else begin
+                pit_a_addr  = {2'b11, pit_rb_ch_q};
+                pit_a_we    = 1'b1;
+                pit_a_wdata = {{pit_out_q[pit_rb_ch_q], pit_null_q[pit_rb_ch_q],
+                                pit_rw_q[pit_rb_ch_q], pit_mode_q[pit_rb_ch_q],
+                                pit_bcd_q[pit_rb_ch_q]}, pit_rdata_a_q[7:0]};
+            end
+        end else if (pit_ph_q == 2'd1) begin
+            pit_a_addr = {2'b00, pit_ch_q};
+        end else if (pit_ph_q == 2'd2) begin
+            pit_a_addr = {2'b01, pit_ch_q};
+        end else if (pit_ph_q == 2'd3) begin
+            pit_a_addr  = {2'b00, pit_ch_q};
+            pit_a_we    = 1'b1;
+            pit_a_wdata = sc_next_cnt;
+        end
     end
+
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            io_rdata_q   <= 8'hFF;
+            pit_rd_sel_q <= 2'd0;
+        end else if (!io_valid) begin
+            io_rdata_q <= io_rdata_comb;
+            if (sel_pit && (io_addr[1:0] != 2'd3)) begin
+                automatic logic [1:0] ch = io_addr[1:0];
+                if (pit_stat_lat_q[ch] || (pit_rw_q[ch] == 2'b10) || ((pit_rw_q[ch] == 2'b11) && pit_rd_hi_q[ch]))
+                    pit_rd_sel_q <= 2'd2;
+                else
+                    pit_rd_sel_q <= 2'd1;
+            end else begin
+                pit_rd_sel_q <= 2'd0;
+            end
+        end
+    end
+
+    assign io_rdata = (pit_rd_sel_q == 2'd1) ? pit_rdata_b_q[7:0] :
+                      (pit_rd_sel_q == 2'd2) ? pit_rdata_b_q[15:8] : io_rdata_q;
 
     always_comb begin
         io_rdata_comb = 8'hFF;
@@ -345,13 +468,6 @@ module piix4_pic_pit (
             io_rdata_comb = elcr1_q;
         end else if (sel_elcr2) begin
             io_rdata_comb = elcr2_q;
-        end else if (sel_pit && (io_addr[1:0] != 2'd3)) begin
-            automatic logic [1:0]  ch     = io_addr[1:0];
-            automatic logic [15:0] rd_val = pit_latched_q[ch] ? pit_latch_q[ch] : pit_cnt_q[ch];
-            if (pit_stat_lat_q[ch])         io_rdata_comb = pit_stat_q[ch];
-            else if (pit_rw_q[ch] == 2'b01) io_rdata_comb = rd_val[7:0];
-            else if (pit_rw_q[ch] == 2'b10) io_rdata_comb = rd_val[15:8];
-            else                            io_rdata_comb = pit_rd_hi_q[ch] ? rd_val[15:8] : rd_val[7:0];
         end else if (sel_port61) begin
             io_rdata_comb = {1'b0, iochk_lat_q, pit_out_q[2], refresh_tog_q, port61_q};
         end else if (sel_port80) begin
@@ -385,13 +501,12 @@ module piix4_pic_pit (
             s_icw2_q <= 5'h0E; s_icw4_q <= 5'h01; s_icw_step_q <= 2'd0;
             s_need_icw4_q <= 1'b0; s_read_isr_q <= 1'b0; s_poll_q <= 1'b0; s_smm_q <= 1'b0; s_prio_q <= 3'd0;
             s_int_q <= 1'b0; s_hi_cand_q <= 3'd0; pic_s_wr_d1_q <= 1'b0;
+            pit_init_q <= 3'd0; pit_ch_q <= 2'd0; pit_ph_q <= 2'd0; pit_step_cnt_q <= 16'd0;
+            pit_rel_pend_q <= 1'b0; pit_rel_ch_q <= 2'd0;
+            pit_rb_lat_q <= 3'b000; pit_rb_st_q <= 3'b000; pit_rb_ph_q <= 1'b0; pit_rb_ch_q <= 2'd0;
 
             for (int c = 0; c < 3; c = c + 1) begin
-                pit_cnt_q[c]       <= (c == 1) ? 16'd18 : 16'd0;
-                pit_reload_q[c]    <= (c == 1) ? 16'd18 : 16'd0;
-                pit_latch_q[c]     <= 16'd0;
                 pit_latched_q[c]   <= 1'b0;
-                pit_stat_q[c]      <= 8'h00;
                 pit_stat_lat_q[c]  <= 1'b0;
                 pit_mode_q[c]      <= (c == 1) ? 3'd2 : 3'd3;
                 pit_rw_q[c]        <= 2'b11;
@@ -402,12 +517,14 @@ module piix4_pic_pit (
                 pit_null_q[c]      <= (c == 1) ? 1'b0 : 1'b1;
                 pit_armed_q[c]     <= (c == 1) ? 1'b1 : 1'b0;
                 pit_gate_prev_q[c] <= (c == 2) ? 1'b0 : 1'b1;
-                pit_wr_lsb_q[c]    <= 8'h00;
             end
         end else begin
             if (kbc_rc_pulse)            init_cnt_q <= 4'd15;
             else if (init_cnt_q != 4'd0) init_cnt_q <= init_cnt_q - 4'd1;
-            if (kbc_a20_we)              kbc_a20_q  <= kbc_a20_gate;
+            if (kbc_a20_we) begin
+                kbc_a20_q <= kbc_a20_gate;
+                if (DOS_ULTIMATE && !kbc_a20_gate) port92_q[1] <= 1'b0;
+            end
             if (!isa_iochk_n && !port61_q[3]) iochk_lat_q <= 1'b1;
 
             s_int_q       <= !inta_req && s_int;
@@ -434,12 +551,51 @@ module piix4_pic_pit (
                 end
             end
 
-            // Time-shared 16-bit PIT channel step (1 channel per cycle for 3 cycles on pit_tick)
-            if (pit_step_q != 2'd0) begin
-                pit_gate_prev_q[sc] <= pit_gate[sc];
-                pit_cnt_q[sc]       <= sc_next_cnt;
-                pit_out_q[sc]       <= sc_next_out;
-                if (sc_ref_tog) refresh_tog_q <= ~refresh_tog_q;
+            // M10K-backed PIT init, reload defer, read-back copy, and 3-cycle-per-channel step
+            if (pit_init_q != 3'd6) begin
+                pit_init_q <= pit_init_q + 3'd1;
+            end else begin
+                if (pit_tick && (pit_ph_q == 2'd0)) begin
+                    pit_ch_q <= 2'd0;
+                    pit_ph_q <= 2'd1;
+                end
+
+                if (pit_host_wr) begin
+                    if (pit_ph_q != 2'd0) pit_ph_q <= 2'd1;
+                    pit_rb_ph_q <= 1'b0;
+                    if (pit_host_wr_full) begin
+                        pit_rel_pend_q <= 1'b1;
+                        pit_rel_ch_q   <= io_addr[1:0];
+                        pit_step_cnt_q <= pit_host_wr_val;
+                    end
+                end else if (pit_rel_pend_q) begin
+                    pit_rel_pend_q <= 1'b0;
+                    if (pit_ph_q != 2'd0) pit_ph_q <= 2'd1;
+                    pit_rb_ph_q <= 1'b0;
+                end else if (pit_rb_active) begin
+                    if (pit_ph_q != 2'd0) pit_ph_q <= 2'd1;
+                    if (!pit_rb_ph_q) begin
+                        pit_rb_ch_q <= pit_rb_pick;
+                        pit_rb_ph_q <= 1'b1;
+                    end else begin
+                        if (pit_rb_lat_q[pit_rb_ch_q]) pit_rb_lat_q[pit_rb_ch_q] <= 1'b0;
+                        else                           pit_rb_st_q[pit_rb_ch_q]  <= 1'b0;
+                        pit_rb_ph_q <= 1'b0;
+                    end
+                end else if (pit_ph_q != 2'd0) begin
+                    if (pit_ph_q == 2'd1) begin
+                        pit_ph_q <= 2'd2;
+                    end else if (pit_ph_q == 2'd2) begin
+                        pit_step_cnt_q <= pit_rdata_a_q;
+                        pit_ph_q       <= 2'd3;
+                    end else begin
+                        pit_gate_prev_q[sc] <= pit_gate[sc];
+                        pit_out_q[sc]       <= sc_next_out;
+                        if (sc_ref_tog) refresh_tog_q <= ~refresh_tog_q;
+                        if (pit_ch_q == 2'd2) pit_ph_q <= 2'd0;
+                        else begin pit_ch_q <= pit_ch_q + 2'd1; pit_ph_q <= 2'd1; end
+                    end
+                end
             end
 
             if (io_valid) begin
@@ -513,11 +669,10 @@ module piix4_pic_pit (
                                 for (int c = 0; c < 3; c = c + 1) begin
                                     if (io_wdata[c + 1]) begin
                                         if (!io_wdata[5] && !pit_latched_q[c]) begin
-                                            pit_latch_q[c] <= pit_cnt_q[c]; pit_latched_q[c] <= 1'b1; pit_rd_hi_q[c] <= 1'b0;
+                                            pit_rb_lat_q[c] <= 1'b1; pit_latched_q[c] <= 1'b1; pit_rd_hi_q[c] <= 1'b0;
                                         end
                                         if (!io_wdata[4] && !pit_stat_lat_q[c]) begin
-                                            pit_stat_q[c] <= {pit_out_q[c], pit_null_q[c], pit_rw_q[c], pit_mode_q[c], pit_bcd_q[c]};
-                                            pit_stat_lat_q[c] <= 1'b1;
+                                            pit_rb_st_q[c] <= 1'b1; pit_stat_lat_q[c] <= 1'b1;
                                         end
                                     end
                                 end
@@ -525,7 +680,7 @@ module piix4_pic_pit (
                                 automatic logic [1:0] ch = io_wdata[7:6];
                                 if (io_wdata[5:4] == 2'b00) begin
                                     if (!pit_latched_q[ch]) begin
-                                        pit_latch_q[ch] <= pit_cnt_q[ch]; pit_latched_q[ch] <= 1'b1; pit_rd_hi_q[ch] <= 1'b0;
+                                        pit_latched_q[ch] <= 1'b1; pit_rd_hi_q[ch] <= 1'b0;
                                     end
                                 end else begin
                                     pit_rw_q[ch] <= io_wdata[5:4]; pit_mode_q[ch] <= io_wdata[3:1]; pit_bcd_q[ch] <= io_wdata[0];
@@ -536,19 +691,14 @@ module piix4_pic_pit (
                             end
                         end else begin
                             automatic logic [1:0] ch = io_addr[1:0];
-                            case (pit_rw_q[ch])
-                                2'b01: begin pit_reload_q[ch] <= {8'h00, io_wdata}; pit_cnt_q[ch] <= {8'h00, io_wdata}; pit_null_q[ch] <= 1'b0; pit_armed_q[ch] <= 1'b1; end
-                                2'b10: begin pit_reload_q[ch] <= {io_wdata, 8'h00}; pit_cnt_q[ch] <= {io_wdata, 8'h00}; pit_null_q[ch] <= 1'b0; pit_armed_q[ch] <= 1'b1; end
-                                default: begin
-                                    if (!pit_wr_hi_q[ch]) begin
-                                        pit_wr_lsb_q[ch] <= io_wdata; pit_wr_hi_q[ch] <= 1'b1;
-                                        if (pit_mode_q[ch] == 3'd0) begin pit_armed_q[ch] <= 1'b0; pit_out_q[ch] <= 1'b0; end
-                                    end else begin
-                                        pit_reload_q[ch] <= {io_wdata, pit_wr_lsb_q[ch]}; pit_cnt_q[ch] <= {io_wdata, pit_wr_lsb_q[ch]};
-                                        pit_wr_hi_q[ch] <= 1'b0; pit_null_q[ch] <= 1'b0; pit_armed_q[ch] <= 1'b1;
-                                    end
-                                end
-                            endcase
+                            if ((pit_rw_q[ch] == 2'b11) && !pit_wr_hi_q[ch]) begin
+                                pit_wr_hi_q[ch] <= 1'b1;
+                                if (pit_mode_q[ch] == 3'd0) begin pit_armed_q[ch] <= 1'b0; pit_out_q[ch] <= 1'b0; end
+                            end else begin
+                                pit_wr_hi_q[ch] <= 1'b0; pit_null_q[ch] <= 1'b0; pit_armed_q[ch] <= 1'b1;
+                                if (DOS_ULTIMATE && (pit_rw_q[ch] != 2'b11) && (pit_mode_q[ch] == 3'd0))
+                                    pit_out_q[ch] <= 1'b0;
+                            end
                         end
                     end
 

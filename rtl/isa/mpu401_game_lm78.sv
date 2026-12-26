@@ -6,10 +6,13 @@
 // Reference: Roland MPU-401 Technical Reference, Creative AWE32 Dev Info,
 //            IBM PC Game Control Adapter Tech Ref, National Semiconductor LM78 Datasheet.
 
-module mpu401_game_lm78 (
+module mpu401_game_lm78 #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
-    input  logic [1:0]  cfg_cpu_freq,
+    input  logic [2:0]  cfg_cpu_freq,
+    input  logic        cfg_pci_div3,
     input  logic        rst,
     input  logic        io_sel_mpu,    // 0x330..0x331
     input  logic        io_sel_game,   // 0x201
@@ -33,30 +36,50 @@ module mpu401_game_lm78 (
     // 1. MPU-401 (0x330/0x331) + AWE32 MFBEN Loopback + 31,250-baud MIDI TX
     // -------------------------------------------------------------------------
     logic [10:0] midi_bit_max;
-    logic [7:0]  dds_pre_max;
+    logic [8:0]  dds_pre_max;
     logic [6:0]  usec_div_max;
     logic        dds_half_q;
 
     always_comb begin
         case (cfg_cpu_freq)
-            2'd0: begin //  80 MHz clk_cpu / 40.00 MHz pci_ce
-                midi_bit_max = 11'd1279;
-                dds_pre_max  = 8'd199;
+            3'd0: begin //  80 MHz clk_cpu / 40.00 or 26.67 MHz pci_ce
+                midi_bit_max = cfg_pci_div3 ? 11'd852  : 11'd1279;
+                dds_pre_max  = 9'd199;
                 usec_div_max = 7'd79;
             end
-            2'd1: begin //  75 MHz clk_cpu / 37.50 MHz pci_ce
-                midi_bit_max = 11'd1199;
-                dds_pre_max  = dds_half_q ? 8'd187 : 8'd186;
-                usec_div_max = 7'd74;
+            3'd1: begin //  85 MHz clk_cpu / 42.50 or 28.33 MHz pci_ce
+                midi_bit_max = cfg_pci_div3 ? 11'd906  : 11'd1359;
+                dds_pre_max  = dds_half_q   ? 9'd212   : 9'd211;
+                usec_div_max = 7'd84;
             end
-            2'd2: begin //  90 MHz clk_cpu / 30.00 MHz pci_ce
+            3'd2: begin //  90 MHz clk_cpu / 30.00 MHz pci_ce
                 midi_bit_max = 11'd959;
-                dds_pre_max  = 8'd224;
+                dds_pre_max  = 9'd224;
                 usec_div_max = 7'd89;
             end
-            2'd3: begin // 100 MHz clk_cpu / 33.33 MHz pci_ce
+            3'd4: begin // 110 MHz clk_cpu / 36.67 MHz pci_ce
+                midi_bit_max = 11'd1172;
+                dds_pre_max  = 9'd274;
+                usec_div_max = 7'd109;
+            end
+            3'd5: begin // 120 MHz clk_cpu / 40.00 MHz pci_ce
+                midi_bit_max = 11'd1279;
+                dds_pre_max  = 9'd299;
+                usec_div_max = 7'd119;
+            end
+            3'd6: begin //  95 MHz clk_cpu / 31.67 MHz pci_ce
+                midi_bit_max = 11'd1012;
+                dds_pre_max  = dds_half_q ? 9'd237 : 9'd236;
+                usec_div_max = 7'd94;
+            end
+            3'd7: begin // 105 MHz clk_cpu / 35.00 MHz pci_ce
+                midi_bit_max = 11'd1119;
+                dds_pre_max  = dds_half_q ? 9'd262 : 9'd261;
+                usec_div_max = 7'd104;
+            end
+            default: begin // 100 MHz clk_cpu / 33.33 MHz pci_ce
                 midi_bit_max = 11'd1066;
-                dds_pre_max  = 8'd249;
+                dds_pre_max  = 9'd249;
                 usec_div_max = 7'd99;
             end
         endcase
@@ -101,19 +124,24 @@ module mpu401_game_lm78 (
     logic       ovf_req_q;
     logic       c2h_req_q;
 
-    // Zero-DSP 192-PPQN tempo DDS: exact 400 kHz prescaler on clk_cpu, acc mod 1,000,000.
-    logic [7:0]  dds_pre_q;
+    // DSP-backed 192-PPQN tempo DDS: exact 400 kHz prescaler on clk_cpu, acc mod 1,000,000.
+    logic [8:0]  dds_pre_q;
     logic [19:0] dds_acc_q;
     logic        tempo_pend_q;
+    logic [10:0] tempo_x_k_q;
 
-    wire [10:0] tempo_x_k = (timebase_k_q[3] ? {tempo_q, 3'b000} : 11'd0) +
-                            (timebase_k_q[2] ? {1'b0, tempo_q, 2'b00} : 11'd0) +
-                            (timebase_k_q[1] ? {2'b00, tempo_q, 1'b0} : 11'd0) +
-                            (timebase_k_q[0] ? {3'b000, tempo_q} : 11'd0);
+    // 0-DSP 4-bit shift-add for tempo_q * timebase_k_q (registered into tempo_x_k_q).
+    wire [11:0] tempo_mul_w = (timebase_k_q[0] ? {4'd0, tempo_q}         : 12'd0) +
+                              (timebase_k_q[1] ? {3'd0, tempo_q, 1'b0}   : 12'd0) +
+                              (timebase_k_q[2] ? {2'd0, tempo_q, 2'b00}  : 12'd0) +
+                              (timebase_k_q[3] ? {1'b0, tempo_q, 3'b000} : 12'd0);
+    wire [10:0] tempo_x_k = tempo_x_k_q;
 
     wire        dds_pre_hit    = (dds_pre_q >= dds_pre_max);
     wire [20:0] dds_acc_next   = {1'b0, dds_acc_q} + {10'd0, tempo_x_k};
-    wire        tempo_tick_raw = dds_pre_hit && (dds_acc_next >= 21'd1000000);
+    wire [20:0] dds_acc_sub    = dds_acc_next - 21'd1000000;
+    wire        dds_acc_ovf    = ~dds_acc_sub[20];
+    wire        tempo_tick_raw = dds_pre_hit && dds_acc_ovf;
     wire        tempo_tick     = tempo_tick_raw || tempo_pend_q;
 
     typedef enum logic [2:0] {
@@ -127,7 +155,7 @@ module mpu401_game_lm78 (
         HEXP_SYSEX      = 3'd7
     } mpu_hexp_e;
 
-    mpu_hexp_e  hexp_q;
+    mpu_hexp_e   hexp_q;
     logic       send_only_q;     // 1 = 0xD0..0xD7/0xDF direct send (does not re-arm track counter)
     logic [7:0] pending_cmd_q;
     logic [2:0] cur_trk_q;
@@ -202,7 +230,7 @@ module mpu401_game_lm78 (
         end
     end
 
-    sio_fifo_m10k #(.WIDTH(8)) u_tx_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_tx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (1'b0),
@@ -261,7 +289,7 @@ module mpu401_game_lm78 (
 
     wire rx_pop_ev = mpu_normal_rd_data && !rx_empty;
 
-    sio_fifo_m10k #(.WIDTH(8)) u_rx_fifo (
+    sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_rx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (mpu_reset_cmd),
@@ -284,55 +312,105 @@ module mpu401_game_lm78 (
 
     logic [6:0]  usec_div_q;
     logic [10:0] rc_cnt_q [0:3];
-    wire [1:0]   rc_idx_w = usec_div_q[1:0];
-    wire         rc_step  = (usec_div_q[6:2] == 5'd0);
-    wire [10:0]  rc_cur_w = rc_cnt_q[rc_idx_w];
+    logic [3:0]  rc_busy_q;
+    logic [2:0]  rc_load_q;
+    wire [1:0]   rc_idx_w      = usec_div_q[1:0];
+    wire         rc_step       = (usec_div_q[6:2] == 5'd0);
+    wire [10:0]  rc_cur_w      = rc_cnt_q[rc_idx_w];
+    wire [1:0]   rc_load_idx_w = rc_load_q[1:0];
 
-    function automatic logic [7:0] map_axis(
-        input logic [7:0] analog_s8,
-        input logic       dig_min,
-        input logic       dig_max
-    );
-        if (analog_s8 != 8'h00) return analog_s8 ^ 8'h80;
-        else if (dig_min)       return 8'd0;
-        else if (dig_max)       return 8'd255;
-        else                    return 8'd128;
-    endfunction
+    logic [7:0]  rc_an_mux;
+    logic        rc_dmin_mux, rc_dmax_mux;
+    always_comb begin
+        case (rc_load_idx_w)
+            2'd0:    begin rc_an_mux = joy_a0[7:0];  rc_dmin_mux = joy0[1]; rc_dmax_mux = joy0[0]; end
+            2'd1:    begin rc_an_mux = joy_a0[15:8]; rc_dmin_mux = joy0[3]; rc_dmax_mux = joy0[2]; end
+            2'd2:    begin rc_an_mux = joy_a1[7:0];  rc_dmin_mux = joy1[1]; rc_dmax_mux = joy1[0]; end
+            default: begin rc_an_mux = joy_a1[15:8]; rc_dmin_mux = joy1[3]; rc_dmax_mux = joy1[2]; end
+        endcase
+    end
 
-    wire [7:0] axis_u0 = map_axis(joy_a0[7:0],  joy0[1], joy0[0]);
-    wire [7:0] axis_u1 = map_axis(joy_a0[15:8], joy0[3], joy0[2]);
-    wire [7:0] axis_u2 = map_axis(joy_a1[7:0],  joy1[1], joy1[0]);
-    wire [7:0] axis_u3 = map_axis(joy_a1[15:8], joy1[3], joy1[2]);
+    wire [7:0]  axis_u_mux   = (rc_an_mux != 8'h00) ? (rc_an_mux ^ 8'h80) :
+                               rc_dmin_mux ? 8'd0 : (rc_dmax_mux ? 8'd255 : 8'd128);
+    wire [10:0] rc_load_val  = {({1'b0, axis_u_mux} + 9'd6), 2'b00};
 
     wire [3:0] game_btns_n    = {~(joy1[5] | joy0[7]), ~(joy1[4] | joy0[6]), ~joy0[5], ~joy0[4]};
-    wire [3:0] game_axes_busy = {(rc_cnt_q[3] != 11'd0), (rc_cnt_q[2] != 11'd0),
-                                 (rc_cnt_q[1] != 11'd0), (rc_cnt_q[0] != 11'd0)};
-    wire [7:0] game_rdata     = {game_btns_n, game_axes_busy};
+    wire [7:0] game_rdata     = {game_btns_n, rc_busy_q};
 
     // -------------------------------------------------------------------------
-    // 3. LM78 Hardware Monitor Stub (0x295 Index / 0x296 Data)
+    // 3. LM78 Hardware Monitor Stub (0x295/0x296) + MPU-401 Command Decode ROM
+    //    Shared 512x8 True-Dual-Port M10K (1 M10K total: 0..255 LM78, 256..511 MPU)
     // -------------------------------------------------------------------------
     logic [7:0] lm78_idx_q;
     logic [7:0] lm78_cfg_q;
     logic [7:0] lm78_fandiv_q;
     logic [7:0] lm78_sba_q;
 
-    (* romstyle = "M10K" *) logic [7:0] lm78_rom [0:255];
-    logic [7:0] lm78_rom_q;
+    localparam logic [4:0]
+        MC_NONE  = 5'd0,  MC_FF    = 5'd1,  MC_3F    = 5'd2,  MC_05    = 5'd3,
+        MC_0A    = 5'd4,  MC_0B    = 5'd5,  MC_22    = 5'd6,  MC_REC0  = 5'd7,
+        MC_8E    = 5'd8,  MC_8F    = 5'd9,  MC_94    = 5'd10, MC_95    = 5'd11,
+        MC_A0A7  = 5'd12, MC_AB    = 5'd13, MC_AC    = 5'd14, MC_AD    = 5'd15,
+        MC_AF    = 5'd16, MC_B8    = 5'd17, MC_BA    = 5'd18, MC_D0D7  = 5'd19,
+        MC_DF    = 5'd20, MC_PARAM = 5'd21, MC_TB    = 5'd22;
+
+    (* romstyle = "M10K" *) logic [7:0] mpu_lm78_rom [0:511];
+    logic [7:0] lm78_rom_q, mpu_cmd_dec_q;
 
     initial begin
-        for (int i = 0; i < 256; i = i + 1) lm78_rom[i] = 8'h00;
-        lm78_rom[8'h20] = 8'hAF; lm78_rom[8'h21] = 8'h9C;
-        lm78_rom[8'h22] = 8'hCE; lm78_rom[8'h23] = 8'hBA;
-        lm78_rom[8'h24] = 8'hBC; lm78_rom[8'h25] = 8'h48;
-        lm78_rom[8'h26] = 8'h78; lm78_rom[8'h27] = 8'h23;
-        lm78_rom[8'h28] = 8'hE1; lm78_rom[8'h29] = 8'hE1;
-        lm78_rom[8'h2A] = 8'hFF; lm78_rom[8'h49] = 8'h40;
+        for (int i = 0; i < 512; i = i + 1) mpu_lm78_rom[i] = 8'h00;
+        mpu_lm78_rom[9'h020] = 8'hAF; mpu_lm78_rom[9'h021] = 8'h9C;
+        mpu_lm78_rom[9'h022] = 8'hCE; mpu_lm78_rom[9'h023] = 8'hBA;
+        mpu_lm78_rom[9'h024] = 8'hBC; mpu_lm78_rom[9'h025] = 8'h48;
+        mpu_lm78_rom[9'h026] = 8'h78; mpu_lm78_rom[9'h027] = 8'h23;
+        mpu_lm78_rom[9'h028] = 8'hE1; mpu_lm78_rom[9'h029] = 8'hE1;
+        mpu_lm78_rom[9'h02A] = 8'hFF; mpu_lm78_rom[9'h049] = 8'h40;
+
+        for (int i = 0; i < 256; i = i + 1) begin
+            logic [7:0] b;
+            logic [4:0] act;
+            logic       clr_t;
+            b     = i[7:0];
+            act   = MC_NONE;
+            clr_t = 1'b0;
+            case (b)
+                8'hFF: begin act = MC_FF; clr_t = 1'b1; end
+                8'h3F: act = MC_3F;
+                8'h05: act = MC_05;
+                8'h0A: begin act = MC_0A; clr_t = 1'b1; end
+                8'h0B: act = MC_0B;
+                8'h22: act = MC_22;
+                8'h11, 8'h12: act = MC_REC0;
+                8'h8E: act = MC_8E;
+                8'h8F: act = MC_8F;
+                8'h94: act = MC_94;
+                8'h95: act = MC_95;
+                8'hA0, 8'hA1, 8'hA2, 8'hA3,
+                8'hA4, 8'hA5, 8'hA6, 8'hA7: act = MC_A0A7;
+                8'hAB: act = MC_AB;
+                8'hAC: act = MC_AC;
+                8'hAD: act = MC_AD;
+                8'hAF: act = MC_AF;
+                8'hB8: begin act = MC_B8; clr_t = 1'b1; end
+                8'hBA: act = MC_BA;
+                8'hD0, 8'hD1, 8'hD2, 8'hD3,
+                8'hD4, 8'hD5, 8'hD6, 8'hD7: act = MC_D0D7;
+                8'hDF: act = MC_DF;
+                8'hE0, 8'hE1, 8'hE2, 8'hE4, 8'hE6,
+                8'hE7, 8'hEC, 8'hED, 8'hEE, 8'hEF: act = MC_PARAM;
+                default: if ((b >= 8'hC2) && (b <= 8'hC8)) act = MC_TB;
+            endcase
+            mpu_lm78_rom[{1'b1, b}] = {2'b00, clr_t, act};
+        end
     end
 
     always_ff @(posedge clk_cpu) begin
-        lm78_rom_q <= lm78_rom[lm78_idx_q];
+        lm78_rom_q    <= mpu_lm78_rom[{1'b0, lm78_idx_q}];
+        mpu_cmd_dec_q <= mpu_lm78_rom[{1'b1, io_wdata}];
     end
+
+    wire [4:0] mpu_cmd_act = mpu_cmd_dec_q[4:0];
+    wire       mpu_cmd_clr = mpu_cmd_dec_q[5];
 
     wire [7:0] lm78_data_val = (lm78_idx_q == 8'h40) ? lm78_cfg_q    :
                                (lm78_idx_q == 8'h47) ? lm78_fandiv_q :
@@ -444,10 +522,11 @@ module mpu401_game_lm78 (
             ovf_cnt_q       <= 8'd0;
             ovf_req_q       <= 1'b0;
             c2h_req_q       <= 1'b0;
-            dds_pre_q       <= 8'd0;
+            dds_pre_q       <= 9'd0;
             dds_half_q      <= 1'b0;
             dds_acc_q       <= 20'd0;
             tempo_pend_q    <= 1'b0;
+            tempo_x_k_q     <= 11'd500;
             hexp_q          <= HEXP_NONE;
             send_only_q     <= 1'b0;
             pending_cmd_q   <= 8'h00;
@@ -469,6 +548,8 @@ module mpu401_game_lm78 (
             mpu_normal_wr_data <= 1'b0;
             mpu_normal_wr_cmd  <= 1'b0;
             mpu_wr_byte_q      <= 8'h00;
+            rc_busy_q          <= 4'h0;
+            rc_load_q          <= 3'd0;
             for (int i = 0; i < 4; i = i + 1) rc_cnt_q[i] <= 11'd0;
         end else begin
             mpu_normal_wr_data <= mpu_wr_data && !awe_mfben;
@@ -510,21 +591,28 @@ module mpu401_game_lm78 (
             end
 
             // ---- Tempo DDS ----
+            tempo_x_k_q <= tempo_mul_w[10:0];
             if (dds_pre_hit) begin
-                dds_pre_q  <= 8'd0;
+                dds_pre_q  <= 9'd0;
                 dds_half_q <= ~dds_half_q;
-                dds_acc_q  <= (dds_acc_next >= 21'd1000000) ?
-                              (dds_acc_next[19:0] - 20'd1000000) : dds_acc_next[19:0];
+                dds_acc_q  <= dds_acc_ovf ? dds_acc_sub[19:0] : dds_acc_next[19:0];
             end else begin
-                dds_pre_q <= dds_pre_q + 8'd1;
+                dds_pre_q <= dds_pre_q + 9'd1;
             end
             if (tempo_tick_raw && (mpu_normal_wr_cmd || (mpu_normal_wr_data && !uart_mode_q))) begin
                 tempo_pend_q <= 1'b1;
             end
 
-            // ---- Mutually-exclusive MPU-401 control updates ----
+            // ---- Mutually-exclusive MPU-401 control updates (pre-decoded via mpu_lm78_rom) ----
             if (mpu_normal_wr_cmd) begin
-                if (mpu_wr_byte_q == 8'hFF) begin
+                if (mpu_cmd_clr && (!uart_mode_q || (mpu_cmd_act == MC_FF))) begin
+                    trk_scan_busy_q <= 1'b1;
+                    trk_scan_ph_q   <= 1'b0;
+                    trk_clr_q       <= 1'b1;
+                    trk_clr_dlen_q  <= 1'b0;
+                    trk_scan_idx_q  <= 3'd0;
+                end
+                if (mpu_cmd_act == MC_FF) begin
                     uart_mode_q     <= 1'b0;
                     play_active_q   <= 1'b0;
                     rec_active_q    <= 1'b0;
@@ -537,11 +625,6 @@ module mpu401_game_lm78 (
                     trk_wait_q      <= 8'h00;
                     trk_ended_q     <= 8'h00;
                     all_end_sent_q  <= 1'b0;
-                    trk_scan_busy_q <= 1'b1;
-                    trk_scan_ph_q   <= 1'b0;
-                    trk_clr_q       <= 1'b1;
-                    trk_clr_dlen_q  <= 1'b0;
-                    trk_scan_idx_q  <= 3'd0;
                     cond_cnt_q      <= 8'd0;
                     cond_req_q      <= 1'b0;
                     cond_wait_q     <= 1'b0;
@@ -555,73 +638,46 @@ module mpu401_game_lm78 (
                 end else if (!uart_mode_q) begin
                     resp_stg_q[0]  <= 8'hFE;
                     resp_stg_cnt_q <= 2'd1;
-                    if (mpu_wr_byte_q == 8'h3F) begin
-                        uart_mode_q     <= 1'b1;
-                        play_active_q   <= 1'b0;
-                        rec_active_q    <= 1'b0;
-                        trk_scan_busy_q <= 1'b0;
-                        trk_clr_q       <= 1'b0;
-                        hexp_q          <= HEXP_NONE;
-                    end else begin
-                        case (mpu_wr_byte_q)
-                            8'h05: play_active_q <= 1'b0;
-                            8'h0A: begin
-                                play_active_q   <= 1'b1;
-                                trk_ended_q     <= 8'h00;
-                                trk_wait_q      <= 8'h00;
-                                trk_req_q       <= active_tracks_q;
-                                all_end_sent_q  <= 1'b0;
-                                trk_scan_busy_q <= 1'b1;
-                                trk_scan_ph_q   <= 1'b0;
-                                trk_clr_q       <= 1'b1;
-                                trk_clr_dlen_q  <= 1'b0;
-                                trk_scan_idx_q  <= 3'd0;
-                                cond_wait_q     <= 1'b0;
-                                cond_req_q      <= cond_en_q;
-                                cond_cnt_q      <= 8'd0;
-                            end
-                            8'h0B: play_active_q <= 1'b1;
-                            8'h22: begin rec_active_q <= 1'b1; ovf_cnt_q <= 8'd0; end
-                            8'h11, 8'h12: rec_active_q <= 1'b0;
-                            8'h8E: cond_en_q <= 1'b0;
-                            8'h8F: cond_en_q <= 1'b1;
-                            8'h94: c2h_en_q  <= 1'b0;
-                            8'h95: begin c2h_en_q <= 1'b1; c2h_cnt_q <= (c2h_rate_q == 8'd0) ? 8'd1 : c2h_rate_q; end
-                            8'hA0, 8'hA1, 8'hA2, 8'hA3,
-                            8'hA4, 8'hA5, 8'hA6, 8'hA7: begin
-                                resp_load_trk_q <= 1'b1;
-                                resp_stg_cnt_q  <= 2'd2;
-                            end
-                            8'hAB: begin resp_stg_q[1] <= ovf_cnt_q; resp_stg_cnt_q <= 2'd2; ovf_cnt_q <= 8'd0; end
-                            8'hAC: begin resp_stg_q[1] <= 8'h15;     resp_stg_cnt_q <= 2'd2; end
-                            8'hAD: begin resp_stg_q[1] <= 8'h01;     resp_stg_cnt_q <= 2'd2; end
-                            8'hAF: begin resp_stg_q[1] <= tempo_q;   resp_stg_cnt_q <= 2'd2; end
-                            8'hB8: begin
-                                cond_cnt_q      <= 8'd0;
-                                trk_scan_busy_q <= 1'b1;
-                                trk_scan_ph_q   <= 1'b0;
-                                trk_clr_q       <= 1'b1;
-                                trk_clr_dlen_q  <= 1'b0;
-                                trk_scan_idx_q  <= 3'd0;
-                            end
-                            8'hBA: ovf_cnt_q <= 8'd0;
-                            8'hD0, 8'hD1, 8'hD2, 8'hD3,
-                            8'hD4, 8'hD5, 8'hD6, 8'hD7: begin
-                                cur_trk_q   <= mpu_wr_byte_q[2:0];
-                                send_only_q <= 1'b1;
-                                hexp_q      <= HEXP_MIDI_STAT;
-                            end
-                            8'hDF: begin send_only_q <= 1'b1; hexp_q <= HEXP_SYSEX; end
-                            8'hE0, 8'hE1, 8'hE2, 8'hE4, 8'hE6,
-                            8'hE7, 8'hEC, 8'hED, 8'hEE, 8'hEF: begin
-                                pending_cmd_q <= mpu_wr_byte_q;
-                                hexp_q        <= HEXP_CMD_PARAM;
-                            end
-                            default: ;
-                        endcase
-                        if ((mpu_wr_byte_q >= 8'hC2) && (mpu_wr_byte_q <= 8'hC8))
-                            timebase_k_q <= mpu_wr_byte_q[3:0];
-                    end
+                    case (mpu_cmd_act)
+                        MC_3F: begin
+                            uart_mode_q     <= 1'b1;
+                            play_active_q   <= 1'b0;
+                            rec_active_q    <= 1'b0;
+                            trk_scan_busy_q <= 1'b0;
+                            trk_clr_q       <= 1'b0;
+                            hexp_q          <= HEXP_NONE;
+                        end
+                        MC_05: play_active_q <= 1'b0;
+                        MC_0A: begin
+                            play_active_q  <= 1'b1;
+                            trk_ended_q    <= 8'h00;
+                            trk_wait_q     <= 8'h00;
+                            trk_req_q      <= active_tracks_q;
+                            all_end_sent_q <= 1'b0;
+                            cond_wait_q    <= 1'b0;
+                            cond_req_q     <= cond_en_q;
+                            cond_cnt_q     <= 8'd0;
+                        end
+                        MC_0B:   play_active_q <= 1'b1;
+                        MC_22:   begin rec_active_q <= 1'b1; ovf_cnt_q <= 8'd0; end
+                        MC_REC0: rec_active_q <= 1'b0;
+                        MC_8E:   cond_en_q <= 1'b0;
+                        MC_8F:   cond_en_q <= 1'b1;
+                        MC_94:   c2h_en_q  <= 1'b0;
+                        MC_95:   begin c2h_en_q <= 1'b1; c2h_cnt_q <= (c2h_rate_q == 8'd0) ? 8'd1 : c2h_rate_q; end
+                        MC_A0A7: begin resp_load_trk_q <= 1'b1; resp_stg_cnt_q <= 2'd2; end
+                        MC_AB:   begin resp_stg_q[1] <= ovf_cnt_q; resp_stg_cnt_q <= 2'd2; ovf_cnt_q <= 8'd0; end
+                        MC_AC:   begin resp_stg_q[1] <= 8'h15;     resp_stg_cnt_q <= 2'd2; end
+                        MC_AD:   begin resp_stg_q[1] <= 8'h01;     resp_stg_cnt_q <= 2'd2; end
+                        MC_AF:   begin resp_stg_q[1] <= tempo_q;   resp_stg_cnt_q <= 2'd2; end
+                        MC_B8:   cond_cnt_q <= 8'd0;
+                        MC_BA:   ovf_cnt_q  <= 8'd0;
+                        MC_D0D7: begin cur_trk_q <= mpu_wr_byte_q[2:0]; send_only_q <= 1'b1; hexp_q <= HEXP_MIDI_STAT; end
+                        MC_DF:   begin send_only_q <= 1'b1; hexp_q <= HEXP_SYSEX; end
+                        MC_PARAM: begin pending_cmd_q <= mpu_wr_byte_q; hexp_q <= HEXP_CMD_PARAM; end
+                        MC_TB:   timebase_k_q <= mpu_wr_byte_q[3:0];
+                        default: ;
+                    endcase
                 end
             end else if (mpu_normal_wr_data && !uart_mode_q) begin
                 case (hexp_q)
@@ -800,15 +856,21 @@ module mpu401_game_lm78 (
                 end
             end
 
-            // ---- Dual Gameport (0x201) Microsecond One-Shots ----
+            // ---- Dual Gameport (0x201) Microsecond One-Shots (serialized 4-cycle load) ----
             usec_div_q <= (usec_div_q >= usec_div_max) ? 7'd0 : (usec_div_q + 7'd1);
             if (pci_ce && io_sel_game && io_wr) begin
-                rc_cnt_q[0] <= 11'd24 + {1'b0, axis_u0, 2'b00};
-                rc_cnt_q[1] <= 11'd24 + {1'b0, axis_u1, 2'b00};
-                rc_cnt_q[2] <= 11'd24 + {1'b0, axis_u2, 2'b00};
-                rc_cnt_q[3] <= 11'd24 + {1'b0, axis_u3, 2'b00};
-            end else if (rc_step && (rc_cur_w != 11'd0)) begin
-                rc_cnt_q[rc_idx_w] <= rc_cur_w - 11'd1;
+                rc_load_q <= 3'd4;
+                rc_busy_q <= 4'hF;
+            end else if (rc_load_q != 3'd0) begin
+                rc_cnt_q[rc_load_idx_w] <= rc_load_val;
+                rc_load_q               <= rc_load_q - 3'd1;
+            end else if (rc_step && rc_busy_q[rc_idx_w]) begin
+                if (rc_cur_w <= 11'd1) begin
+                    rc_cnt_q[rc_idx_w]  <= 11'd0;
+                    rc_busy_q[rc_idx_w] <= 1'b0;
+                end else begin
+                    rc_cnt_q[rc_idx_w] <= rc_cur_w - 11'd1;
+                end
             end
 
             // ---- LM78 Hardware Monitor Stub (0x295/0x296) ----

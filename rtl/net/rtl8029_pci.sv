@@ -34,6 +34,21 @@ module rtl8029_pci
         ram_rdata_q <= pkt_ram[ram_addr];
     end
 
+    // 64x8 reset-free M10K register shadow RAM (1 M10K: replaces mar_q[0:7], cfg1..3, 9346cr & 65:1 read mux)
+    (* ramstyle = "M10K" *) logic [7:0] reg_shadow_ram [0:63];
+    logic [5:0]  reg_ram_addr;
+    logic        reg_ram_we;
+    logic [7:0]  reg_ram_wdata, reg_ram_q;
+    logic        reg_init_q;
+    logic [5:0]  reg_init_idx_q;
+    logic        reg_rd_rdy_q;
+    logic [2:0]  pmac_wr_cnt_q;
+
+    always_ff @(posedge clk_cpu) begin
+        if (reg_ram_we) reg_shadow_ram[reg_ram_addr] <= reg_ram_wdata;
+        reg_ram_q <= reg_shadow_ram[reg_ram_addr];
+    end
+
     // PCI Configuration Space registers (00:0B.0)
     logic        pci_io_en_q;
     logic        pci_mem_en_q;
@@ -62,23 +77,14 @@ module rtl8029_pci
     logic [7:0]  rsr_q;
     logic [7:0]  tcr_q;
     logic [7:0]  dcr_q;
-    logic [7:0]  cntr0_q;
-    logic [7:0]  cntr1_q;
     logic [7:0]  cntr2_q;
     logic [7:0]  curr_q;
 
     logic [7:0]  par_q [0:5];
-    logic [7:0]  mar_q [0:7];
     logic [47:0] prom_mac_q;
     logic        guest_par_wr_q;
     logic        guest_mac_dirty_q;
     logic        host_link_q;
-
-    // RTL8029AS Page 3 registers
-    logic [7:0]  reg_9346cr_q;
-    logic [7:0]  reg_cfg1_q;
-    logic [7:0]  reg_cfg2_q;
-    logic [7:0]  reg_cfg3_q;
 
     // PCI target decode
     wire pci_cfg_hit = pci_m2t.valid && (pci_m2t.space == PCI_CFG) && (pci_m2t.bdf == PCI_BDF_RTL8029);
@@ -242,79 +248,104 @@ module rtl8029_pci
         endcase
     end
 
-    // DP8390 / RTL8029AS register readback (offsets 0x00..0x0F)
+    // Compact DP8390 / RTL8029AS register readback (M10K shadow serves Page 1/2/3 + BNRY + ID0/1)
     logic [7:0] reg_rdata;
     always_comb begin
-        reg_rdata = 8'h00;
+        reg_rdata = reg_ram_q;
         if (reg_off[3:0] == 4'h0) begin
             reg_rdata = {cr_ps_q, cr_rd_q, cr_txp_q, cr_sta_q, cr_stp_q};
-        end else begin
-            case (cr_ps_q)
-                2'd0: begin
-                    case (reg_off[3:0])
-                        4'h1: reg_rdata = rsar_q[7:0];   // CLDA0
-                        4'h2: reg_rdata = rsar_q[15:8];  // CLDA1
-                        4'h3: reg_rdata = bnry_q;
-                        4'h4: reg_rdata = tsr_q;
-                        4'h5: reg_rdata = 8'h00;         // NCR
-                        4'h6: reg_rdata = 8'h00;         // FIFO
-                        4'h7: reg_rdata = isr_q;
-                        4'h8: reg_rdata = rsar_q[7:0];   // CRDA0
-                        4'h9: reg_rdata = rsar_q[15:8];  // CRDA1
-                        4'hA: reg_rdata = 8'h43;         // 8029ID0
-                        4'hB: reg_rdata = 8'h50;         // 8029ID1
-                        4'hC: reg_rdata = rsr_q;
-                        4'hD: reg_rdata = cntr0_q;
-                        4'hE: reg_rdata = cntr1_q;
-                        4'hF: reg_rdata = cntr2_q;
-                        default: reg_rdata = 8'h00;
-                    endcase
-                end
-                2'd1: begin
-                    case (reg_off[3:0])
-                        4'h1: reg_rdata = par_q[0];
-                        4'h2: reg_rdata = par_q[1];
-                        4'h3: reg_rdata = par_q[2];
-                        4'h4: reg_rdata = par_q[3];
-                        4'h5: reg_rdata = par_q[4];
-                        4'h6: reg_rdata = par_q[5];
-                        4'h7: reg_rdata = curr_q;
-                        4'h8: reg_rdata = mar_q[0];
-                        4'h9: reg_rdata = mar_q[1];
-                        4'hA: reg_rdata = mar_q[2];
-                        4'hB: reg_rdata = mar_q[3];
-                        4'hC: reg_rdata = mar_q[4];
-                        4'hD: reg_rdata = mar_q[5];
-                        4'hE: reg_rdata = mar_q[6];
-                        4'hF: reg_rdata = mar_q[7];
-                        default: reg_rdata = 8'h00;
-                    endcase
-                end
-                2'd2: begin
-                    case (reg_off[3:0])
-                        4'h1: reg_rdata = pstart_q;
-                        4'h2: reg_rdata = pstop_q;
-                        4'h4: reg_rdata = tpsr_q;
-                        4'hC: reg_rdata = rcr_q;
-                        4'hD: reg_rdata = tcr_q;
-                        4'hE: reg_rdata = dcr_q;
-                        4'hF: reg_rdata = imr_q;
-                        default: reg_rdata = 8'h00;
-                    endcase
-                end
-                2'd3: begin
-                    case (reg_off[3:0])
-                        4'h1: reg_rdata = reg_9346cr_q;
-                        4'h3: reg_rdata = 8'h00;         // CONFIG0
-                        4'h4: reg_rdata = reg_cfg1_q;    // CONFIG1
-                        4'h5: reg_rdata = reg_cfg2_q;    // CONFIG2
-                        4'h6: reg_rdata = reg_cfg3_q;    // CONFIG3
-                        4'hA: reg_rdata = 8'h43;         // 8029ID0
-                        4'hB: reg_rdata = 8'h50;         // 8029ID1
-                        default: reg_rdata = 8'h00;
-                    endcase
-                end
+        end else if ((cr_ps_q == 2'd1) && (reg_off[3:0] == 4'h7)) begin
+            reg_rdata = curr_q;
+        end else if (cr_ps_q == 2'd0) begin
+            case (reg_off[3:0])
+                4'h1, 4'h8: reg_rdata = rsar_q[7:0];
+                4'h2, 4'h9: reg_rdata = rsar_q[15:8];
+                4'h4:       reg_rdata = tsr_q;
+                4'h7:       reg_rdata = isr_q;
+                4'hC:       reg_rdata = rsr_q;
+                4'hF:       reg_rdata = cntr2_q;
+                default: ;
             endcase
+        end
+    end
+
+    // Register shadow M10K port arbitration (init -> host wr -> host MAC sync -> RX MAR lookup -> host rd)
+    wire reg_wr_strobe = pci_ce && pci_reg_hit && !is_rdma && !is_reset && pci_m2t.we && (reg_off[3:0] != 4'h0);
+    wire mar_rd_req    = (mb_st_q == MB_RX_FILTER) && (rx_flt_step_q == 6'd49);
+    wire reg_rd_req    = pci_reg_hit && !is_rdma && !is_reset && !pci_m2t.we;
+
+    logic       reg_wr_shadow_en;
+    logic [5:0] reg_wr_shadow_addr;
+    logic [7:0] reg_wr_shadow_data;
+    logic [7:0] reg_init_val;
+
+    always_comb begin
+        reg_wr_shadow_en   = 1'b0;
+        reg_wr_shadow_addr = {cr_ps_q, reg_off[3:0]};
+        reg_wr_shadow_data = wbyte0;
+        case (cr_ps_q)
+            2'd0: begin
+                case (reg_off[3:0])
+                    4'h1, 4'h2, 4'h4, 4'hC, 4'hD, 4'hE: begin
+                        reg_wr_shadow_en   = 1'b1;
+                        reg_wr_shadow_addr = {2'd2, reg_off[3:0]};
+                    end
+                    4'hF: begin
+                        reg_wr_shadow_en   = 1'b1;
+                        reg_wr_shadow_addr = {2'd2, 4'hF};
+                        reg_wr_shadow_data = {1'b0, wbyte0[6:0]};
+                    end
+                    4'h3: begin
+                        reg_wr_shadow_en   = 1'b1;
+                        reg_wr_shadow_addr = {2'd0, 4'h3};
+                    end
+                    default: ;
+                endcase
+            end
+            2'd1: begin
+                if (reg_off[3:0] != 4'h7) reg_wr_shadow_en = 1'b1;
+            end
+            2'd3: begin
+                if ((reg_off[3:0] == 4'h1) || ((reg_off[3:0] >= 4'h4) && (reg_off[3:0] <= 4'h6)))
+                    reg_wr_shadow_en = 1'b1;
+            end
+            default: ;
+        endcase
+
+        case (reg_init_idx_q)
+            6'h03, 6'h21: reg_init_val = 8'h46;
+            6'h0A, 6'h3A: reg_init_val = 8'h43;
+            6'h0B, 6'h3B: reg_init_val = 8'h50;
+            6'h11:        reg_init_val = 8'h08;
+            6'h13:        reg_init_val = 8'h2B;
+            6'h14:        reg_init_val = 8'h50;
+            6'h15:        reg_init_val = 8'h35;
+            6'h16:        reg_init_val = 8'h43;
+            6'h22, 6'h34: reg_init_val = 8'h80;
+            6'h24:        reg_init_val = 8'h40;
+            default:      reg_init_val = 8'h00;
+        endcase
+
+        reg_ram_we    = 1'b0;
+        reg_ram_addr  = {cr_ps_q, reg_off[3:0]};
+        reg_ram_wdata = 8'h00;
+
+        if (reg_init_q) begin
+            reg_ram_we    = 1'b1;
+            reg_ram_addr  = reg_init_idx_q;
+            reg_ram_wdata = reg_init_val;
+        end else if (reg_wr_strobe && reg_wr_shadow_en) begin
+            reg_ram_we    = 1'b1;
+            reg_ram_addr  = reg_wr_shadow_addr;
+            reg_ram_wdata = reg_wr_shadow_data;
+        end else if ((pmac_wr_cnt_q != 3'd0) && !reg_rd_rdy_q) begin
+            reg_ram_we    = 1'b1;
+            reg_ram_addr  = {2'd1, 1'b0, pmac_wr_cnt_q};
+            reg_ram_wdata = par_q[pmac_wr_cnt_q - 3'd1];
+        end else if (mar_rd_req && !reg_rd_rdy_q) begin
+            reg_ram_addr  = {2'd1, 1'b1, rx_crc_q[31:29]};
+        end else begin
+            reg_ram_addr  = {cr_ps_q, reg_off[3:0]};
         end
     end
 
@@ -337,7 +368,7 @@ module rtl8029_pci
                 pci_t2m.ready = 1'b1;
                 pci_t2m.rdata = 32'hFFFF_FFFF;
             end else begin
-                pci_t2m.ready = 1'b1;
+                pci_t2m.ready = pci_m2t.we ? !reg_init_q : reg_rd_rdy_q;
                 pci_t2m.rdata = {4{reg_rdata}};
             end
         end
@@ -384,9 +415,13 @@ module rtl8029_pci
 
     // DDR3 Mailbox request generator (always restricted to 0x1FF0_0000..0x1FF0_FFFF)
     logic [12:0] mb_word_off;
+    logic [2:0]  mb_wsel_c;
+    logic [31:0] mb_wlo_c;
     always_comb begin
         ddr3_req    = DDR3_REQ_IDLE;
         mb_word_off = 13'd0;
+        mb_wsel_c   = 3'd0;
+        mb_wlo_c    = 32'd0;
         if (!mb_ddr_wait_q) begin
             case (mb_st_q)
                 MB_INIT_RD_MAG: begin
@@ -397,17 +432,15 @@ module rtl8029_pci
                 end
                 MB_INIT_CLR_MAG: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = 13'd0;
-                    ddr3_req.wdata = 64'd0;
                 end
                 MB_INIT_WR_HDR: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = {10'd0, mb_hdr_idx_q};
-                    if (mb_hdr_idx_q == 3'd1)      ddr3_req.wdata = {32'd0, mb_gen_q};
-                    else if (mb_hdr_idx_q == 3'd6) ddr3_req.wdata = guest_mac_word;
-                    else                           ddr3_req.wdata = 64'd0;
+                    if (mb_hdr_idx_q == 3'd1)      begin mb_wsel_c = 3'd4; mb_wlo_c = mb_gen_q; end
+                    else if (mb_hdr_idx_q == 3'd6) mb_wsel_c = 3'd2;
                 end
                 MB_INIT_WR_MAG: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = 13'd0;
-                    ddr3_req.wdata = ENET_MAGIC;
+                    mb_wsel_c = 3'd1;
                 end
                 MB_POLL_RXW: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b0; mb_word_off = 13'd4;
@@ -420,7 +453,7 @@ module rtl8029_pci
                 end
                 MB_WR_GMAC: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = 13'd6;
-                    ddr3_req.wdata = guest_mac_word;
+                    mb_wsel_c = 3'd2;
                 end
                 MB_TX_CHK_RPTR: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b0; mb_word_off = 13'd3;
@@ -428,16 +461,16 @@ module rtl8029_pci
                 MB_TX_WR_LEN: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1;
                     mb_word_off    = MB_TX_RING_OFF + {2'd0, tx_wptr_q, 8'd0};
-                    ddr3_req.wdata = {53'd0, xfer_len_q};
+                    mb_wsel_c      = 3'd4; mb_wlo_c = {21'd0, xfer_len_q};
                 end
                 MB_TX_WR_WORD: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1;
                     mb_word_off    = MB_TX_RING_OFF + {2'd0, tx_wptr_q, slot_word_q};
-                    ddr3_req.wdata = word_buf_q;
+                    mb_wsel_c      = 3'd3;
                 end
                 MB_TX_WR_WPTR: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = 13'd2;
-                    ddr3_req.wdata = {61'd0, tx_wptr_q};
+                    mb_wsel_c      = 3'd4; mb_wlo_c = {29'd0, tx_wptr_q};
                 end
                 MB_RX_RD_LEN: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b0;
@@ -449,11 +482,18 @@ module rtl8029_pci
                 end
                 MB_RX_WR_RPTR: begin
                     ddr3_req.valid = 1'b1; ddr3_req.we = 1'b1; mb_word_off = 13'd5;
-                    ddr3_req.wdata = {60'd0, rx_rptr_q};
+                    mb_wsel_c      = 3'd4; mb_wlo_c = {28'd0, rx_rptr_q};
                 end
                 default: ;
             endcase
         end
+        case (mb_wsel_c)
+            3'd1:    ddr3_req.wdata = ENET_MAGIC;
+            3'd2:    ddr3_req.wdata = guest_mac_word;
+            3'd3:    ddr3_req.wdata = word_buf_q;
+            3'd4:    ddr3_req.wdata = {32'd0, mb_wlo_c};
+            default: ddr3_req.wdata = 64'd0;
+        endcase
         ddr3_req.addr     = {DDR3_ENET_BASE[28:13], mb_word_off};
         ddr3_req.be       = 8'hFF;
         ddr3_req.burstcnt = 8'd1;
@@ -462,6 +502,11 @@ module rtl8029_pci
     // Sequential control
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
+            reg_init_q        <= 1'b1;
+            reg_init_idx_q    <= 6'd0;
+            reg_rd_rdy_q      <= 1'b0;
+            pmac_wr_cnt_q     <= 3'd0;
+
             pci_io_en_q       <= 1'b0;
             pci_mem_en_q      <= 1'b0;
             bar0_q            <= 27'd0;
@@ -488,8 +533,6 @@ module rtl8029_pci
             rsr_q             <= 8'h00;
             tcr_q             <= 8'h00;
             dcr_q             <= 8'h00;
-            cntr0_q           <= 8'h00;
-            cntr1_q           <= 8'h00;
             cntr2_q           <= 8'h00;
             curr_q            <= 8'h47;
 
@@ -503,13 +546,6 @@ module rtl8029_pci
             guest_par_wr_q    <= 1'b0;
             guest_mac_dirty_q <= 1'b0;
             host_link_q       <= 1'b1;
-
-            for (int i = 0; i < 8; i = i + 1) mar_q[i] <= 8'h00;
-
-            reg_9346cr_q      <= 8'h00;
-            reg_cfg1_q        <= 8'h80;
-            reg_cfg2_q        <= 8'h00;
-            reg_cfg3_q        <= 8'h00;
 
             pio_st_q          <= PIO_IDLE;
             pio_idx_q         <= 2'd0;
@@ -552,6 +588,22 @@ module rtl8029_pci
             lb_byte_q         <= 8'h00;
             lb_src_addr_q     <= 14'd0;
         end else begin
+            // 0. Register shadow M10K reset sweep, host MAC sync & read-ready handshake
+            if (reg_init_q) begin
+                if (reg_init_idx_q == 6'd63) reg_init_q     <= 1'b0;
+                else                         reg_init_idx_q <= reg_init_idx_q + 6'd1;
+            end
+            if ((pmac_wr_cnt_q != 3'd0) && !reg_init_q && !(reg_wr_strobe && reg_wr_shadow_en) && !reg_rd_rdy_q) begin
+                if (pmac_wr_cnt_q == 3'd6) pmac_wr_cnt_q <= 3'd0;
+                else                       pmac_wr_cnt_q <= pmac_wr_cnt_q + 3'd1;
+            end
+            if (reg_rd_rdy_q) begin
+                if (pci_ce || !reg_rd_req) reg_rd_rdy_q <= 1'b0;
+            end else if (reg_rd_req && !reg_init_q && !(reg_wr_strobe && reg_wr_shadow_en) &&
+                         (pmac_wr_cnt_q == 3'd0) && !mar_rd_req) begin
+                reg_rd_rdy_q <= 1'b1;
+            end
+
             // 1. PCI Config Space writes
             if (pci_ce && pci_cfg_hit && pci_m2t.we) begin
                 case (pci_m2t.addr[7:2])
@@ -640,24 +692,7 @@ module rtl8029_pci
                                     4'h4: begin par_q[3] <= wbyte0; guest_par_wr_q <= 1'b1; guest_mac_dirty_q <= 1'b1; end
                                     4'h5: begin par_q[4] <= wbyte0; guest_par_wr_q <= 1'b1; guest_mac_dirty_q <= 1'b1; end
                                     4'h6: begin par_q[5] <= wbyte0; guest_par_wr_q <= 1'b1; guest_mac_dirty_q <= 1'b1; end
-                                    4'h7: curr_q   <= wbyte0;
-                                    4'h8: mar_q[0] <= wbyte0;
-                                    4'h9: mar_q[1] <= wbyte0;
-                                    4'hA: mar_q[2] <= wbyte0;
-                                    4'hB: mar_q[3] <= wbyte0;
-                                    4'hC: mar_q[4] <= wbyte0;
-                                    4'hD: mar_q[5] <= wbyte0;
-                                    4'hE: mar_q[6] <= wbyte0;
-                                    4'hF: mar_q[7] <= wbyte0;
-                                    default: ;
-                                endcase
-                            end
-                            2'd3: begin
-                                case (reg_off[3:0])
-                                    4'h1: reg_9346cr_q <= wbyte0;
-                                    4'h4: reg_cfg1_q   <= wbyte0;
-                                    4'h5: reg_cfg2_q   <= wbyte0;
-                                    4'h6: reg_cfg3_q   <= wbyte0;
+                                    4'h7: curr_q <= wbyte0;
                                     default: ;
                                 endcase
                             end
@@ -665,11 +700,9 @@ module rtl8029_pci
                         endcase
                     end
                 end else begin
-                    // Page 0 read-clear tally counters
-                    if (cr_ps_q == 2'd0) begin
-                        if (reg_off[3:0] == 4'hD) cntr0_q <= 8'h00;
-                        if (reg_off[3:0] == 4'hE) cntr1_q <= 8'h00;
-                        if (reg_off[3:0] == 4'hF) cntr2_q <= 8'h00;
+                    // Page 0 read-clear tally counter (CNTR2)
+                    if ((cr_ps_q == 2'd0) && (reg_off[3:0] == 4'hF) && reg_rd_rdy_q) begin
+                        cntr2_q <= 8'h00;
                     end
                 end
             end
@@ -826,12 +859,13 @@ module rtl8029_pci
                             host_link_q <= ddr3_rsp.rdata[62];
                             prom_mac_q  <= ddr3_rsp.rdata[47:0];
                             if (!guest_par_wr_q) begin
-                                par_q[0] <= ddr3_rsp.rdata[7:0];
-                                par_q[1] <= ddr3_rsp.rdata[15:8];
-                                par_q[2] <= ddr3_rsp.rdata[23:16];
-                                par_q[3] <= ddr3_rsp.rdata[31:24];
-                                par_q[4] <= ddr3_rsp.rdata[39:32];
-                                par_q[5] <= ddr3_rsp.rdata[47:40];
+                                par_q[0]      <= ddr3_rsp.rdata[7:0];
+                                par_q[1]      <= ddr3_rsp.rdata[15:8];
+                                par_q[2]      <= ddr3_rsp.rdata[23:16];
+                                par_q[3]      <= ddr3_rsp.rdata[31:24];
+                                par_q[4]      <= ddr3_rsp.rdata[39:32];
+                                par_q[5]      <= ddr3_rsp.rdata[47:40];
+                                pmac_wr_cnt_q <= 3'd1;
                             end
                         end
                         poll_cnt_q <= 10'd255;
@@ -937,15 +971,15 @@ module rtl8029_pci
                     end
                 end
 
-                // Loopback: read 6 dest MAC bytes from TPSR then share MB_RX_FILTER
+                // Loopback: read 6 dest MAC bytes into word_buf_q[47:0], then share MB_RX_FILTER
                 MB_LB_RD_MAC: begin
                     if (!pio_busy) mb_st_q <= MB_LB_CAP_MAC;
                 end
 
                 MB_LB_CAP_MAC: begin
-                    rx_dst_mac_q  <= {ram_rdata_q, rx_dst_mac_q[47:8]};
-                    lb_src_addr_q <= lb_src_addr_q + 14'd1;
-                    if (rx_flt_step_q == 6'd5) begin
+                    word_buf_q <= {(rx_flt_step_q < 6'd6 ? ram_rdata_q : 8'h00), word_buf_q[63:8]};
+                    if (rx_flt_step_q < 6'd6) lb_src_addr_q <= lb_src_addr_q + 14'd1;
+                    if (rx_flt_step_q == 6'd7) begin
                         automatic logic [11:0] lb_len_rnd = rx_total_len[11:0] + 12'd255;
                         rx_crc_q       <= 32'hFFFF_FFFF;
                         rx_flt_step_q  <= 6'd0;
@@ -955,7 +989,7 @@ module rtl8029_pci
                         mb_st_q        <= MB_RX_FILTER;
                     end else begin
                         rx_flt_step_q <= rx_flt_step_q + 6'd1;
-                        mb_st_q       <= MB_LB_RD_MAC;
+                        if (rx_flt_step_q < 6'd5) mb_st_q <= MB_LB_RD_MAC;
                     end
                 end
 
@@ -986,7 +1020,6 @@ module rtl8029_pci
                         word_byte_q   <= 3'd0;
                         if (slot_word_q == 8'd1) begin
                             automatic logic [11:0] rx_len_rnd = rx_total_len[11:0] + 12'd255;
-                            rx_dst_mac_q   <= ddr3_rsp.rdata[47:0];
                             rx_crc_q       <= 32'hFFFF_FFFF;
                             rx_flt_step_q  <= 6'd0;
                             rx_next_page_q <= curr_q;
@@ -999,9 +1032,12 @@ module rtl8029_pci
                     end
                 end
 
-                // Bit-serial 48-cycle IEEE 802.3 CRC-32 multicast hash + 1-page/cycle ring walk + RCR filter
+                // Bit-serial 48-cycle IEEE 802.3 CRC-32 multicast hash + 1-page/cycle ring walk + M10K MAR lookup
                 MB_RX_FILTER: begin
-                    if (rx_flt_step_q < 6'd48) begin
+                    if (rx_flt_step_q == 6'd0) begin
+                        rx_dst_mac_q  <= word_buf_q[47:0];
+                        rx_flt_step_q <= 6'd1;
+                    end else if (rx_flt_step_q < 6'd49) begin
                         if (rx_crc_q[31] ^ rx_dst_mac_q[0])
                             rx_crc_q <= {rx_crc_q[30:0], 1'b0} ^ 32'h04C1_1DB7;
                         else
@@ -1014,13 +1050,17 @@ module rtl8029_pci
                             rx_pages_rem_q <= rx_pages_rem_q - 4'd1;
                         end
                         rx_flt_step_q <= rx_flt_step_q + 6'd1;
+                    end else if (rx_flt_step_q == 6'd49) begin
+                        if (!reg_init_q && !(reg_wr_strobe && reg_wr_shadow_en) &&
+                            (pmac_wr_cnt_q == 3'd0) && !reg_rd_rdy_q) begin
+                            rx_flt_step_q <= 6'd50;
+                        end
                     end else begin
                         automatic logic is_bcast  = (rx_dst_mac_q == 48'hFFFF_FFFF_FFFF);
                         automatic logic is_mcast  = rx_dst_mac_q[0] && !is_bcast;
                         automatic logic is_ucast  = !rx_dst_mac_q[0] &&
                                                     (rx_dst_mac_q == {par_q[5], par_q[4], par_q[3], par_q[2], par_q[1], par_q[0]});
-                        automatic logic [5:0] hash6 = rx_crc_q[31:26];
-                        automatic logic mar_hit   = mar_q[hash6[5:3]][hash6[2:0]];
+                        automatic logic mar_hit   = reg_ram_q[rx_crc_q[28:26]];
                         automatic logic filt_ok   = !rcr_q[5] && (
                             rcr_q[4] ||
                             is_ucast ||

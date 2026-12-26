@@ -3,17 +3,18 @@
 //
 // Standalone Cyclone V synthesis/STA wrapper for Track P1C (430TX + PIIX4).
 
-module p1c_syn_top
-    import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*;
-(
+module p1c_syn_top #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic       clk_cpu,
     input  logic       rst,
     input  logic       in_shift_en,
     input  logic [7:0] in_data,
     output logic [7:0] out_digest
 );
+    import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*, et6000_pkg::*;
 
-    localparam int IN_W  = 2 + 1 + 3 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
+    localparam int IN_W  = 3 + 1 + 3 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
                            $bits(host_req_t) + $bits(snoop_rsp_t) + $bits(pci_t2m_t) +
                            $bits(pci_bm_req_t) + 4 + $bits(isa_rsp_t) + $bits(ddr3_rsp_t) + 3;
     localparam int OUT_W = 1 + 4*$bits(blk_hps_o_t) + $bits(host_rsp_t) + $bits(snoop_req_t) +
@@ -21,7 +22,7 @@ module p1c_syn_top
                            $bits(isa_req_t) + $bits(ddr3_req_t) + 2 + 8;
 
     logic [IN_W-1:0]   in_sr_q;
-    logic [1:0]        cfg_cpu_freq;
+    logic [2:0]        cfg_cpu_freq;
     logic              cfg_id_440fx;
     logic [2:0]        cfg_ram_sz;
     logic [64:0]       hps_rtc;
@@ -48,6 +49,7 @@ module p1c_syn_top
     logic              pc_spkr_out;
     logic              acpi_soft_off;
     logic [7:0]        port80_post;
+    vram_fast_req_t    vram_fast_req_unused;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
@@ -61,7 +63,9 @@ module p1c_syn_top
             host_req, snoop_rsp, pci_t2m, pci_bm_req, pirq_n, isa_rsp, ddr3_rsp,
             kbc_a20_gate, kbc_a20_we, kbc_rc_pulse} = in_sr_q;
 
-    chipset_430tx_piix4 u_dut (
+    chipset_430tx_piix4 #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (1'b1),
         .rst           (rst),
@@ -94,7 +98,10 @@ module p1c_syn_top
         .kbc_rc_pulse  (kbc_rc_pulse),
         .pc_spkr_out   (pc_spkr_out),
         .acpi_soft_off (acpi_soft_off),
-        .port80_post   (port80_post)
+        .port80_post   (port80_post),
+        .et6k_fast_cfg (ET6K_FAST_CFG_IDLE),
+        .vram_fast_req (vram_fast_req_unused),
+        .vram_fast_rsp (VRAM_FAST_RSP_IDLE)
     );
 
     logic [OUT_W-1:0] out_bus;

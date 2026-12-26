@@ -12,7 +12,8 @@ module audio_subsys
     import isa_pkg::*, aud_sdram_pkg::*;
 #(
     parameter bit ENABLE_AWE32 = 1'b1,
-    parameter bit ENABLE_GUS   = 1'b0
+    parameter bit ENABLE_GUS   = 1'b0,
+    parameter bit USE_MLAB     = 1'b0
 ) (
     input  logic           clk_cpu,
     input  logic           pci_ce,
@@ -52,7 +53,7 @@ module audio_subsys
     (* dont_merge, maxfan = 128 *) logic dev_rst_aud_q;
     logic rst_sdr_meta1, rst_sdr_meta2;
     wire  dev_rst_cpu = dev_rst_cpu_q;
-    logic en_sb_cpu, en_emu_cpu, en_gus_cpu;
+    logic en_sb_cpu, en_emu_cpu, en_gus_cpu, en_pnp_cpu;
     logic en_sb_meta1, en_sb_meta2;
     logic en_emu_meta1, en_emu_meta2;
     logic en_gus_meta1, en_gus_meta2;
@@ -61,16 +62,26 @@ module audio_subsys
         en_sb_cpu  = 1'b0;
         en_emu_cpu = 1'b0;
         en_gus_cpu = 1'b0;
+        en_pnp_cpu = 1'b0;
         if (ENABLE_AWE32 && ENABLE_GUS) begin
             en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
             en_emu_cpu = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
             en_gus_cpu = (aud_mode == AUD_GUS)   || (aud_mode == AUD_BOTH);
+            en_pnp_cpu = en_emu_cpu;
         end else if (ENABLE_AWE32) begin
             en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_GUS);
             en_emu_cpu = (aud_mode == AUD_AWE32);
+            en_pnp_cpu = en_emu_cpu;
         end else if (ENABLE_GUS) begin
             en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_BOTH);
             en_gus_cpu = (aud_mode == AUD_AWE32) || (aud_mode == AUD_GUS);
+            en_pnp_cpu = 1'b0;
+        end else begin
+            // SB16 + OPL3 only build (ENABLE_AWE32=0, ENABLE_GUS=0):
+            // 0 = SB16 + OPL3 (PnP CTL0028 + legacy 0x220 active at boot),
+            // 1 = SB16 + OPL3 (non-PnP legacy 0x220), 2/3 = Off.
+            en_sb_cpu  = (aud_mode == AUD_AWE32) || (aud_mode == AUD_GUS);
+            en_pnp_cpu = (aud_mode == AUD_AWE32);
         end
     end
 
@@ -153,12 +164,14 @@ module audio_subsys
     logic        pnp_irq_ovr, pnp_dma8_ovr, pnp_dma16_ovr;
 
     generate
-        if (ENABLE_AWE32) begin : gen_pnp
-            sb16_awe_pnp u_pnp (
+        if (ENABLE_AWE32 || !ENABLE_GUS) begin : gen_pnp
+            sb16_awe_pnp #(
+                .ENABLE_EMU8000 (ENABLE_AWE32)
+            ) u_pnp (
                 .clk_cpu       (clk_cpu),
                 .pci_ce        (pci_ce),
                 .rst           (dev_rst_cpu),
-                .en_awe        (en_emu_cpu),
+                .en_awe        (en_pnp_cpu),
                 .ior           (isa_req.ior),
                 .iow           (isa_req.iow),
                 .aen           (isa_req.aen),
@@ -201,12 +214,12 @@ module audio_subsys
         end
     endgenerate
 
-    wire        ldn0_active = en_emu_cpu ? pnp_ldn0_active : en_sb_cpu;
+    wire        ldn0_active = en_pnp_cpu ? pnp_ldn0_active : en_sb_cpu;
     wire        ldn2_active = en_emu_cpu && pnp_ldn2_active;
-    wire [15:0] sb_base     = en_emu_cpu ? pnp_sb_base  : 16'h0220;
-    wire [15:0] opl_base    = en_emu_cpu ? pnp_opl_base : 16'h0388;
+    wire [15:0] sb_base     = en_pnp_cpu ? pnp_sb_base  : 16'h0220;
+    wire [15:0] opl_base    = en_pnp_cpu ? pnp_opl_base : 16'h0388;
     assign      mpu_io_en   = ldn0_active;
-    assign      mpu_io_base = en_emu_cpu ? pnp_mpu_base[11:1] : 11'h198;
+    assign      mpu_io_base = en_pnp_cpu ? pnp_mpu_base[11:1] : 11'h198;
 
     logic [15:0] emu_b0_r_q, emu_b0_p2_q;
     logic [15:0] emu_b1_r_q, emu_b1_p2_q;
@@ -381,7 +394,7 @@ module audio_subsys
         end
     end
 
-    assign ioctl_wait = rom_busy_cpu;
+    assign ioctl_wait = (ENABLE_AWE32 || ENABLE_GUS) ? rom_busy_cpu : 1'b0;
 
     // ------------------------------------------------------------------------
     // clk_cpu <-> clk_aud 3-Channel DMA Bridge (0=SB8, 1=SB16, 2=GF1)
@@ -415,9 +428,9 @@ module audio_subsys
     logic        gf1_irq_meta1, gf1_irq_meta2;
     logic        mfben_meta1, mfben_meta2;
 
-    wire [3:0] eff_sb_irq   = (en_emu_cpu && pnp_irq_ovr)   ? pnp_irq   : sb_irq_num_meta2;
-    wire [2:0] eff_sb_dma8  = (en_emu_cpu && pnp_dma8_ovr)  ? pnp_dma8  : sb_dma8_ch_meta2;
-    wire [2:0] eff_sb_dma16 = (en_emu_cpu && pnp_dma16_ovr) ? pnp_dma16 : sb_dma16_ch_meta2;
+    wire [3:0] eff_sb_irq   = (en_pnp_cpu && pnp_irq_ovr)   ? pnp_irq   : sb_irq_num_meta2;
+    wire [2:0] eff_sb_dma8  = (en_pnp_cpu && pnp_dma8_ovr)  ? pnp_dma8  : sb_dma8_ch_meta2;
+    wire [2:0] eff_sb_dma16 = (en_pnp_cpu && pnp_dma16_ovr) ? pnp_dma16 : sb_dma16_ch_meta2;
 
     always_ff @(posedge clk_cpu) begin
         aud_dma_req_meta1 <= aud_dma_req;
@@ -684,57 +697,96 @@ module audio_subsys
         if (host_owner_q == 2'd3) gf1_dram_rsp = host_sdram_rsp;
     end
 
+    localparam bit HAS_AUD_SDRAM = (ENABLE_AWE32 || ENABLE_GUS);
+
+    logic             sdr_init_raw, sdr_emu_rv_raw, sdr_fx_done_raw, sdr_gf1_rv_raw;
+    logic [15:0]      sdr_emu_d0_raw, sdr_emu_d1_raw, sdr_emu_d2_raw, sdr_emu_d3_raw;
+    logic [15:0]      sdr_fx_d0_raw, sdr_fx_d1_raw, sdr_gf1_d0_raw, sdr_gf1_d1_raw;
+    aud_sdram_rsp_t   sdr_host_rsp_raw;
+    logic             sdr_cke_raw, sdr_dq_oe_raw, sdr_dqml_raw, sdr_dqmh_raw;
+    logic             sdr_ncs_raw, sdr_ncas_raw, sdr_nras_raw, sdr_nwe_raw;
+    logic [12:0]      sdr_a_raw;
+    logic [1:0]       sdr_ba_raw;
+    logic [15:0]      sdr_dq_o_raw;
+
+    // Unwrapped instance preserves exact QSF hierarchy path aud_sdram_ctrl:u_sdram;
+    // when HAS_AUD_SDRAM=0, constant-0 clocks & unused outputs sweep 100% of logic/M10Ks.
     aud_sdram_ctrl u_sdram (
-        .clk_aud           (clk_aud),
-        .clk_sdram         (clk_sdram),
-        .rst_aud           (rst_aud),
-        .rst_sdram         (rst_sdram),
-        .slot_idx          (slot_idx),
-        .slot_sub          (slot_sub),
-        .init_done         (sdram_init_done),
-        .emu_v_valid       (emu_v_valid),
+        .clk_aud           (HAS_AUD_SDRAM ? clk_aud   : 1'b0),
+        .clk_sdram         (HAS_AUD_SDRAM ? clk_sdram : 1'b0),
+        .rst_aud           (HAS_AUD_SDRAM ? rst_aud   : 1'b1),
+        .rst_sdram         (HAS_AUD_SDRAM ? rst_sdram : 1'b1),
+        .slot_idx          (HAS_AUD_SDRAM ? slot_idx  : 6'd0),
+        .slot_sub          (HAS_AUD_SDRAM ? slot_sub  : 4'd0),
+        .init_done         (sdr_init_raw),
+        .emu_v_valid       (HAS_AUD_SDRAM ? emu_v_valid : 1'b0),
         .emu_v_addr0       (emu_v_a0),
         .emu_v_addr1       (emu_v_a1),
         .emu_v_addr2       (emu_v_a2),
         .emu_v_addr3       (emu_v_a3),
-        .emu_v_rvalid      (emu_v_rvalid),
-        .emu_v_rdata0      (emu_v_d0),
-        .emu_v_rdata1      (emu_v_d1),
-        .emu_v_rdata2      (emu_v_d2),
-        .emu_v_rdata3      (emu_v_d3),
-        .fx_op0_valid      (fx_op0_valid),
+        .emu_v_rvalid      (sdr_emu_rv_raw),
+        .emu_v_rdata0      (sdr_emu_d0_raw),
+        .emu_v_rdata1      (sdr_emu_d1_raw),
+        .emu_v_rdata2      (sdr_emu_d2_raw),
+        .emu_v_rdata3      (sdr_emu_d3_raw),
+        .fx_op0_valid      (HAS_AUD_SDRAM ? fx_op0_valid : 1'b0),
         .fx_op0_we         (fx_op0_we),
         .fx_op0_addr       (fx_op0_addr),
         .fx_op0_wdata      (fx_op0_wdata),
-        .fx_op1_valid      (fx_op1_valid),
+        .fx_op1_valid      (HAS_AUD_SDRAM ? fx_op1_valid : 1'b0),
         .fx_op1_we         (fx_op1_we),
         .fx_op1_addr       (fx_op1_addr),
         .fx_op1_wdata      (fx_op1_wdata),
-        .fx_done           (fx_done),
-        .fx_rdata0         (fx_rdata0),
-        .fx_rdata1         (fx_rdata1),
-        .gf1_v_valid       (gf1_v_valid),
+        .fx_done           (sdr_fx_done_raw),
+        .fx_rdata0         (sdr_fx_d0_raw),
+        .fx_rdata1         (sdr_fx_d1_raw),
+        .gf1_v_valid       (HAS_AUD_SDRAM ? gf1_v_valid : 1'b0),
         .gf1_v_addr0       (gf1_v_a0),
         .gf1_v_addr1       (gf1_v_a1),
-        .gf1_v_rvalid      (gf1_v_rvalid),
-        .gf1_v_rdata0      (gf1_v_d0),
-        .gf1_v_rdata1      (gf1_v_d1),
-        .host_req          (host_sdram_req),
-        .host_allow_rom_wr (host_allow_rom_wr),
-        .host_rsp          (host_sdram_rsp),
-        .sdram_cke         (sdram_cke),
-        .sdram_a           (sdram_a),
-        .sdram_ba          (sdram_ba),
-        .sdram_dq_o        (sdram_dq_o),
-        .sdram_dq_oe       (sdram_dq_oe),
-        .sdram_dq_i        (sdram_dq_i),
-        .sdram_dqml        (sdram_dqml),
-        .sdram_dqmh        (sdram_dqmh),
-        .sdram_ncs         (sdram_ncs),
-        .sdram_ncas        (sdram_ncas),
-        .sdram_nras        (sdram_nras),
-        .sdram_nwe         (sdram_nwe)
+        .gf1_v_rvalid      (sdr_gf1_rv_raw),
+        .gf1_v_rdata0      (sdr_gf1_d0_raw),
+        .gf1_v_rdata1      (sdr_gf1_d1_raw),
+        .host_req          (HAS_AUD_SDRAM ? host_sdram_req : AUD_SDRAM_REQ_IDLE),
+        .host_allow_rom_wr (HAS_AUD_SDRAM ? host_allow_rom_wr : 1'b0),
+        .host_rsp          (sdr_host_rsp_raw),
+        .sdram_cke         (sdr_cke_raw),
+        .sdram_a           (sdr_a_raw),
+        .sdram_ba          (sdr_ba_raw),
+        .sdram_dq_o        (sdr_dq_o_raw),
+        .sdram_dq_oe       (sdr_dq_oe_raw),
+        .sdram_dq_i        (HAS_AUD_SDRAM ? sdram_dq_i : 16'd0),
+        .sdram_dqml        (sdr_dqml_raw),
+        .sdram_dqmh        (sdr_dqmh_raw),
+        .sdram_ncs         (sdr_ncs_raw),
+        .sdram_ncas        (sdr_ncas_raw),
+        .sdram_nras        (sdr_nras_raw),
+        .sdram_nwe         (sdr_nwe_raw)
     );
+
+    assign sdram_init_done = HAS_AUD_SDRAM ? sdr_init_raw     : 1'b0;
+    assign emu_v_rvalid    = HAS_AUD_SDRAM ? sdr_emu_rv_raw   : 1'b0;
+    assign emu_v_d0        = HAS_AUD_SDRAM ? sdr_emu_d0_raw   : 16'd0;
+    assign emu_v_d1        = HAS_AUD_SDRAM ? sdr_emu_d1_raw   : 16'd0;
+    assign emu_v_d2        = HAS_AUD_SDRAM ? sdr_emu_d2_raw   : 16'd0;
+    assign emu_v_d3        = HAS_AUD_SDRAM ? sdr_emu_d3_raw   : 16'd0;
+    assign fx_done         = HAS_AUD_SDRAM ? sdr_fx_done_raw  : 1'b1;
+    assign fx_rdata0       = HAS_AUD_SDRAM ? sdr_fx_d0_raw    : 16'd0;
+    assign fx_rdata1       = HAS_AUD_SDRAM ? sdr_fx_d1_raw    : 16'd0;
+    assign gf1_v_rvalid    = HAS_AUD_SDRAM ? sdr_gf1_rv_raw   : 1'b0;
+    assign gf1_v_d0        = HAS_AUD_SDRAM ? sdr_gf1_d0_raw   : 16'd0;
+    assign gf1_v_d1        = HAS_AUD_SDRAM ? sdr_gf1_d1_raw   : 16'd0;
+    assign host_sdram_rsp  = HAS_AUD_SDRAM ? sdr_host_rsp_raw : AUD_SDRAM_RSP_IDLE;
+    assign sdram_cke       = HAS_AUD_SDRAM ? sdr_cke_raw      : 1'b0;
+    assign sdram_a         = HAS_AUD_SDRAM ? sdr_a_raw        : 13'd0;
+    assign sdram_ba        = HAS_AUD_SDRAM ? sdr_ba_raw       : 2'd0;
+    assign sdram_dq_o      = HAS_AUD_SDRAM ? sdr_dq_o_raw     : 16'd0;
+    assign sdram_dq_oe     = HAS_AUD_SDRAM ? sdr_dq_oe_raw    : 1'b0;
+    assign sdram_dqml      = HAS_AUD_SDRAM ? sdr_dqml_raw     : 1'b1;
+    assign sdram_dqmh      = HAS_AUD_SDRAM ? sdr_dqmh_raw     : 1'b1;
+    assign sdram_ncs       = HAS_AUD_SDRAM ? sdr_ncs_raw      : 1'b1;
+    assign sdram_ncas      = HAS_AUD_SDRAM ? sdr_ncas_raw     : 1'b1;
+    assign sdram_nras      = HAS_AUD_SDRAM ? sdr_nras_raw     : 1'b1;
+    assign sdram_nwe       = HAS_AUD_SDRAM ? sdr_nwe_raw      : 1'b1;
 
     // ------------------------------------------------------------------------
     // Submodule 2: Sound Blaster 16 DSP v4.05 + CT1745 Mixer
@@ -745,7 +797,9 @@ module audio_subsys
     logic               sb_dma16_folded;
     logic signed [15:0] sb_pcm_l, sb_pcm_r;
 
-    sb16_dsp u_sb16 (
+    sb16_dsp #(
+        .USE_MLAB (USE_MLAB)
+    ) u_sb16 (
         .clk_aud      (clk_aud),
         .rst_aud      (dev_rst_aud),
         .en_awe       (en_sb_aud),
@@ -783,7 +837,9 @@ module audio_subsys
     // ------------------------------------------------------------------------
     logic signed [15:0] opl3_l, opl3_r;
 
-    ymf262_opl3 u_opl3 (
+    ymf262_opl3 #(
+        .USE_MLAB (USE_MLAB)
+    ) u_opl3 (
         .clk_aud   (clk_aud),
         .rst_aud   (dev_rst_aud),
         .en_awe    (en_sb_aud),
@@ -931,22 +987,12 @@ module audio_subsys
     endgenerate
 
     // ------------------------------------------------------------------------
-    // 24-Bit Signed Stereo 44.1 kHz Master Mixer (0 DSPs via 5-bit shift-add)
+    // 24-Bit Signed Stereo 44.1 kHz Master Mixer (2 Cyclone V DSP blocks)
     // ------------------------------------------------------------------------
-    function automatic logic signed [23:0] scale16_to_24(
-        input logic signed [15:0] s,
-        input logic [4:0]         g
-    );
-        logic signed [23:0] s_ext, acc;
-        s_ext = {{8{s[15]}}, s};
-        acc   = (g[0] ? s_ext : 24'sd0) +
-                (g[1] ? (s_ext <<< 1) : 24'sd0) +
-                (g[2] ? (s_ext <<< 2) : 24'sd0) +
-                (g[3] ? (s_ext <<< 3) : 24'sd0) +
-                (g[4] ? (s_ext <<< 4) : 24'sd0);
-        // Scale 16b * 5b = 21b up by << 2 -> +/- 2^22 headroom in 24b
-        scale16_to_24 = acc <<< 2;
-    endfunction
+    (* multstyle = "dsp" *) wire signed [21:0] sb_l_mul  = sb_pcm_l * $signed({1'b0, mix_voice_l});
+    (* multstyle = "dsp" *) wire signed [21:0] sb_r_mul  = sb_pcm_r * $signed({1'b0, mix_voice_r});
+    (* multstyle = "dsp" *) wire signed [21:0] fm_l_mul  = opl3_l   * $signed({1'b0, mix_midi_l});
+    (* multstyle = "dsp" *) wire signed [21:0] fm_r_mul  = opl3_r   * $signed({1'b0, mix_midi_r});
 
     logic signed [23:0] pcm_l_out_q, pcm_r_out_q;
     logic               pcm_valid_q;
@@ -962,10 +1008,10 @@ module audio_subsys
                 logic signed [25:0] mix_l, mix_r;
                 logic signed [23:0] sb_l24, sb_r24, fm_l24, fm_r24;
 
-                sb_l24 = scale16_to_24(sb_pcm_l, mix_voice_l);
-                sb_r24 = scale16_to_24(sb_pcm_r, mix_voice_r);
-                fm_l24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_l, mix_midi_l);
-                fm_r24 = fm_passthrough_active ? 24'sd0 : scale16_to_24(opl3_r, mix_midi_r);
+                sb_l24 = {sb_l_mul, 2'b00};
+                sb_r24 = {sb_r_mul, 2'b00};
+                fm_l24 = fm_passthrough_active ? 24'sd0 : {fm_l_mul, 2'b00};
+                fm_r24 = fm_passthrough_active ? 24'sd0 : {fm_r_mul, 2'b00};
 
                 mix_l = (en_sb_aud  ? ({{2{sb_l24[23]}}, sb_l24} +
                                        {{2{fm_l24[23]}}, fm_l24}) : 26'sd0) +

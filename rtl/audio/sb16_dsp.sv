@@ -6,7 +6,9 @@
 // mode, hardware 2/3/4-bit Creative ADPCM with reference byte, 0xE0/0xE1/0xE2
 // identification, ASP/CSP stub registers, runtime IRQ/DMA routing, and MFBEN.
 
-module sb16_dsp (
+module sb16_dsp #(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_aud,
     input  logic               rst_aud,
     input  logic               en_awe,
@@ -60,7 +62,6 @@ module sb16_dsp (
     logic [7:0] mix_dma_q;      // 0x81: bit0=DMA0,1=DMA1,3=DMA3,5=DMA5,6=DMA6,7=DMA7
     logic [7:0] mix_83_q;       // 0x83: ASP/IRQ test
     logic [7:0] mix_84_q;       // 0x84: bit0 = AWE32 MFBEN
-    (* ramstyle = "M10K" *) logic [7:0] mix_misc_ram [0:31]; // 0..15: 0x36..0x45, 16..23: ASP regs
     logic [7:0] mix_misc_rd_q;
     logic       misc_rst_sweep_q;
     logic [4:0] misc_rst_idx_q;
@@ -70,7 +71,7 @@ module sb16_dsp (
     logic [2:0] asp_wr_idx_q;
     logic [7:0] asp_wr_val_q;
 
-    // DSP command & read response M10K FIFO (16 bytes)
+    // DSP command & read response FIFO (16 bytes)
     logic       rbuf_clr_c, rbuf_push_c, rbuf_pop_c;
     logic [7:0] rbuf_wdata_c, rbuf_rdata;
     logic [4:0] rbuf_cnt_q;
@@ -78,7 +79,8 @@ module sb16_dsp (
     logic       e1_pend_q;
 
     sio_fifo_m10k #(
-        .WIDTH (8)
+        .WIDTH    (8),
+        .USE_MLAB (USE_MLAB)
     ) u_rbuf (
         .clk         (clk_aud),
         .rst         (rst_aud),
@@ -143,9 +145,7 @@ module sb16_dsp (
     logic        fold_hi_q;
     logic [7:0]  fold_lo_q;
 
-    // Stereo / ADPCM sample buffer (even/odd 4x16 M10K banks + 1-entry write bypass)
-    (* ramstyle = "M10K" *) logic [15:0] dfifo_even [0:3];
-    (* ramstyle = "M10K" *) logic [15:0] dfifo_odd  [0:3];
+    // Stereo / ADPCM sample buffer (even/odd 4x16 banks + write bypass)
     logic [15:0] dfifo_even_q, dfifo_odd_q;
     logic        dfifo_byp0_q, dfifo_byp1_q;
     logic [15:0] dfifo_byp_data_q;
@@ -196,33 +196,113 @@ module sb16_dsp (
     wire [15:0] dfifo_rd0       = dfifo_byp0_q ? dfifo_byp_data_q : (dfifo_rd_q[0] ? dfifo_odd_q  : dfifo_even_q);
     wire [15:0] dfifo_rd1       = dfifo_byp1_q ? dfifo_byp_data_q : (dfifo_rd_q[0] ? dfifo_even_q : dfifo_odd_q);
 
-    always_ff @(posedge clk_aud) begin
-        if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
-        if (dfifo_we &&  dfifo_wr_q[0]) dfifo_odd[dfifo_wr_q[2:1]]  <= dfifo_wval_c;
-        dfifo_even_q <= dfifo_even[dfifo_even_ridx];
-        dfifo_odd_q  <= dfifo_odd[dfifo_odd_ridx];
-        dfifo_byp0_q <= dfifo_we && (dfifo_wr_q == dfifo_rd_next);
-        dfifo_byp1_q <= dfifo_we && (dfifo_wr_q == (dfifo_rd_next + 3'd1));
-        if (dfifo_we) dfifo_byp_data_q <= dfifo_wval_c;
-    end
-
     wire        asp_rd_cmd_now = !rst_aud && reg_wr && (reg_off == 4'hC) &&
                                  (arg_need_q == 3'd1) && (arg_idx_q == 3'd0) && (cur_cmd_q == 8'h0F);
     wire [7:0]  mix_idx_next   = (!rst_aud && reg_wr && (reg_off == 4'h4)) ? reg_wdata : mix_idx_q;
     wire [4:0]  misc_raddr_c   = asp_rd_cmd_now ? {2'b10, reg_wdata[2:0]} :
                                  asp_rd_pend_q  ? {2'b10, asp_rd_idx_q}   :
                                                   {1'b0, (mix_idx_next[3:0] - 4'd6)};
-    always_ff @(posedge clk_aud) begin
-        if (!rst_aud && misc_rst_sweep_q) begin
-            mix_misc_ram[misc_rst_idx_q] <= 8'h00;
-        end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
-                     (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
-            mix_misc_ram[{1'b0, (mix_idx_q[3:0] - 4'd6)}] <= reg_wdata;
-        end else if (!rst_aud && asp_wr_pend_q) begin
-            mix_misc_ram[{2'b10, asp_wr_idx_q}] <= asp_wr_val_q;
+
+    generate
+        if (!USE_MLAB) begin : gen_sb_m10k
+            (* ramstyle = "M10K" *) logic [15:0] dfifo_even   [0:3];
+            (* ramstyle = "M10K" *) logic [15:0] dfifo_odd    [0:3];
+            (* ramstyle = "M10K" *) logic [7:0]  mix_misc_ram [0:31];
+
+            always_ff @(posedge clk_aud) begin
+                if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
+                if (dfifo_we &&  dfifo_wr_q[0]) dfifo_odd[dfifo_wr_q[2:1]]  <= dfifo_wval_c;
+                dfifo_even_q <= dfifo_even[dfifo_even_ridx];
+                dfifo_odd_q  <= dfifo_odd[dfifo_odd_ridx];
+                dfifo_byp0_q <= dfifo_we && (dfifo_wr_q == dfifo_rd_next);
+                dfifo_byp1_q <= dfifo_we && (dfifo_wr_q == (dfifo_rd_next + 3'd1));
+                if (dfifo_we) dfifo_byp_data_q <= dfifo_wval_c;
+            end
+
+            always_ff @(posedge clk_aud) begin
+                if (!rst_aud && misc_rst_sweep_q) begin
+                    mix_misc_ram[misc_rst_idx_q] <= 8'h00;
+                end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
+                             (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
+                    mix_misc_ram[{1'b0, (mix_idx_q[3:0] - 4'd6)}] <= reg_wdata;
+                end else if (!rst_aud && asp_wr_pend_q) begin
+                    mix_misc_ram[{2'b10, asp_wr_idx_q}] <= asp_wr_val_q;
+                end
+                mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
+            end
+        end else begin : gen_sb_mlab
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even   [0:3];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd    [0:3];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [7:0]  mix_misc_ram [0:31];
+
+            logic        ev_wp_q, od_wp_q, misc_wp_q;
+            logic [1:0]  ev_wa_q, od_wa_q;
+            logic [15:0] ev_wd_q, od_wd_q;
+            logic [4:0]  misc_wa_q;
+            logic [7:0]  misc_wd_q;
+
+            wire df_ev_we_c = dfifo_we && !dfifo_wr_q[0];
+            wire df_od_we_c = dfifo_we &&  dfifo_wr_q[0];
+
+            logic       misc_we_c;
+            logic [4:0] misc_waddr_c;
+            logic [7:0] misc_wdata_c;
+            always_comb begin
+                misc_we_c    = 1'b0;
+                misc_waddr_c = misc_rst_idx_q;
+                misc_wdata_c = 8'h00;
+                if (!rst_aud && misc_rst_sweep_q) begin
+                    misc_we_c    = 1'b1;
+                    misc_waddr_c = misc_rst_idx_q;
+                    misc_wdata_c = 8'h00;
+                end else if (!rst_aud && reg_wr && (reg_off == 4'h5) &&
+                             (mix_idx_q >= 8'h36) && (mix_idx_q <= 8'h45)) begin
+                    misc_we_c    = 1'b1;
+                    misc_waddr_c = {1'b0, (mix_idx_q[3:0] - 4'd6)};
+                    misc_wdata_c = reg_wdata;
+                end else if (!rst_aud && asp_wr_pend_q) begin
+                    misc_we_c    = 1'b1;
+                    misc_waddr_c = {2'b10, asp_wr_idx_q};
+                    misc_wdata_c = asp_wr_val_q;
+                end
+            end
+
+            assign dfifo_byp0_q     = 1'b0;
+            assign dfifo_byp1_q     = 1'b0;
+            assign dfifo_byp_data_q = 16'd0;
+
+            always_ff @(posedge clk_aud) begin
+                if (ev_wp_q) dfifo_even[ev_wa_q] <= ev_wd_q;
+                if (od_wp_q) dfifo_odd[od_wa_q]  <= od_wd_q;
+                if (df_ev_we_c) begin ev_wa_q <= dfifo_wr_q[2:1]; ev_wd_q <= dfifo_wval_c; end
+                if (df_od_we_c) begin od_wa_q <= dfifo_wr_q[2:1]; od_wd_q <= dfifo_wval_c; end
+                dfifo_even_q <= (df_ev_we_c && (dfifo_wr_q[2:1] == dfifo_even_ridx)) ? dfifo_wval_c :
+                                (ev_wp_q    && (ev_wa_q         == dfifo_even_ridx)) ? ev_wd_q      :
+                                                                                       dfifo_even[dfifo_even_ridx];
+                dfifo_odd_q  <= (df_od_we_c && (dfifo_wr_q[2:1] == dfifo_odd_ridx))  ? dfifo_wval_c :
+                                (od_wp_q    && (od_wa_q         == dfifo_odd_ridx))  ? od_wd_q      :
+                                                                                       dfifo_odd[dfifo_odd_ridx];
+
+                if (misc_wp_q) mix_misc_ram[misc_wa_q] <= misc_wd_q;
+                if (misc_we_c) begin misc_wa_q <= misc_waddr_c; misc_wd_q <= misc_wdata_c; end
+                mix_misc_rd_q <= (misc_we_c && (misc_waddr_c == misc_raddr_c)) ? misc_wdata_c :
+                                 (misc_wp_q && (misc_wa_q    == misc_raddr_c)) ? misc_wd_q    :
+                                                                                 mix_misc_ram[misc_raddr_c];
+            end
+
+            always_ff @(posedge clk_aud) begin
+                if (dfifo_clr_c) begin
+                    ev_wp_q <= 1'b0;
+                    od_wp_q <= 1'b0;
+                end else begin
+                    ev_wp_q <= df_ev_we_c;
+                    od_wp_q <= df_od_we_c;
+                end
+                if (rst_aud) misc_wp_q <= 1'b0;
+                else         misc_wp_q <= misc_we_c;
+            end
         end
-        mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
-    end
+    endgenerate
 
     // Creative ADPCM step decode helper (exact SB Hardware Programming Guide)
     function automatic logic [10:0] adpcm_decode_step(
@@ -251,22 +331,24 @@ module sb16_dsp (
 
     // Exact 0xE2 Creative DMA challenge computation
     function automatic logic [7:0] e2_calc(input logic [7:0] prev, input logic [7:0] arg, input logic [1:0] cnt);
-        logic [7:0] acc;
         logic [7:0] mask_neg;
-        acc = prev;
         case (cnt)
             2'd0: mask_neg = 8'b1001_0110; // -2, -4, -16, -128
             2'd1: mask_neg = 8'b1010_0101; // -1, -4, -32, -128
             2'd2: mask_neg = 8'b1101_1010; // -2, -8, -16, -64, -128
             2'd3: mask_neg = 8'b1110_1001; // -1, -8, -32, -64, -128
         endcase
-        for (int b = 0; b < 8; b++) begin
-            if (arg[b]) begin
-                if (mask_neg[b]) acc = acc - (8'd1 << b);
-                else             acc = acc + (8'd1 << b);
-            end
-        end
-        e2_calc = acc;
+        e2_calc = prev + (arg & ~mask_neg) - (arg & mask_neg);
+    endfunction
+
+    function automatic logic [2:0] dsp_cmd_args(input logic [7:0] op);
+        casez (op)
+            8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F: return 3'd1;
+            8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
+            8'h74, 8'h75, 8'h76, 8'h77, 8'h80:                       return 3'd2;
+            8'b1011_????, 8'b1100_????:                              return 3'd3;
+            default:                                                 return 3'd0;
+        endcase
     endfunction
 
     // Decode IRQ / DMA channel numbers from CT1745 regs 0x80 / 0x81
@@ -327,12 +409,12 @@ module sb16_dsp (
         endcase
     end
 
-    // Time-constant period: (256 - tc) * 45.15625 clk_aud cycles (~1 us * (256-tc), 0 DSPs)
+    // Time-constant period: (256 - tc) * 45.125 = ((256 - tc) * 361) >> 3 (DSP)
     logic [8:0]  tc_diff;
     logic [15:0] tc_period;
-    assign tc_diff   = 9'd256 - {1'b0, time_const_q};
-    assign tc_period = {2'd0, tc_diff, 5'd0} + {4'd0, tc_diff, 3'd0} +
-                       {5'd0, tc_diff, 2'd0} + {7'd0, tc_diff} + {10'd0, tc_diff[8:3]};
+    assign tc_diff = 9'd256 - {1'b0, time_const_q};
+    (* multstyle = "dsp" *) wire [17:0] tc_mul_w = tc_diff * 9'd361;
+    assign tc_period = {1'b0, tc_mul_w[17:3]};
 
     // Sample-rate tick generator
     always_comb begin
@@ -392,16 +474,10 @@ module sb16_dsp (
                     push_val_q_c = 8'hAA;
                 end else if (reg_off == 4'hC) begin
                     if (arg_need_q == 3'd0) begin
-                        casez (reg_wdata)
-                            8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F,
-                            8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
-                            8'h74, 8'h75, 8'h76, 8'h77, 8'h80,
-                            8'b1011_????, 8'b1100_????: ;
-                            default: begin
-                                cmd_exec_c = 1'b1;
-                                cmd_op_c   = reg_wdata;
-                            end
-                        endcase
+                        if (dsp_cmd_args(reg_wdata) == 3'd0) begin
+                            cmd_exec_c = 1'b1;
+                            cmd_op_c   = reg_wdata;
+                        end
                     end else if ((arg_idx_q + 3'd1) == arg_need_q) begin
                         cmd_exec_c = 1'b1;
                         cmd_op_c   = cur_cmd_q;
@@ -659,26 +735,16 @@ module sb16_dsp (
 
                     4'hC: begin
                         if (arg_need_q == 3'd0) begin
+                            logic [2:0] need_n;
+                            need_n    = dsp_cmd_args(reg_wdata);
                             cur_cmd_q <= reg_wdata;
                             arg_idx_q <= 3'd0;
-                            // Determine expected argument byte count
-                            casez (reg_wdata)
-                                8'h10, 8'h40, 8'hE0, 8'hE2, 8'hE4, 8'h04, 8'h08, 8'h0F: begin
-                                    arg_need_q <= 3'd1;
-                                end
-                                8'h05, 8'h0E, 8'h14, 8'h16, 8'h17, 8'h41, 8'h42, 8'h48,
-                                8'h74, 8'h75, 8'h76, 8'h77, 8'h80: begin
-                                    arg_need_q <= 3'd2;
-                                end
-                                8'b1011_????, 8'b1100_????: begin
-                                    arg_need_q <= 3'd3; // mode, len_lo, len_hi
-                                end
-                                default: begin
-                                    // 0-argument command executes immediately
-                                    cmd_exec = 1'b1;
-                                    cmd_op   = reg_wdata;
-                                end
-                            endcase
+                            if (need_n != 3'd0) begin
+                                arg_need_q <= need_n;
+                            end else begin
+                                cmd_exec = 1'b1;
+                                cmd_op   = reg_wdata;
+                            end
                         end else begin
                             arg_buf_q[arg_idx_q[1:0]] <= reg_wdata;
                             if (arg_idx_q + 3'd1 == arg_need_q) begin
@@ -893,6 +959,7 @@ module sb16_dsp (
                     end else begin
                         logic        have_byte;
                         logic [7:0]  cur_b;
+                        logic [2:0]  ad_mag, ad_max, ad_up;
                         logic [10:0] dec;
                         have_byte = (adpcm_sub_q != 2'd0) || (dfifo_cnt_q >= 4'd1);
                         if (have_byte) begin
@@ -904,30 +971,27 @@ module sb16_dsp (
                             end
 
                             if (dma_fmt_q == FMT_ADPCM4) begin
-                                dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                        cur_b[7], cur_b[6:4], 3'd3, 3'd5);
+                                ad_mag = cur_b[6:4]; ad_max = 3'd3; ad_up = 3'd5;
                                 adpcm_byte_q <= {cur_b[3:0], 4'd0};
                                 adpcm_sub_q  <= (adpcm_sub_q == 2'd0) ? 2'd1 : 2'd0;
                             end else if (dma_fmt_q == FMT_ADPCM3) begin
+                                ad_max = 3'd4; ad_up = 3'd3;
                                 if (adpcm_sub_q == 2'd1) begin
-                                    // 3rd sample in byte is 2-bit (sign + 1-bit mag)
-                                    dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                            cur_b[7], {2'd0, cur_b[6]}, 3'd4, 3'd3);
+                                    ad_mag       = {2'd0, cur_b[6]};
                                     adpcm_sub_q <= 2'd0;
                                 end else begin
-                                    dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                            cur_b[7], {1'b0, cur_b[6:5]}, 3'd4, 3'd3);
+                                    ad_mag        = {1'b0, cur_b[6:5]};
                                     adpcm_byte_q <= {cur_b[4:0], 3'd0};
                                     adpcm_sub_q  <= (adpcm_sub_q == 2'd0) ? 2'd2 : 2'd1;
                                 end
                             end else begin
-                                // 2-bit ADPCM (4 samples per byte)
-                                dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
-                                                        cur_b[7], {2'd0, cur_b[6]}, 3'd5, 3'd1);
+                                ad_mag = {2'd0, cur_b[6]}; ad_max = 3'd5; ad_up = 3'd1;
                                 adpcm_byte_q <= {cur_b[5:0], 2'd0};
                                 adpcm_sub_q  <= (adpcm_sub_q == 2'd0) ? 2'd3 : (adpcm_sub_q - 2'd1);
                             end
 
+                            dec = adpcm_decode_step(adpcm_ref_q, adpcm_step_q,
+                                                    cur_b[7], ad_mag, ad_max, ad_up);
                             adpcm_ref_q  <= dec[7:0];
                             adpcm_step_q <= dec[10:8];
                             pcm_l_q      <= $signed({dec[7:0] ^ 8'h80, 8'h00});

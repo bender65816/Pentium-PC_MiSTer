@@ -25,6 +25,7 @@ module p55c_tlb_ptw (
     input  logic [31:0] f1_itlb_vaddr,
     input  logic        f1_itlb_user,
     output logic        f2_itlb_hit,
+    output logic        f2_itlb_hit_ok,
     output logic [31:0] f2_itlb_paddr,
     output logic        f2_itlb_pcd,
     output logic        f2_itlb_perm_fault,
@@ -155,38 +156,47 @@ module p55c_tlb_ptw (
         if (dtlb_we_c[3]) begin dtlb_w3[d_idx] <= dtlb_wdata_c; dtlb_r3_q <= dtlb_wdata_c; end else dtlb_r3_q <= dtlb_w3[d_idx];
     end
 
-    // F2 ITLB tag match from registered M10K outputs + 4 MB PSE CAM.
+    // F2 ITLB tag match from registered M10K outputs + 4 MB PSE CAM (flat per-way hit_ok).
     wire [3:0] f2_ival_c = (f2_iidx_q == f2_va_q[14:12]) ? itlb_valid_q[f2_iidx_q] : 4'b0000;
     always_comb begin
-        logic [3:0]  im;
+        logic [3:0]  im, i_ok;
+        logic [1:0]  pm, p_ok;
         logic [21:0] isel;
 
-        im[0] = f2_ival_c[0] && (itlb_r0_q[38:22] == f2_va_q[31:15]);
-        im[1] = f2_ival_c[1] && (itlb_r1_q[38:22] == f2_va_q[31:15]);
-        im[2] = f2_ival_c[2] && (itlb_r2_q[38:22] == f2_va_q[31:15]);
-        im[3] = f2_ival_c[3] && (itlb_r3_q[38:22] == f2_va_q[31:15]);
+        im[0]   = f2_ival_c[0] && (itlb_r0_q[38:22] == f2_va_q[31:15]);
+        im[1]   = f2_ival_c[1] && (itlb_r1_q[38:22] == f2_va_q[31:15]);
+        im[2]   = f2_ival_c[2] && (itlb_r2_q[38:22] == f2_va_q[31:15]);
+        im[3]   = f2_ival_c[3] && (itlb_r3_q[38:22] == f2_va_q[31:15]);
+
+        i_ok[0] = im[0] && !(f2_usr_q && !itlb_r0_q[1]);
+        i_ok[1] = im[1] && !(f2_usr_q && !itlb_r1_q[1]);
+        i_ok[2] = im[2] && !(f2_usr_q && !itlb_r2_q[1]);
+        i_ok[3] = im[3] && !(f2_usr_q && !itlb_r3_q[1]);
+
+        pm[0]   = pse_q[0].valid && (pse_q[0].vpn10 == f2_va_q[31:22]);
+        pm[1]   = pse_q[1].valid && (pse_q[1].vpn10 == f2_va_q[31:22]);
+        p_ok[0] = pm[0] && !(f2_usr_q && !pse_q[0].u);
+        p_ok[1] = pm[1] && !(f2_usr_q && !pse_q[1].u);
 
         isel  = ({22{im[0]}} & itlb_r0_q[21:0]) |
                 ({22{im[1]}} & itlb_r1_q[21:0]) |
                 ({22{im[2]}} & itlb_r2_q[21:0]) |
                 ({22{im[3]}} & itlb_r3_q[21:0]);
 
-        f2_itlb_hit        = 1'b0;
+        f2_itlb_hit        = !cr0_pg || (|im) || (cr4_pse && (|pm));
+        f2_itlb_hit_ok     = !cr0_pg || (|i_ok) || (!(|im) && cr4_pse && (|p_ok));
         f2_itlb_paddr      = apply_a20(f2_va_q, a20m_n);
         f2_itlb_pcd        = 1'b0;
         f2_itlb_perm_fault = 1'b0;
 
         if (!cr0_pg) begin
-            f2_itlb_hit = 1'b1;
         end else if (|im) begin
-            f2_itlb_hit        = 1'b1;
             f2_itlb_paddr      = apply_a20({isel[21:2], f2_va_q[11:0]}, a20m_n);
             f2_itlb_pcd        = isel[0];
             f2_itlb_perm_fault = f2_usr_q && !isel[1];
         end else if (cr4_pse) begin
             for (int p = 0; p < 2; p = p + 1) begin
-                if (pse_q[p].valid && (pse_q[p].vpn10 == f2_va_q[31:22])) begin
-                    f2_itlb_hit        = 1'b1;
+                if (pm[p]) begin
                     f2_itlb_paddr      = apply_a20({pse_q[p].ppn10, f2_va_q[21:0]}, a20m_n);
                     f2_itlb_pcd        = pse_q[p].pcd;
                     f2_itlb_perm_fault = f2_usr_q && !pse_q[p].u;

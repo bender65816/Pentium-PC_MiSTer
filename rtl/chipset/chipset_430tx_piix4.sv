@@ -245,6 +245,10 @@ module chipset_430tx_piix4
         .ddr_rsp     (flash_ddr_rsp)
     );
 
+    // Award TX97-X maps 00:0B.0 INTB# -> PIRQC# and 00:09.0 INTA# -> PIRQD# with PIRQA# disabled,
+    // whereas SeaBIOS enables PIRQA# for 00:09.0 INTA# and PIRQD# for 00:0B.0 INTB# with PIRQC# disabled.
+    wire tx97_pirq_swizzle = pirqrc_q[0][7] && !pirqrc_q[2][7];
+
     piix4_pic_pit #(
         .DOS_ULTIMATE (DOS_ULTIMATE)
     ) u_pic_pit (
@@ -260,7 +264,7 @@ module chipset_430tx_piix4
         .inta_req    (inta_req),
         .inta_vec    (inta_vec),
         .pirq_route  (pirqrc_q),
-        .pirq_n      (pirq_n),
+        .pirq_n      (tx97_pirq_swizzle ? {pirq_n[0], pirq_n[3], 2'b11} : pirq_n),
         .isa_irq     (isa_rsp.irq),
         .rtc_irq     (rtc_irq),
         .ide_irq     (ide_irq),

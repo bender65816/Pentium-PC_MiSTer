@@ -20,6 +20,12 @@ module sb16_dsp #(
     input  logic [7:0]         reg_wdata,
     output logic [7:0]         reg_rdata,
 
+    // ISA PnP LDN 0 -> CT1745 Mixer 0x80/0x81 mirror (clk_aud domain)
+    input  logic               pnp_cfg_upd,
+    input  logic [3:0]         pnp_irq_in,
+    input  logic [2:0]         pnp_dma8_in,
+    input  logic [2:0]         pnp_dma16_in,
+
     // 8-bit & 16-bit DMA handshake (clk_aud domain)
     output logic               dma8_req,
     output logic               dma8_is_read,  // 1 = DSP -> RAM (0xE2 DMA ID)
@@ -166,36 +172,40 @@ module sb16_dsp #(
     // Current stereo PCM output
     logic signed [15:0] pcm_l_q, pcm_r_q;
 
-    // Copyright string ROM (0xE3, 32 x 8)
+    // Copyright string ROM (0xE3, 64 x 8: "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.\0")
     logic [5:0] copy_idx_q, copy_idx_next;
     logic [7:0] copy_rom_q;
     logic       copy_active_q;
 
-    function automatic logic [7:0] copy_rom_fn(input logic [4:0] idx);
+    function automatic logic [7:0] copy_rom_fn(input logic [5:0] idx);
         case (idx)
-            5'd0:  return "C"; 5'd1:  return "O"; 5'd2:  return "P"; 5'd3:  return "Y";
-            5'd4:  return "R"; 5'd5:  return "I"; 5'd6:  return "G"; 5'd7:  return "H";
-            5'd8:  return "T"; 5'd9:  return " "; 5'd10: return "("; 5'd11: return "C";
-            5'd12: return ")"; 5'd13: return " "; 5'd14: return "C"; 5'd15: return "R";
-            5'd16: return "E"; 5'd17: return "A"; 5'd18: return "T"; 5'd19: return "I";
-            5'd20: return "V"; 5'd21: return "E"; 5'd22: return " "; 5'd23: return "L";
-            5'd24: return "A"; 5'd25: return "B"; 5'd26: return "S";
+            6'd0:  return "C"; 6'd1:  return "O"; 6'd2:  return "P"; 6'd3:  return "Y";
+            6'd4:  return "R"; 6'd5:  return "I"; 6'd6:  return "G"; 6'd7:  return "H";
+            6'd8:  return "T"; 6'd9:  return " "; 6'd10: return "("; 6'd11: return "C";
+            6'd12: return ")"; 6'd13: return " "; 6'd14: return "C"; 6'd15: return "R";
+            6'd16: return "E"; 6'd17: return "A"; 6'd18: return "T"; 6'd19: return "I";
+            6'd20: return "V"; 6'd21: return "E"; 6'd22: return " "; 6'd23: return "T";
+            6'd24: return "E"; 6'd25: return "C"; 6'd26: return "H"; 6'd27: return "N";
+            6'd28: return "O"; 6'd29: return "L"; 6'd30: return "O"; 6'd31: return "G";
+            6'd32: return "Y"; 6'd33: return " "; 6'd34: return "L"; 6'd35: return "T";
+            6'd36: return "D"; 6'd37: return ","; 6'd38: return " "; 6'd39: return "1";
+            6'd40: return "9"; 6'd41: return "9"; 6'd42: return "2"; 6'd43: return ".";
             default: return 8'h00;
         endcase
     endfunction
 
     generate
         if (!USE_MLAB) begin : gen_copy_m10k
-            (* romstyle = "M10K" *) logic [7:0] copy_rom [0:31];
+            (* romstyle = "M10K" *) logic [7:0] copy_rom [0:63];
             initial begin
-                for (int i = 0; i < 32; i = i + 1) copy_rom[i] = copy_rom_fn(i[4:0]);
+                for (int i = 0; i < 64; i = i + 1) copy_rom[i] = copy_rom_fn(i[5:0]);
             end
             always_ff @(posedge clk_aud) begin
-                copy_rom_q <= copy_rom[copy_idx_next[4:0]];
+                copy_rom_q <= copy_rom[copy_idx_next];
             end
         end else begin : gen_copy_lut
             always_ff @(posedge clk_aud) begin
-                copy_rom_q <= copy_rom_fn(copy_idx_next[4:0]);
+                copy_rom_q <= copy_rom_fn(copy_idx_next);
             end
         end
     endgenerate
@@ -368,12 +378,12 @@ module sb16_dsp #(
         else if (mix_irq_q[1]) irq_num = 4'd5;
         else if (mix_irq_q[2]) irq_num = 4'd7;
         else if (mix_irq_q[3]) irq_num = 4'd10;
-        else                   irq_num = 4'd5;
+        else                   irq_num = 4'd0;
 
         if (mix_dma_q[0])      dma8_ch = 3'd0;
         else if (mix_dma_q[1]) dma8_ch = 3'd1;
         else if (mix_dma_q[3]) dma8_ch = 3'd3;
-        else                   dma8_ch = 3'd1;
+        else                   dma8_ch = 3'd4;
 
         dma16_folded = (mix_dma_q[7:5] == 3'b000);
         if (mix_dma_q[5])      dma16_ch = 3'd5;
@@ -476,7 +486,7 @@ module sb16_dsp #(
             end else if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
                 push_now_q_c  = 1'b1;
                 push_val_q_c  = copy_rom_q;
-                copy_idx_next = (copy_idx_q == 6'd27) ? 6'd0 : (copy_idx_q + 6'd1);
+                copy_idx_next = (copy_idx_q == 6'd44) ? 6'd0 : (copy_idx_q + 6'd1);
             end
 
             if (reg_wr) begin
@@ -654,11 +664,26 @@ module sb16_dsp #(
             end else if (asp_rd_pend_q) begin
                 if (rbuf_cnt_q < 5'd16) asp_rd_pend_q <= 1'b0;
             end else if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
-                if (copy_idx_q == 6'd27) begin
+                if (copy_idx_q == 6'd44) begin
+                    copy_idx_q    <= 6'd0;
                     copy_active_q <= 1'b0;
                 end else begin
                     copy_idx_q <= copy_idx_q + 6'd1;
                 end
+            end
+
+            // Mirror ISA PnP LDN 0 IRQ/DMA writes into CT1745 Mixer 0x80/0x81
+            if (pnp_cfg_upd) begin
+                case (pnp_irq_in)
+                    4'd2, 4'd9: mix_irq_q <= 8'h01;
+                    4'd5:       mix_irq_q <= 8'h02;
+                    4'd7:       mix_irq_q <= 8'h04;
+                    4'd10:      mix_irq_q <= 8'h08;
+                    default:    mix_irq_q <= 8'h00;
+                endcase
+                mix_dma_q <= (((pnp_dma16_in >= 3'd5) ? (8'h01 << pnp_dma16_in) : 8'h00) |
+                              (((pnp_dma8_in == 3'd0) || (pnp_dma8_in == 3'd1) || (pnp_dma8_in == 3'd3)) ?
+                               (8'h01 << pnp_dma8_in) : 8'h00));
             end
 
             // Register reads (acknowledge IRQs)
@@ -739,6 +764,8 @@ module sb16_dsp #(
                             e2_dma_pend_q   <= 1'b0;
                             copy_active_q   <= 1'b0;
                             e1_pend_q       <= 1'b0;
+                            pcm_l_q         <= 16'sd0;
+                            pcm_r_q         <= 16'sd0;
                         end else if (dsp_rst_pin_q) begin
                             dsp_rst_pin_q <= 1'b0;
                         end

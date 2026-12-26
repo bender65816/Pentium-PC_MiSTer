@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //
-// Creative Sound Blaster AWE32 PnP (CTL0044) ISA Plug-and-Play v1.0a controller.
-// Enumerates LDN 0 (CTL0041 SB16/MPU/OPL3), LDN 1 (CTL7001 Gameport), and
+// Creative Sound Blaster AWE32 PnP (CTL0044) / SB16 PnP (CTL0028) ISA PnP v1.0a.
+// Enumerates LDN 0 (CTL0001 SB16/MPU/OPL3), LDN 1 (CTL7001 Gameport), and
 // LDN 2 (CTL0021 EMU8000). Boots active at classic non-PnP defaults (0x220,
-// IRQ5, DMA1/DMA5, 0x388, 0x620/0xA20/0xE20) so legacy DOS software runs
+// IRQ5, DMA1/DMA5, 0x388, 0x200, 0x620/0xA20/0xE20) so legacy DOS software runs
 // immediately without CTCM.
 
 module sb16_awe_pnp #(
@@ -30,12 +30,12 @@ module sb16_awe_pnp #(
     output logic [15:0] sb_base,
     output logic [15:0] mpu_base,
     output logic [15:0] opl_base,
-    output logic [3:0]  pnp_irq,
-    output logic        pnp_irq_ovr,
-    output logic [2:0]  pnp_dma8,
-    output logic        pnp_dma8_ovr,
-    output logic [2:0]  pnp_dma16,
-    output logic        pnp_dma16_ovr,
+    output logic        ldn1_active,
+    output logic [15:0] game_base,
+    output logic        pnp_cfg_tog,
+    output logic [3:0]  act_irq,
+    output logic [2:0]  act_dma8,
+    output logic [2:0]  act_dma16,
     output logic        ldn2_active,
     output logic [15:0] emu_base0,
     output logic [15:0] emu_base1,
@@ -56,7 +56,7 @@ module sb16_awe_pnp #(
 
     // Resource Data (0x04) starts at byte 9, immediately past the 9-byte Serial Identifier
     localparam logic [6:0] RES_START_IDX = 7'd9;
-    localparam logic [6:0] RES_END_IDX   = ENABLE_EMU8000 ? 7'd118 : 7'd88;
+    localparam logic [6:0] RES_END_IDX   = ENABLE_EMU8000 ? 7'd125 : 7'd95;
 
     typedef enum logic [1:0] {
         PNP_WAIT_KEY  = 2'd0,
@@ -77,13 +77,13 @@ module sb16_awe_pnp #(
 
     // Logical device configuration registers
     logic        ldn0_act_q, ldn1_act_q, ldn2_act_q;
-    logic [15:0] sb_base_q, mpu_base_q, opl_base_q;
+    logic [15:0] sb_base_q, mpu_base_q, opl_base_q, game_base_q;
     logic [15:0] emu_b0_q, emu_b1_q, emu_b2_q;
     logic [3:0]  irq_q;
     logic [2:0]  dma8_q, dma16_q;
-    logic        irq_ovr_q, dma8_ovr_q, dma16_ovr_q;
+    logic        pnp_cfg_tog_q;
 
-    // Compact ISA PnP resource data ROM (CTL0044/CTL0028 + LDN 0 CTL0041 + LDN 1 CTL7001 + optional LDN 2 CTL0021)
+    // Compact ISA PnP resource data ROM (CTL0044/CTL0028 + LDN 0 CTL0001 + LDN 1 CTL7001 + optional LDN 2 CTL0021)
     logic [7:0] res_rom_q;
     logic [6:0] res_idx_next;
 
@@ -118,7 +118,7 @@ module sb16_awe_pnp #(
             7'd28:  return 8'h0E;
             7'd29:  return 8'h8C;
             7'd30:  return 8'h00;
-            7'd31:  return 8'h41;
+            7'd31:  return 8'h01;
             7'd32:  return 8'h00;
             7'd33:  return 8'h47;
             7'd34:  return 8'h01;
@@ -130,11 +130,11 @@ module sb16_awe_pnp #(
             7'd40:  return 8'h10;
             7'd41:  return 8'h47;
             7'd42:  return 8'h01;
-            7'd43:  return 8'h30;
+            7'd43:  return 8'h00;
             7'd44:  return 8'h03;
             7'd45:  return 8'h30;
             7'd46:  return 8'h03;
-            7'd47:  return 8'h10;
+            7'd47:  return 8'h30;
             7'd48:  return 8'h02;
             7'd49:  return 8'h47;
             7'd50:  return 8'h01;
@@ -161,7 +161,7 @@ module sb16_awe_pnp #(
             7'd71:  return 8'hA0;
             7'd72:  return 8'h06;
             7'd73:  return 8'h2A;
-            7'd74:  return 8'h0A;
+            7'd74:  return 8'h0B;
             7'd75:  return 8'h00;
             7'd76:  return 8'h2A;
             7'd77:  return 8'hE0;
@@ -173,23 +173,31 @@ module sb16_awe_pnp #(
             7'd83:  return 8'h70;
             7'd84:  return 8'h01;
             7'd85:  return 8'h00;
-            7'd86:  return ENABLE_EMU8000 ? 8'h15 : 8'h79;
-            7'd87:  return ENABLE_EMU8000 ? 8'h0E : 8'h79;
-            7'd88:  return ENABLE_EMU8000 ? 8'h8C : 8'hFF;
-            7'd89:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
-            7'd90:  return ENABLE_EMU8000 ? 8'h21 : 8'hFF;
-            7'd91:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
-            7'd92,  7'd100, 7'd108: return ENABLE_EMU8000 ? 8'h47 : 8'hFF;
-            7'd93,  7'd101, 7'd109: return ENABLE_EMU8000 ? 8'h01 : 8'hFF;
-            7'd94,  7'd98,  7'd102,
-            7'd106, 7'd110, 7'd114: return ENABLE_EMU8000 ? 8'h20 : 8'hFF;
-            7'd95,  7'd97:          return ENABLE_EMU8000 ? 8'h06 : 8'hFF;
-            7'd96,  7'd104, 7'd112: return ENABLE_EMU8000 ? 8'h80 : 8'hFF;
-            7'd99,  7'd107, 7'd115: return ENABLE_EMU8000 ? 8'h04 : 8'hFF;
-            7'd103, 7'd105:         return ENABLE_EMU8000 ? 8'h0A : 8'hFF;
-            7'd111, 7'd113:         return ENABLE_EMU8000 ? 8'h0E : 8'hFF;
-            7'd116: return ENABLE_EMU8000 ? 8'h79 : 8'hFF;
-            7'd117: return ENABLE_EMU8000 ? 8'hCE : 8'hFF;
+            7'd86:  return 8'h47;
+            7'd87:  return 8'h01;
+            7'd88:  return 8'h00;
+            7'd89:  return 8'h02;
+            7'd90:  return 8'h00;
+            7'd91:  return 8'h02;
+            7'd92:  return 8'h01;
+            7'd93:  return 8'h08;
+            7'd94:  return ENABLE_EMU8000 ? 8'h15 : 8'h79;
+            7'd95:  return ENABLE_EMU8000 ? 8'h0E : 8'h73;
+            7'd96:  return ENABLE_EMU8000 ? 8'h8C : 8'hFF;
+            7'd97:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
+            7'd98:  return ENABLE_EMU8000 ? 8'h21 : 8'hFF;
+            7'd99:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
+            7'd100, 7'd108, 7'd116: return ENABLE_EMU8000 ? 8'h47 : 8'hFF;
+            7'd101, 7'd109, 7'd117: return ENABLE_EMU8000 ? 8'h01 : 8'hFF;
+            7'd102, 7'd106, 7'd110,
+            7'd114, 7'd118, 7'd122: return ENABLE_EMU8000 ? 8'h20 : 8'hFF;
+            7'd103, 7'd105:         return ENABLE_EMU8000 ? 8'h06 : 8'hFF;
+            7'd104, 7'd112, 7'd120: return ENABLE_EMU8000 ? 8'h80 : 8'hFF;
+            7'd107, 7'd115, 7'd123: return ENABLE_EMU8000 ? 8'h04 : 8'hFF;
+            7'd111, 7'd113:         return ENABLE_EMU8000 ? 8'h0A : 8'hFF;
+            7'd119, 7'd121:         return ENABLE_EMU8000 ? 8'h0E : 8'hFF;
+            7'd124: return ENABLE_EMU8000 ? 8'h79 : 8'hFF;
+            7'd125: return ENABLE_EMU8000 ? 8'hC8 : 8'hFF;
             default: return 8'hFF;
         endcase
     endfunction
@@ -231,8 +239,12 @@ module sb16_awe_pnp #(
                             default: rdata = 8'h00;
                         endcase
                     end
-                    8'h60: rdata = (ldn_q == 3'd0) ? sb_base_q[15:8]  : (ldn_q == 3'd2) ? emu_b0_q[15:8] : 8'h00;
-                    8'h61: rdata = (ldn_q == 3'd0) ? sb_base_q[7:0]   : (ldn_q == 3'd2) ? emu_b0_q[7:0]  : 8'h00;
+                    8'h60: rdata = (ldn_q == 3'd0) ? sb_base_q[15:8]   :
+                                   (ldn_q == 3'd1) ? game_base_q[15:8] :
+                                   (ldn_q == 3'd2) ? emu_b0_q[15:8]    : 8'h00;
+                    8'h61: rdata = (ldn_q == 3'd0) ? sb_base_q[7:0]    :
+                                   (ldn_q == 3'd1) ? game_base_q[7:0]  :
+                                   (ldn_q == 3'd2) ? emu_b0_q[7:0]     : 8'h00;
                     8'h62: rdata = (ldn_q == 3'd0) ? mpu_base_q[15:8] : (ldn_q == 3'd2) ? emu_b1_q[15:8] : 8'h00;
                     8'h63: rdata = (ldn_q == 3'd0) ? mpu_base_q[7:0]  : (ldn_q == 3'd2) ? emu_b1_q[7:0]  : 8'h00;
                     8'h64: rdata = (ldn_q == 3'd0) ? opl_base_q[15:8] : (ldn_q == 3'd2) ? emu_b2_q[15:8] : 8'h00;
@@ -364,26 +376,34 @@ module sb16_awe_pnp #(
         end
     end
 
+    always_ff @(posedge clk_cpu) begin
+        if (rst) begin
+            pnp_cfg_tog_q <= 1'b0;
+        end else if (pnp_cfg_rst ||
+                     (pnp_cfg_wr && (ldn_q == 3'd0) &&
+                      ((pnp_addr_q == 8'h70) || (pnp_addr_q == 8'h74) || (pnp_addr_q == 8'h75)))) begin
+            pnp_cfg_tog_q <= ~pnp_cfg_tog_q;
+        end
+    end
+
     // Separate synchronous reset/preset domain for logical device config registers
     // so Cyclone V maps (rst || pnp_cfg_rst) onto dedicated LAB-wide SCLR/SLOAD + ENA.
     always_ff @(posedge clk_cpu) begin
         if (rst || pnp_cfg_rst) begin
             ldn_q       <= 3'd0;
             ldn0_act_q  <= 1'b1;
-            ldn1_act_q  <= 1'b0;
+            ldn1_act_q  <= 1'b1;
             ldn2_act_q  <= ENABLE_EMU8000;
             sb_base_q   <= 16'h0220;
             mpu_base_q  <= 16'h0330;
             opl_base_q  <= 16'h0388;
+            game_base_q <= 16'h0200;
             emu_b0_q    <= 16'h0620;
             emu_b1_q    <= 16'h0A20;
             emu_b2_q    <= 16'h0E20;
             irq_q       <= 4'd5;
             dma8_q      <= 3'd1;
             dma16_q     <= 3'd5;
-            irq_ovr_q   <= 1'b0;
-            dma8_ovr_q  <= 1'b0;
-            dma16_ovr_q <= 1'b0;
         end else if (pnp_cfg_wr) begin
             case (pnp_addr_q)
                 8'h07: ldn_q <= wdata[2:0];
@@ -396,12 +416,14 @@ module sb16_awe_pnp #(
                     endcase
                 end
                 8'h60: begin
-                    if (ldn_q == 3'd0)      sb_base_q[15:8] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b0_q[15:8]  <= wdata;
+                    if (ldn_q == 3'd0)      sb_base_q[15:8]   <= wdata;
+                    else if (ldn_q == 3'd1) game_base_q[15:8] <= wdata;
+                    else if (ldn_q == 3'd2) emu_b0_q[15:8]    <= wdata;
                 end
                 8'h61: begin
-                    if (ldn_q == 3'd0)      sb_base_q[7:0] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b0_q[7:0]  <= wdata;
+                    if (ldn_q == 3'd0)      sb_base_q[7:0]   <= wdata;
+                    else if (ldn_q == 3'd1) game_base_q[7:0] <= wdata;
+                    else if (ldn_q == 3'd2) emu_b0_q[7:0]    <= wdata;
                 end
                 8'h62: begin
                     if (ldn_q == 3'd0)      mpu_base_q[15:8] <= wdata;
@@ -419,36 +441,27 @@ module sb16_awe_pnp #(
                     if (ldn_q == 3'd0)      opl_base_q[7:0] <= wdata;
                     else if (ldn_q == 3'd2) emu_b2_q[7:0]   <= wdata;
                 end
-                8'h70: if (ldn_q == 3'd0) begin
-                    irq_q     <= wdata[3:0];
-                    irq_ovr_q <= 1'b1;
-                end
-                8'h74: if (ldn_q == 3'd0) begin
-                    dma8_q     <= wdata[2:0];
-                    dma8_ovr_q <= 1'b1;
-                end
-                8'h75: if (ldn_q == 3'd0) begin
-                    dma16_q     <= wdata[2:0];
-                    dma16_ovr_q <= 1'b1;
-                end
+                8'h70: if (ldn_q == 3'd0) irq_q   <= wdata[3:0];
+                8'h74: if (ldn_q == 3'd0) dma8_q  <= wdata[2:0];
+                8'h75: if (ldn_q == 3'd0) dma16_q <= wdata[2:0];
                 default: ;
             endcase
         end
     end
 
-    assign ldn0_active   = en_awe && ldn0_act_q;
-    assign ldn2_active   = ENABLE_EMU8000 && en_awe && ldn2_act_q;
-    assign sb_base       = sb_base_q;
-    assign mpu_base      = mpu_base_q;
-    assign opl_base      = opl_base_q;
-    assign pnp_irq       = irq_q;
-    assign pnp_irq_ovr   = irq_ovr_q;
-    assign pnp_dma8      = dma8_q;
-    assign pnp_dma8_ovr  = dma8_ovr_q;
-    assign pnp_dma16     = dma16_q;
-    assign pnp_dma16_ovr = dma16_ovr_q;
-    assign emu_base0     = emu_b0_q;
-    assign emu_base1     = emu_b1_q;
-    assign emu_base2     = emu_b2_q;
+    assign ldn0_active = en_awe && ldn0_act_q;
+    assign ldn1_active = en_awe && ldn1_act_q;
+    assign ldn2_active = ENABLE_EMU8000 && en_awe && ldn2_act_q;
+    assign sb_base     = sb_base_q;
+    assign mpu_base    = mpu_base_q;
+    assign opl_base    = opl_base_q;
+    assign game_base   = game_base_q;
+    assign pnp_cfg_tog = pnp_cfg_tog_q;
+    assign act_irq     = irq_q;
+    assign act_dma8    = dma8_q;
+    assign act_dma16   = dma16_q;
+    assign emu_base0   = emu_b0_q;
+    assign emu_base1   = emu_b1_q;
+    assign emu_base2   = emu_b2_q;
 
 endmodule

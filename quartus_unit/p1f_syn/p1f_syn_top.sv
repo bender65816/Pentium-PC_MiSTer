@@ -19,7 +19,7 @@ module p1f_syn_top
 );
 
     localparam int IN_W  = 2 + $bits(isa_req_t) + $bits(aud_ioctl_rom_t);
-    localparam int OUT_W = $bits(isa_rsp_t) + 2 + 12;
+    localparam int OUT_W = $bits(isa_rsp_t) + 2 + 12 + 11;
 
     logic [IN_W-1:0]  in_sr_q;
     logic [1:0]       aud_mode_bits;
@@ -27,8 +27,9 @@ module p1f_syn_top
     aud_ioctl_rom_t   ioctl_rom;
 
     isa_rsp_t         isa_rsp;
-    logic             ioctl_wait, awe_mfben, mpu_io_en;
+    logic             ioctl_wait, awe_mfben, mpu_io_en, game_io_en, sb_claims_irq9;
     logic [10:0]      mpu_io_base;
+    logic [11:3]      game_io_base;
     aud_pcm_t         pcm_out;
 
     logic             sdram_cke, sdram_dq_oe, sdram_dqml, sdram_dqmh;
@@ -67,10 +68,13 @@ module p1f_syn_top
         .isa_rsp     (isa_rsp),
         .ioctl_rom   (ioctl_rom),
         .ioctl_wait  (ioctl_wait),
-        .awe_mfben   (awe_mfben),
-        .mpu_io_en   (mpu_io_en),
-        .mpu_io_base (mpu_io_base),
-        .pcm_out     (pcm_out),
+        .awe_mfben      (awe_mfben),
+        .mpu_io_en      (mpu_io_en),
+        .mpu_io_base    (mpu_io_base),
+        .game_io_en     (game_io_en),
+        .game_io_base   (game_io_base),
+        .sb_claims_irq9 (sb_claims_irq9),
+        .pcm_out        (pcm_out),
         .sdram_cke   (sdram_cke),
         .sdram_a     (sdram_a),
         .sdram_ba    (sdram_ba),
@@ -87,7 +91,8 @@ module p1f_syn_top
 
     logic [OUT_W-1:0] out_bus;
     logic [7:0]       out_fold;
-    assign out_bus = {isa_rsp, ioctl_wait, awe_mfben, mpu_io_en, mpu_io_base};
+    assign out_bus = {isa_rsp, ioctl_wait, awe_mfben, mpu_io_en, mpu_io_base,
+                      game_io_en, game_io_base, sb_claims_irq9};
 
     always_comb begin
         out_fold = 8'd0;

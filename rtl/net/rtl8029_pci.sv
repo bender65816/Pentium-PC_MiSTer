@@ -190,7 +190,8 @@ module rtl8029_pci
     logic        mb_old_magic_q;
     logic [15:0] mb_gen_q;
     logic [2:0]  mb_hdr_idx_q;
-    logic [9:0]  poll_cnt_q;
+    logic [15:0] poll_cnt_q;
+    logic        pmac_ready_q;
 
     // Mailbox ring indices
     logic [2:0]  tx_wptr_q;
@@ -582,7 +583,8 @@ module rtl8029_pci
             mb_old_magic_q    <= 1'b0;
             mb_gen_q          <= 16'd1;
             mb_hdr_idx_q      <= 3'd1;
-            poll_cnt_q        <= 10'd255;
+            poll_cnt_q        <= 16'd255;
+            pmac_ready_q      <= 1'b0;
 
             tx_wptr_q         <= 3'd0;
             tx_rptr_q         <= 3'd0;
@@ -648,11 +650,12 @@ module rtl8029_pci
             if (pci_ce && bus_reg_hit && !is_rdma) begin
                 if (is_reset) begin
                     if (!bus_we) begin
-                        cr_stp_q <= 1'b1;
-                        cr_sta_q <= 1'b0;
-                        cr_txp_q <= 1'b0;
-                        cr_rd_q  <= 3'b100;
-                        isr_q    <= 8'h80;
+                        cr_stp_q     <= 1'b1;
+                        cr_sta_q     <= 1'b0;
+                        cr_txp_q     <= 1'b0;
+                        cr_rd_q      <= 3'b100;
+                        isr_q        <= 8'h80;
+                        pmac_ready_q <= 1'b0;
                     end
                 end else if (bus_we) begin
                     if (reg_off[3:0] == 4'h0) begin
@@ -801,7 +804,10 @@ module rtl8029_pci
             endcase
 
             // 4. Background Mailbox / TX / RX / Loopback FSM
-            if (poll_cnt_q != 10'd0) poll_cnt_q <= poll_cnt_q - 10'd1;
+            if ((!cr_stp_q || !pmac_ready_q) && (poll_cnt_q > 16'd255))
+                poll_cnt_q <= 16'd255;
+            else if (poll_cnt_q != 16'd0)
+                poll_cnt_q <= poll_cnt_q - 16'd1;
 
             case (mb_st_q)
                 MB_INIT_RD_MAG: begin
@@ -872,7 +878,8 @@ module rtl8029_pci
                     end else if (ddr3_rsp.rvalid) begin
                         mb_ddr_wait_q <= 1'b0;
                         if (ddr3_rsp.rdata[63]) begin
-                            prom_mac_q <= ddr3_rsp.rdata[47:0];
+                            pmac_ready_q <= 1'b1;
+                            prom_mac_q   <= ddr3_rsp.rdata[47:0];
                             if (!guest_par_wr_q) begin
                                 par_q[0]      <= ddr3_rsp.rdata[7:0];
                                 par_q[1]      <= ddr3_rsp.rdata[15:8];
@@ -883,7 +890,7 @@ module rtl8029_pci
                                 pmac_wr_cnt_q <= 3'd1;
                             end
                         end
-                        poll_cnt_q <= 10'd255;
+                        poll_cnt_q <= (cr_stp_q && (pmac_ready_q || ddr3_rsp.rdata[63])) ? 16'd65535 : 16'd255;
                         mb_st_q    <= MB_IDLE;
                     end
                 end
@@ -912,7 +919,7 @@ module rtl8029_pci
                     end else if (cr_sta_q && !cr_stp_q && (rx_wptr_q != rx_rptr_q)) begin
                         rx_from_lb_q <= 1'b0;
                         mb_st_q      <= MB_RX_RD_LEN;
-                    end else if (poll_cnt_q == 10'd0) begin
+                    end else if (poll_cnt_q == 16'd0) begin
                         mb_st_q <= MB_POLL_RXW;
                     end
                 end

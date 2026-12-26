@@ -117,6 +117,9 @@ struct TestBench {
         dut.joy1 = 0;
         dut.joy_a0 = 0;
         dut.joy_a1 = 0;
+        dut.game_io_en     = 1;
+        dut.game_io_base   = 0x40; // 0x200 >> 3
+        dut.sb_claims_irq9 = 0;
     }
 
     void service_serial_monitors() {
@@ -290,6 +293,9 @@ struct TestBench {
     }
 
     void reset() {
+        dut.game_io_en     = 1;
+        dut.game_io_base   = 0x40;
+        dut.sb_claims_irq9 = 0;
         dut.rst = 1;
         tick_pci(8);
         dut.rst = 0;
@@ -1197,6 +1203,51 @@ void test_mpu401_game_lm78(TestBench& sim) {
     check_true("Gameport Joy0 X (-64 -> ~280 us)", axis_us[0] >= 278 && axis_us[0] <= 282);
     check_true("Gameport Joy0 Y (+64 -> ~792 us)", axis_us[1] >= 790 && axis_us[1] <= 794);
     check_true("Gameport Joy1 X (Right -> ~1044 us)", axis_us[2] >= 1042 && axis_us[2] <= 1046);
+
+    // 5b. PnP Gameport 8-port range (0x200..0x207), relocation, and game_io_en disable.
+    bool gp_all8_ok = true;
+    for (uint16_t off = 0; off < 8; ++off) {
+        bool gp_c = false;
+        uint8_t gv = sim.isa_inb(static_cast<uint16_t>(0x200 + off), &gp_c);
+        if (!gp_c || (gv & 0xF0) != 0x60) gp_all8_ok = false;
+    }
+    check_true("Gameport claims all 8 ports 0x200..0x207", gp_all8_ok);
+
+    sim.dut.game_io_base = 0x41; // Relocate to 0x208..0x20F
+    sim.tick_pci(1);
+    bool gp_old_c = true, gp_new_c = false;
+    (void)sim.isa_inb(0x201, &gp_old_c);
+    uint8_t gp_reloc_v = sim.isa_inb(0x209, &gp_new_c);
+    check_true("Relocated Gameport leaves 0x201 unclaimed", !gp_old_c);
+    check_true("Relocated Gameport claims 0x209 with buttons 0x60", gp_new_c && (gp_reloc_v & 0xF0) == 0x60);
+
+    sim.dut.game_io_en = 0;
+    sim.tick_pci(1);
+    bool gp_dis_c = true;
+    (void)sim.isa_inb(0x209, &gp_dis_c);
+    check_true("Disabled Gameport (game_io_en=0) leaves 0x209 unclaimed", !gp_dis_c);
+    sim.dut.game_io_en   = 1;
+    sim.dut.game_io_base = 0x40;
+    sim.tick_pci(1);
+
+    // 5c. MPU-401 IRQ 9 suppression when SB16 PnP/Mixer claims IRQ 9 (sb_claims_irq9=1).
+    sim.isa_outb(0x331, 0xFF);
+    bool mpu_rdy = false;
+    for (int i = 0; i < 2000; ++i) {
+        if ((sim.isa_inb(0x331) & 0x80) == 0) { mpu_rdy = true; break; }
+        sim.tick_pci(2);
+    }
+    check_true("MPU RESET 0xFE queued", mpu_rdy);
+    check_eq("MPU asserts IRQ9 when sb_claims_irq9==0", (sim.dut.isa_irq >> 9) & 1, 1);
+    sim.dut.sb_claims_irq9 = 1;
+    sim.tick_pci(1);
+    check_eq("MPU IRQ9 gated off when sb_claims_irq9==1", (sim.dut.isa_irq >> 9) & 1, 0);
+    sim.dut.sb_claims_irq9 = 0;
+    sim.tick_pci(1);
+    check_eq("MPU IRQ9 restored when sb_claims_irq9==0", (sim.dut.isa_irq >> 9) & 1, 1);
+    check_eq("MPU 0x330 still drains 0xFE ACK cleanly", sim.isa_inb(0x330), 0xFE);
+    sim.tick_pci(1);
+    check_eq("MPU IRQ9 deasserted after 0xFE read", (sim.dut.isa_irq >> 9) & 1, 0);
 
 #if defined(USE_MLAB) && USE_MLAB
     bool lm78_claimed = true;

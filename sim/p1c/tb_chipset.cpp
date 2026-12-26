@@ -1657,6 +1657,77 @@ int main(int argc, char** argv) {
               spurious_other == 0ULL && lost_edges == 0ULL,
               "T15c: 55,000+ concurrent IRQ0/1/5/12/14 HOST_SPEC_INTA collisions (0 mismatches, 0 spurious, 0 lost edges)");
 
+    // 15d: Award TX97-X vs SeaBIOS automatic PCI PIRQ routing (tx97_pirq_swizzle)
+    {
+        uint8_t saved_imr_m = env.io_inb(0x0021);
+        uint8_t saved_imr_s = env.io_inb(0x00A1);
+        uint8_t saved_elcr2 = env.io_inb(0x04D1);
+
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x0021, static_cast<uint8_t>(~(1u << 2)));                  // Unmask Master IRQ2 cascade
+        env.io_outb(0x00A1, static_cast<uint8_t>(~((1u << 2) | (1u << 3))));    // Unmask Slave IRQ10 & IRQ11
+        env.io_outb(0x04D1, 0x0Cu);                                             // IRQ10 & IRQ11 level-triggered
+
+        // Case 1: Award TX97-X table: PIRQA#=0x80 (disabled), PIRQB#=0x80, PIRQC#=0x0B (NIC), PIRQD#=0x0A (VGA)
+        env.pci_cfg_wr8(0, 1, 0, 0x60, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x61, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x62, 0x0Bu);
+        env.pci_cfg_wr8(0, 1, 0, 0x63, 0x0Au);
+
+        // Assert pirq_n[3]=0 (00:0B.0 INTB# NIC) -> swizzled to PIRQC# -> Slave IRQ11 (vector 0x73)
+        env.dut.pirq_n = 0x7u;
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t award_nic_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+        bool award_nic_clr = (env.dut.sb_intr == 0);
+
+        // Assert pirq_n[0]=0 (00:09.0 INTA# VGA) -> swizzled to PIRQD# -> Slave IRQ10 (vector 0x72)
+        env.dut.pirq_n = 0xEu;
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t award_vga_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+        bool award_vga_clr = (env.dut.sb_intr == 0);
+
+        // Case 2: SeaBIOS table: PIRQA#=0x0A (VGA), PIRQB#=0x80, PIRQC#=0x80 (disabled), PIRQD#=0x0B (NIC)
+        env.pci_cfg_wr8(0, 1, 0, 0x60, 0x0Au);
+        env.pci_cfg_wr8(0, 1, 0, 0x61, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x62, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x63, 0x0Bu);
+
+        env.dut.pirq_n = 0xEu; // pirq_n[0]=0 -> PIRQA# -> IRQ10 (0x72)
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t sea_vga_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+
+        env.dut.pirq_n = 0x7u; // pirq_n[3]=0 -> PIRQD# -> IRQ11 (0x73)
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t sea_nic_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+
+        env.pci_cfg_wr8(0, 1, 0, 0x60, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x63, 0x80u);
+        env.io_outb(0x04D1, saved_elcr2);
+        env.io_outb(0x00A1, saved_imr_s);
+        env.io_outb(0x0021, saved_imr_m);
+
+        env.check(award_nic_vec == 0x73u && award_nic_clr &&
+                  award_vga_vec == 0x72u && award_vga_clr &&
+                  sea_vga_vec == 0x72u && sea_nic_vec == 0x73u,
+                  "T15d: Award TX97-X tx97_pirq_swizzle (PIRQC#/D#) & SeaBIOS (PIRQA#/D#) route VGA/NIC IRQs cleanly");
+    }
+
 #if defined(DOS_ULTIMATE) && DOS_ULTIMATE
     // =========================================================================
     // TEST 16: DOS_ULTIMATE=1 Zero-Latency NIC DDR3 Mailbox Port (2'd3)

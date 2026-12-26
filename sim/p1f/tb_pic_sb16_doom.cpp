@@ -308,10 +308,10 @@ int main(int argc, char** argv) {
     uint8_t vmin = env.io_inb(0x022A);
     CHECK(vmaj == 0x04u && vmin == 0x05u, "SB16 DSP version %u.%02u != 4.05", vmaj, vmin);
 
-    // 1a. Verify SB16 DSP 0xE3 copyright string (M10K under USE_MLAB=0, LUT ROM under USE_MLAB=1)
+    // 1a. Verify SB16 DSP 0xE3 45-byte copyright string (M10K under USE_MLAB=0, LUT ROM under USE_MLAB=1)
     env.io_outb(0x022C, 0xE3u);
     std::string copy_str;
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < 48; ++i) {
         int rg = 0;
         while ((env.io_inb(0x022E) & 0x80u) == 0u && rg++ < 200) env.tick();
         CHECK(rg < 200, "SB16 0xE3 read timeout at byte %d", i);
@@ -319,7 +319,7 @@ int main(int argc, char** argv) {
         if (ch == 0x00u) break;
         copy_str.push_back(static_cast<char>(ch));
     }
-    CHECK(copy_str == "COPYRIGHT (C) CREATIVE LABS",
+    CHECK(copy_str == "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.",
           "SB16 0xE3 copyright mismatch: '%s'", copy_str.c_str());
 
     // 1b. Verify CTL0028 ISA PnP v1.0a serial isolation & resource ROM (LUT ROM under USE_MLAB=1)
@@ -373,8 +373,13 @@ int main(int argc, char** argv) {
             break;
         }
     }
-    CHECK(pnp_res.size() == 79u && pnp_res[0] == 0x0Au && pnp_res[77] == 0x79u && pnp_rsum == 0x00u,
+    CHECK(pnp_res.size() == 87u && pnp_res[0] == 0x0Au && pnp_res[85] == 0x79u &&
+          pnp_res[86] == 0x73u && pnp_rsum == 0x00u,
           "CTL0028 PnP resource ROM mismatch: len=%zu sum=0x%02X", pnp_res.size(), pnp_rsum);
+    CHECK(pnp_res[19] == 0x0Eu && pnp_res[20] == 0x8Cu && pnp_res[21] == 0x00u && pnp_res[22] == 0x01u &&
+          pnp_res[34] == 0x00u && pnp_res[38] == 0x30u && pnp_res[65] == 0x0Bu &&
+          pnp_res[77] == 0x47u && pnp_res[79] == 0x00u && pnp_res[80] == 0x02u && pnp_res[84] == 0x08u,
+          "CTL0028 PnP descriptors (CTL0001 / MPU align 0x30 / DF1 DMA 0x0B / Gameport 0x200..0x207) mismatch");
     env.io_outb(0x0279, 0x02u); env.io_outb(0x0A79, 0x02u); // Return to Wait-for-Key
 
     // 1c. Verify DOS_ULTIMATE=1 dual-read MLAB pit_ram (Ch2 count/latch/readback)
@@ -386,7 +391,7 @@ int main(int argc, char** argv) {
     uint16_t pit_c2 = static_cast<uint16_t>(env.io_inb(0x0042)) |
                       (static_cast<uint16_t>(env.io_inb(0x0042)) << 8);
     CHECK(pit_c2 > 0x1200u && pit_c2 <= 0x1234u, "DOS_ULTIMATE MLAB pit_ram Ch2 latch mismatch: 0x%04X", pit_c2);
-    std::printf("  PASS: SB16 0xE3 copyright ROM, CTL0028 ISA PnP (79B resource ROM), & DOS_ULTIMATE MLAB pit_ram\n");
+    std::printf("  PASS: SB16 0xE3 45B copyright ROM, CTL0028/CTL0001 ISA PnP (87B resource ROM), & DOS_ULTIMATE MLAB pit_ram\n");
 
     // Silence OPL3 so 44.1 kHz pcm_out carries pure SB16 voice output (scale = 24 * 4 = 96)
     env.io_outb(0x038A, 0x05u); env.io_outb(0x038B, 0x01u);

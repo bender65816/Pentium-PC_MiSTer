@@ -157,8 +157,9 @@ module pentium_pc_top
 
     isa_req_t      isa_req;
     isa_rsp_t      isa_rsp_sio, isa_rsp_vga, isa_rsp_aud, isa_rsp_nic, isa_rsp_merged;
-    logic          awe_mfben, mpu_io_en;
+    logic          awe_mfben, mpu_io_en, game_io_en, sb_claims_irq9;
     logic [10:0]   mpu_io_base;
+    logic [11:3]   game_io_base;
     logic          fdd0_present_q;
     logic          bios_wait, vbe_wait, aud_wait;
     logic          kbc_a20_gate, kbc_a20_we, kbc_rc_pulse;
@@ -432,10 +433,13 @@ module pentium_pc_top
         .isa_rsp       (isa_rsp_sio),
         .fdd_blk_i     (fdd_blk_i),
         .fdd_blk_o     (fdd_blk_o),
-        .awe_mfben     (awe_mfben),
-        .mpu_io_en     (mpu_io_en),
-        .mpu_io_base   (mpu_io_base),
-        .ps2_key       (ps2_key),
+        .awe_mfben      (awe_mfben),
+        .mpu_io_en      (mpu_io_en),
+        .mpu_io_base    (mpu_io_base),
+        .game_io_en     (game_io_en),
+        .game_io_base   (game_io_base),
+        .sb_claims_irq9 (sb_claims_irq9),
+        .ps2_key        (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),
         .uart_speed    (uart_speed_q),
@@ -713,10 +717,13 @@ module pentium_pc_top
         .isa_rsp     (isa_rsp_aud),
         .ioctl_rom   (aud_ioctl_eff),
         .ioctl_wait  (aud_wait),
-        .awe_mfben   (awe_mfben),
-        .mpu_io_en   (mpu_io_en),
-        .mpu_io_base (mpu_io_base),
-        .pcm_out     (pcm_out),
+        .awe_mfben      (awe_mfben),
+        .mpu_io_en      (mpu_io_en),
+        .mpu_io_base    (mpu_io_base),
+        .game_io_en     (game_io_en),
+        .game_io_base   (game_io_base),
+        .sb_claims_irq9 (sb_claims_irq9),
+        .pcm_out        (pcm_out),
         .sdram_cke   (aud_sdram_cke),
         .sdram_a     (aud_sdram_a),
         .sdram_ba    (aud_sdram_ba),

@@ -29,6 +29,9 @@ module audio_subsys
     output logic           awe_mfben,
     output logic           mpu_io_en,
     output logic [10:0]    mpu_io_base,
+    output logic           game_io_en,
+    output logic [11:3]    game_io_base,
+    output logic           sb_claims_irq9,
     output aud_pcm_t       pcm_out,
     output logic           sdram_cke,
     output logic [12:0]    sdram_a,
@@ -141,6 +144,9 @@ module audio_subsys
             isa_w16 = {8'h00, isa_req.wdata[23:16]};
         end else if (isa_req.be == 4'b1000) begin
             isa_w16 = {8'h00, isa_req.wdata[31:24]};
+        end else if (isa_req.be == 4'b0110) begin
+            isa_w16  = isa_req.wdata[23:8];
+            isa_is16 = 1'b1;
         end else if (isa_req.be == 4'b1100) begin
             isa_w16  = isa_req.wdata[31:16];
             isa_is16 = 1'b1;
@@ -157,11 +163,12 @@ module audio_subsys
     // ------------------------------------------------------------------------
     logic        pnp_claim;
     logic [7:0]  pnp_rdata;
-    logic        pnp_ldn0_active, pnp_ldn2_active;
-    logic [15:0] pnp_sb_base, pnp_mpu_base, pnp_opl_base, emu_base0, emu_base1, emu_base2;
-    logic [3:0]  pnp_irq;
-    logic [2:0]  pnp_dma8, pnp_dma16;
-    logic        pnp_irq_ovr, pnp_dma8_ovr, pnp_dma16_ovr;
+    logic        pnp_ldn0_active, pnp_ldn1_active, pnp_ldn2_active;
+    logic [15:0] pnp_sb_base, pnp_mpu_base, pnp_opl_base, pnp_game_base;
+    logic [15:0] emu_base0, emu_base1, emu_base2;
+    logic        pnp_cfg_tog;
+    logic [3:0]  pnp_act_irq;
+    logic [2:0]  pnp_act_dma8, pnp_act_dma16;
 
     generate
         if (ENABLE_AWE32 || !ENABLE_GUS) begin : gen_pnp
@@ -169,31 +176,31 @@ module audio_subsys
                 .ENABLE_EMU8000 (ENABLE_AWE32),
                 .USE_MLAB       (USE_MLAB)
             ) u_pnp (
-                .clk_cpu       (clk_cpu),
-                .pci_ce        (pci_ce),
-                .rst           (dev_rst_cpu),
-                .en_awe        (en_pnp_cpu),
-                .ior           (isa_req.ior),
-                .iow           (isa_req.iow),
-                .aen           (isa_req.aen),
-                .addr          (isa_req.addr[15:0]),
-                .wdata         (isa_w16[7:0]),
-                .claim         (pnp_claim),
-                .rdata         (pnp_rdata),
-                .ldn0_active   (pnp_ldn0_active),
-                .sb_base       (pnp_sb_base),
-                .mpu_base      (pnp_mpu_base),
-                .opl_base      (pnp_opl_base),
-                .pnp_irq       (pnp_irq),
-                .pnp_irq_ovr   (pnp_irq_ovr),
-                .pnp_dma8      (pnp_dma8),
-                .pnp_dma8_ovr  (pnp_dma8_ovr),
-                .pnp_dma16     (pnp_dma16),
-                .pnp_dma16_ovr (pnp_dma16_ovr),
-                .ldn2_active   (pnp_ldn2_active),
-                .emu_base0     (emu_base0),
-                .emu_base1     (emu_base1),
-                .emu_base2     (emu_base2)
+                .clk_cpu     (clk_cpu),
+                .pci_ce      (pci_ce),
+                .rst         (dev_rst_cpu),
+                .en_awe      (en_pnp_cpu),
+                .ior         (isa_req.ior),
+                .iow         (isa_req.iow),
+                .aen         (isa_req.aen),
+                .addr        (isa_req.addr[15:0]),
+                .wdata       (isa_w16[7:0]),
+                .claim       (pnp_claim),
+                .rdata       (pnp_rdata),
+                .ldn0_active (pnp_ldn0_active),
+                .sb_base     (pnp_sb_base),
+                .mpu_base    (pnp_mpu_base),
+                .opl_base    (pnp_opl_base),
+                .ldn1_active (pnp_ldn1_active),
+                .game_base   (pnp_game_base),
+                .pnp_cfg_tog (pnp_cfg_tog),
+                .act_irq     (pnp_act_irq),
+                .act_dma8    (pnp_act_dma8),
+                .act_dma16   (pnp_act_dma16),
+                .ldn2_active (pnp_ldn2_active),
+                .emu_base0   (emu_base0),
+                .emu_base1   (emu_base1),
+                .emu_base2   (emu_base2)
             );
         end else begin : gen_no_pnp
             assign pnp_claim       = 1'b0;
@@ -202,12 +209,12 @@ module audio_subsys
             assign pnp_sb_base     = 16'h0220;
             assign pnp_mpu_base    = 16'h0330;
             assign pnp_opl_base    = 16'h0388;
-            assign pnp_irq         = 4'd5;
-            assign pnp_irq_ovr     = 1'b0;
-            assign pnp_dma8        = 3'd1;
-            assign pnp_dma8_ovr    = 1'b0;
-            assign pnp_dma16       = 3'd5;
-            assign pnp_dma16_ovr   = 1'b0;
+            assign pnp_ldn1_active = 1'b0;
+            assign pnp_game_base   = 16'h0200;
+            assign pnp_cfg_tog     = 1'b0;
+            assign pnp_act_irq     = 4'd5;
+            assign pnp_act_dma8    = 3'd1;
+            assign pnp_act_dma16   = 3'd5;
             assign pnp_ldn2_active = 1'b0;
             assign emu_base0       = 16'h0620;
             assign emu_base1       = 16'h0A20;
@@ -221,6 +228,8 @@ module audio_subsys
     wire [15:0] opl_base    = en_pnp_cpu ? pnp_opl_base : 16'h0388;
     assign      mpu_io_en   = ldn0_active;
     assign      mpu_io_base = en_pnp_cpu ? pnp_mpu_base[11:1] : 11'h198;
+    assign      game_io_en  = en_pnp_cpu ? (pnp_ldn1_active && (pnp_game_base[15:12] == 4'h0)) : 1'b1;
+    assign      game_io_base = en_pnp_cpu ? pnp_game_base[11:3] : 9'h040;
 
     logic [15:0] emu_b0_r_q, emu_b0_p2_q;
     logic [15:0] emu_b1_r_q, emu_b1_p2_q;
@@ -331,6 +340,10 @@ module audio_subsys
     logic        io_req_meta1, io_req_meta2;
     logic        io_ack_aud_q;
     logic        io_servicing_aud_q;
+    logic        io_rd_pend_aud_q;
+    logic        io_hi_pend_aud_q;
+    logic [3:0]  io_sub_aud_q;
+    logic [7:0]  io_wdata_aud_q;
     logic [15:0] io_rdata_aud_q;
 
     wire io_done_cpu = io_busy_cpu_q && (io_ack_meta2 == io_req_tog_cpu_q);
@@ -430,15 +443,30 @@ module audio_subsys
     logic        gf1_irq_meta1, gf1_irq_meta2;
     logic        mfben_meta1, mfben_meta2;
 
-    wire [3:0] eff_sb_irq   = (en_pnp_cpu && pnp_irq_ovr)   ? pnp_irq   : sb_irq_num_meta2;
-    wire [2:0] eff_sb_dma8  = (en_pnp_cpu && pnp_dma8_ovr)  ? pnp_dma8  : sb_dma8_ch_meta2;
-    wire [2:0] eff_sb_dma16 = (en_pnp_cpu && pnp_dma16_ovr) ? pnp_dma16 : sb_dma16_ch_meta2;
+    // Coalescing PnP LDN 0 IRQ/DMA -> CT1745 Mixer CDC bridge (clk_cpu -> clk_aud)
+    logic        pnp_tog_prev_cpu_q;
+    logic        pnp_dirty_cpu_q;
+    logic        pnp_sync_tog_cpu_q;
+    logic [3:0]  pnp_irq_sync_q;
+    logic [2:0]  pnp_dma8_sync_q;
+    logic [2:0]  pnp_dma16_sync_q;
+    logic        pnp_ack_meta1, pnp_ack_meta2;
+    logic        pnp_tog_meta1, pnp_tog_meta2;
+    logic        pnp_ack_aud_q;
+    logic        pnp_cfg_upd_aud;
+
+    wire [3:0] eff_sb_irq    = sb_irq_num_meta2;
+    wire [2:0] eff_sb_dma8   = sb_dma8_ch_meta2;
+    wire [2:0] eff_sb_dma16  = sb_dma16_ch_meta2;
+    assign     sb_claims_irq9 = en_sb_cpu && ldn0_active && (eff_sb_irq == 4'd9);
 
     always_ff @(posedge clk_cpu) begin
         aud_dma_req_meta1 <= aud_dma_req_q;
         aud_dma_req_meta2 <= aud_dma_req_meta1;
         dma_ack_meta1     <= dma_ack_d3_q;
         dma_ack_meta2     <= dma_ack_meta1;
+        pnp_ack_meta1     <= pnp_ack_aud_q;
+        pnp_ack_meta2     <= pnp_ack_meta1;
         sb_dma8_ch_meta1  <= sb_dma8_ch_aud;  sb_dma8_ch_meta2  <= sb_dma8_ch_meta1;
         sb_dma16_ch_meta1 <= sb_dma16_ch_aud; sb_dma16_ch_meta2 <= sb_dma16_ch_meta1;
         gf1_dma_ch_meta1  <= gf1_dma_ch_aud;  gf1_dma_ch_meta2  <= gf1_dma_ch_meta1;
@@ -447,6 +475,27 @@ module audio_subsys
         sb_irq_meta1      <= sb_irq_pend_aud_q; sb_irq_meta2    <= sb_irq_meta1;
         gf1_irq_meta1     <= gf1_irq_pend_aud_q; gf1_irq_meta2  <= gf1_irq_meta1;
         mfben_meta1       <= awe_mfben_aud;   mfben_meta2       <= mfben_meta1;
+
+        if (dev_rst_cpu) begin
+            pnp_tog_prev_cpu_q <= 1'b0;
+            pnp_dirty_cpu_q    <= 1'b0;
+            pnp_sync_tog_cpu_q <= 1'b0;
+            pnp_irq_sync_q     <= 4'd5;
+            pnp_dma8_sync_q    <= 3'd1;
+            pnp_dma16_sync_q   <= 3'd5;
+        end else begin
+            pnp_tog_prev_cpu_q <= pnp_cfg_tog;
+            if ((pnp_dirty_cpu_q || (pnp_cfg_tog != pnp_tog_prev_cpu_q)) &&
+                (pnp_sync_tog_cpu_q == pnp_ack_meta2)) begin
+                pnp_dirty_cpu_q    <= 1'b0;
+                pnp_sync_tog_cpu_q <= ~pnp_sync_tog_cpu_q;
+                pnp_irq_sync_q     <= pnp_act_irq;
+                pnp_dma8_sync_q    <= pnp_act_dma8;
+                pnp_dma16_sync_q   <= pnp_act_dma16;
+            end else if (pnp_cfg_tog != pnp_tog_prev_cpu_q) begin
+                pnp_dirty_cpu_q <= 1'b1;
+            end
+        end
 
         if (dev_rst_cpu) begin
             dma_req_tog_cpu_q <= 3'd0;
@@ -554,6 +603,8 @@ module audio_subsys
         rom_req_meta2 <= rom_req_meta1;
         dma_req_meta1 <= dma_req_tog_cpu_q;
         dma_req_meta2 <= dma_req_meta1;
+        pnp_tog_meta1 <= pnp_sync_tog_cpu_q;
+        pnp_tog_meta2 <= pnp_tog_meta1;
 
         if (dev_rst_aud) begin
             aud_dma_req_q      <= 3'd0;
@@ -561,12 +612,18 @@ module audio_subsys
             gf1_irq_pend_aud_q <= 1'b0;
             io_ack_aud_q       <= 1'b0;
             io_servicing_aud_q <= 1'b0;
+            io_rd_pend_aud_q   <= 1'b0;
+            io_hi_pend_aud_q   <= 1'b0;
+            io_sub_aud_q       <= 4'd0;
+            io_wdata_aud_q     <= 8'h00;
             io_rdata_aud_q     <= 16'd0;
             dma_ack_aud_q      <= 3'd0;
             dma_ack_d1_q       <= 3'd0;
             dma_ack_d2_q       <= 3'd0;
             dma_ack_d3_q       <= 3'd0;
             dma_ack_pulse      <= 3'd0;
+            pnp_ack_aud_q      <= 1'b0;
+            pnp_cfg_upd_aud    <= 1'b0;
             sb_reg_rd          <= 1'b0;
             sb_reg_wr          <= 1'b0;
             opl_reg_rd         <= 1'b0;
@@ -577,13 +634,19 @@ module audio_subsys
             aud_dma_req_q      <= aud_dma_req;
             sb_irq_pend_aud_q  <= sb_irq_pend_aud;
             gf1_irq_pend_aud_q <= gf1_irq_pend_aud;
-            sb_reg_rd     <= 1'b0;
-            sb_reg_wr     <= 1'b0;
-            opl_reg_rd    <= 1'b0;
-            opl_reg_wr    <= 1'b0;
-            emu_reg_req   <= 1'b0;
-            gf1_reg_req   <= 1'b0;
-            dma_ack_pulse <= 3'd0;
+            sb_reg_rd       <= 1'b0;
+            sb_reg_wr       <= 1'b0;
+            opl_reg_rd      <= 1'b0;
+            opl_reg_wr      <= 1'b0;
+            emu_reg_req     <= 1'b0;
+            gf1_reg_req     <= 1'b0;
+            dma_ack_pulse   <= 3'd0;
+            pnp_cfg_upd_aud <= 1'b0;
+
+            if (pnp_tog_meta2 != pnp_ack_aud_q) begin
+                pnp_ack_aud_q   <= pnp_tog_meta2;
+                pnp_cfg_upd_aud <= 1'b1;
+            end
 
             // DMA acknowledge pulses in clk_aud (delay ack toggle 3 cycles so aud_dma_req_q settles 1 cycle ahead)
             dma_ack_d1_q <= dma_ack_aud_q;
@@ -597,20 +660,37 @@ module audio_subsys
             end
 
             // ISA I/O dispatch in clk_aud
-            if (!io_servicing_aud_q) begin
+            if (io_rd_pend_aud_q) begin
+                io_rdata_aud_q   <= {8'h00, (io_tgt_cpu_q == TGT_SB16) ? sb_reg_rdata : opl_reg_rdata};
+                io_rd_pend_aud_q <= 1'b0;
+                io_ack_aud_q     <= io_req_meta2;
+            end else if (io_hi_pend_aud_q) begin
+                io_sub_aud_q     <= io_sub_cpu_q[3:0] + 4'd1;
+                io_wdata_aud_q   <= io_wdata_cpu_q[15:8];
+                sb_reg_wr        <= (io_tgt_cpu_q == TGT_SB16);
+                opl_reg_wr       <= (io_tgt_cpu_q == TGT_OPL3);
+                io_hi_pend_aud_q <= 1'b0;
+                io_ack_aud_q     <= io_req_meta2;
+            end else if (!io_servicing_aud_q) begin
                 if (io_req_meta2 != io_ack_aud_q) begin
                     case (io_tgt_cpu_q)
                         TGT_SB16: begin
+                            io_sub_aud_q   <= io_sub_cpu_q[3:0];
+                            io_wdata_aud_q <= io_wdata_cpu_q[7:0];
                             sb_reg_rd      <= !io_wr_cpu_q;
                             sb_reg_wr      <= io_wr_cpu_q;
-                            io_rdata_aud_q <= {8'h00, sb_reg_rdata};
-                            io_ack_aud_q   <= io_req_meta2;
+                            if (!io_wr_cpu_q)        io_rd_pend_aud_q <= 1'b1;
+                            else if (io_is16_cpu_q)  io_hi_pend_aud_q <= 1'b1;
+                            else                     io_ack_aud_q     <= io_req_meta2;
                         end
                         TGT_OPL3: begin
+                            io_sub_aud_q   <= io_sub_cpu_q[3:0];
+                            io_wdata_aud_q <= io_wdata_cpu_q[7:0];
                             opl_reg_rd     <= !io_wr_cpu_q;
                             opl_reg_wr     <= io_wr_cpu_q;
-                            io_rdata_aud_q <= {8'h00, opl_reg_rdata};
-                            io_ack_aud_q   <= io_req_meta2;
+                            if (!io_wr_cpu_q)        io_rd_pend_aud_q <= 1'b1;
+                            else if (io_is16_cpu_q)  io_hi_pend_aud_q <= 1'b1;
+                            else                     io_ack_aud_q     <= io_req_meta2;
                         end
                         TGT_EMU: begin
                             emu_reg_req        <= 1'b1;
@@ -815,9 +895,13 @@ module audio_subsys
         .en_awe       (en_sb_aud),
         .reg_rd       (sb_reg_rd),
         .reg_wr       (sb_reg_wr),
-        .reg_off      (io_sub_cpu_q[3:0]),
-        .reg_wdata    (io_wdata_cpu_q[7:0]),
+        .reg_off      (io_sub_aud_q),
+        .reg_wdata    (io_wdata_aud_q),
         .reg_rdata    (sb_reg_rdata),
+        .pnp_cfg_upd  (pnp_cfg_upd_aud),
+        .pnp_irq_in   (pnp_irq_sync_q),
+        .pnp_dma8_in  (pnp_dma8_sync_q),
+        .pnp_dma16_in (pnp_dma16_sync_q),
         .dma8_req     (aud_dma_req[0]),
         .dma8_is_read (sb_dma8_is_rd_aud),
         .dma8_rdata   (sb_dma8_rdata_aud),
@@ -855,8 +939,8 @@ module audio_subsys
         .en_awe    (en_sb_aud),
         .reg_rd    (opl_reg_rd),
         .reg_wr    (opl_reg_wr),
-        .port_off  (io_sub_cpu_q[1:0]),
-        .reg_wdata (io_wdata_cpu_q[7:0]),
+        .port_off  (io_sub_aud_q[1:0]),
+        .reg_wdata (io_wdata_aud_q),
         .reg_rdata (opl_reg_rdata),
         .fm_l      (opl3_l),
         .fm_r      (opl3_r)

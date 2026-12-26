@@ -24,6 +24,9 @@ module superio_w83977tf
     input  logic               awe_mfben,
     input  logic               mpu_io_en,
     input  logic [10:0]        mpu_io_base,
+    input  logic               game_io_en,
+    input  logic [11:3]        game_io_base,
+    input  logic               sb_claims_irq9,
     input  logic [10:0]        ps2_key,
     input  logic [24:0]        ps2_mouse,
     input  logic [15:0]        ps2_mouse_ext,
@@ -288,7 +291,7 @@ module superio_w83977tf
     wire sel_kbc_data = io_sub_en && ldn5_en_q && (io_addr == ldn5_base0_q);
     wire sel_kbc_cmd  = io_sub_en && ldn5_en_q && (io_addr == ldn5_base1_q);
     wire sel_mpu      = io_sub_en && mpu_io_en && (io_addr[11:1] == mpu_io_base);
-    wire sel_game     = io_sub_en && (io_addr == 12'h201);
+    wire sel_game     = io_sub_en && game_io_en && (io_addr[11:3] == game_io_base);
     wire sel_lm78     = !USE_MLAB && io_sub_en && ((io_addr == 12'h295) || (io_addr == 12'h296));
 
     wire fdc_dma_en = ldn0_en_q && !ldn0_dma_q[2];
@@ -577,7 +580,7 @@ module superio_w83977tf
         if (ldn3_en_q && com2_irq && (ldn3_irq_q != 4'd0))    isa_rsp.irq[ldn3_irq_q]   = 1'b1;
         if (ldn5_en_q && kbc_irq1 && (ldn5_irq1_q != 4'd0))   isa_rsp.irq[ldn5_irq1_q]  = 1'b1;
         if (ldn5_en_q && kbc_irq12 && (ldn5_irq12_q != 4'd0)) isa_rsp.irq[ldn5_irq12_q] = 1'b1;
-        if (mpu_irq9)                                          isa_rsp.irq[9]            = 1'b1;
+        if (mpu_irq9 && !sb_claims_irq9)                       isa_rsp.irq[9]            = 1'b1;
 
         if (fdc_dma_en && fdc_drq) isa_rsp.drq[ldn0_dma_q] = 1'b1;
         if (lpt_dma_en && lpt_drq) isa_rsp.drq[ldn1_dma_q] = 1'b1;

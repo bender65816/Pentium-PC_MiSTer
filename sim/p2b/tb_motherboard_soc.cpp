@@ -1466,7 +1466,7 @@ int main(int argc, char** argv) {
 
     // Start OPL3 2-op sine tone at ~440 Hz on channel 0
     env.opl_w(0x01, 0x20); // Wave select enable
-    env.opl_w(0x20, 0x01); env.opl_w(0x23, 0x01); // Mult = 1
+    env.opl_w(0x20, 0x21); env.opl_w(0x23, 0x21); // EGT = 1 (sustaining), Mult = 1
     env.opl_w(0x40, 0x10); env.opl_w(0x43, 0x00); // Carrier max vol
     env.opl_w(0x60, 0xF0); env.opl_w(0x63, 0xF0); // Fast attack
     env.opl_w(0x80, 0x0F); env.opl_w(0x83, 0x0F); // Full sustain
@@ -1521,15 +1521,15 @@ int main(int argc, char** argv) {
     (void)env.io_inb(0x022A);
     env.io_outb(0x022C, 0xE3u);
     std::string sb_copy;
-    for (int i = 0; i < 36; ++i) {
+    for (int i = 0; i < 48; ++i) {
         int rg = 0;
         while ((env.io_inb(0x022E) & 0x80u) == 0u && rg++ < 300) env.tick();
         uint8_t c = env.io_inb(0x022A);
         if (c == 0u) break;
         sb_copy.push_back(char(c));
     }
-    env.check(sb_copy == "COPYRIGHT (C) CREATIVE LABS",
-              "T5-ET6K: USE_MLAB=1 SB16 DSP 0xE3 LUT ROM returned exact copyright string");
+    env.check(sb_copy == "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.",
+              "T5-ET6K: USE_MLAB=1 SB16 DSP 0xE3 LUT ROM returned exact 45B copyright string");
 
     // CTL0028 ISA PnP isolation & 79-byte resource ROM readback
     env.io_outb(0x0279, 0x00u); env.io_outb(0x0279, 0x00u);
@@ -1567,8 +1567,8 @@ int main(int argc, char** argv) {
     }
     env.io_outb(0x0279, 0x02u); env.io_outb(0x0A79, 0x02u);
     env.check(uint32_t(pnp_id64 & 0xFFFFFFFFULL) == 0x28008C0Eu && pnp_csum == 0xE6u &&
-              rlen == 79u && rsum == 0x00u,
-              "T5-ET6K: USE_MLAB=1 CTL0028 ISA PnP isolated (0x28008C0E/0xE6) & verified 79B resource ROM");
+              rlen == 87u && rsum == 0x00u,
+              "T5-ET6K: USE_MLAB=1 CTL0028 ISA PnP isolated (0x28008C0E/0xE6) & verified 87B resource ROM");
 
     // Intelligent-Mode MPU-401 (0x330) trk_ram MLAB play-track + tempo tick
     {
@@ -1642,6 +1642,16 @@ int main(int argc, char** argv) {
         if (env.nic_r8(uint8_t(1 + i)) != host_mac[i]) par_ok = false;
     }
     env.check(par_ok, "T6b: RTL8029AS polled HOST_PMAC & updated PAR0..5");
+
+    // Verify stopped-NIC DDR3 poll backoff (~1.6 ms = 65,535 pci_ce cycles once pmac_ready_q==1 && cr_stp_q==1)
+    {
+        for (int i = 0; i < 800; ++i) env.tick(); // allow 1 stopped poll cycle to arm 65535 backoff
+        uint64_t nic_beats_before = env.arb_nic_seen;
+        for (int i = 0; i < 8000; ++i) env.tick(); // 8,000 CPU cycles = 4,000 pci_ce cycles
+        uint64_t nic_beats_stopped = env.arb_nic_seen - nic_beats_before;
+        env.check(nic_beats_stopped == 0ULL,
+                  "T6b-backoff: Stopped NIC after HOST_PMAC sync issued 0 DDR3 poll reads over 8,000 idle CPU cycles");
+    }
 
     // Verify NE2000 PROM RDMA read (0x0000..0x001F) reflects host_mac + 0x57 signature
     env.nic_w8(0x00, 0x21); // Page 0, STOP
@@ -1826,6 +1836,31 @@ int main(int argc, char** argv) {
     env.nic_w8(0x07, 0x7Fu);
     if (env.dut.sb_intr) { (void)env.host_inta(); env.io_outb(0xA0, 0x20); env.io_outb(0x20, 0x20); }
 
+    // 6h) Award TX97-X PIRQRC table (PIRQA#=0x80, PIRQC#=0x0B -> IRQ11, PIRQD#=0x0A -> IRQ10) live NIC IRQ test
+    {
+        uint8_t old_a1 = env.io_inb(0xA1);
+        env.pci_cfg_wr8(1, 0, 0x60, 0x80u); // PIRQA# disabled (triggers tx97_pirq_swizzle with PIRQC# enabled)
+        env.pci_cfg_wr8(1, 0, 0x61, 0x80u);
+        env.pci_cfg_wr8(1, 0, 0x62, 0x0Bu); // PIRQC# -> IRQ11 for 00:0B.0 INTB#
+        env.pci_cfg_wr8(1, 0, 0x63, 0x0Au); // PIRQD# -> IRQ10 for 00:09.0 INTA#
+        env.io_outb(0x4D1, 0x0Cu);          // IRQ10 & IRQ11 level-triggered
+        env.io_outb(0xA1, uint8_t(old_a1 & ~(1u << 3))); // Unmask Slave IRQ11
+
+        env.nic_w8(0x04, 0x40);
+        env.nic_w8(0x05, 64); env.nic_w8(0x06, 0);
+        env.nic_w8(0x07, 0x7Fu);
+        env.nic_w8(0x00, 0x26); // STA | TXP (internal loopback still active)
+        for (int i = 0; i < 4000 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t award_vec = env.dut.sb_intr ? env.host_inta() : 0u;
+        env.nic_w8(0x07, 0x7Fu);
+        env.io_outb(0xA0, 0x20u); env.io_outb(0x20, 0x20u);
+        env.pci_cfg_wr8(1, 0, 0x62, 0x80u);
+        env.io_outb(0x4D1, 0x04u);
+        env.io_outb(0xA1, old_a1);
+        env.check(award_vec == 0x2Bu,
+                  "T6g: Award TX97-X PIRQRC (PIRQC#=0x0B) routed live RTL8029AS INTB# to 8259A IRQ 11 (0x2B)");
+    }
+
     // =========================================================================
     // TEST 7: OSD-Selectable Legacy ISA 0x300 NE2000 Alias (cfg_isa_ne2k)
     // =========================================================================
@@ -2009,6 +2044,34 @@ int main(int argc, char** argv) {
     env.check(vec_irq9 == 0x29u && vec_irq3 == 0x23u,
               "T7e: OSD cfg_isa_ne2k=2 (IRQ 9 -> 0x29) & cfg_isa_ne2k=3 (IRQ 3 -> 0x23) verified");
     env.dut.cfg_isa_ne2k = 0;
+
+    // 7f) Full-SoC SB16 PnP IRQ 9 vs MPU-401 0x331 Reset Non-Collision & Gameport 0x200..0x207 Decode
+    {
+        // Route SB16 to IRQ 9 via CT1745 Mixer 0x80 = 0x01 (using atomic 16-bit OUT 0x224, AX!)
+        env.io_outw(0x0224, 0x0180u);
+        for (int i = 0; i < 64; ++i) env.tick();
+
+        // Reset MPU-401 (0x331 <- 0xFF) so 0xFE ACK sits in rx_fifo; MPU IRQ 9 must be suppressed!
+        env.io_outb(0x0331, 0xFFu);
+        for (int i = 0; i < 400; ++i) env.tick();
+        bool no_mpu_collision = (env.dut.sb_intr == 0) && ((env.io_inb(0x0331) & 0x80u) == 0u);
+        uint8_t mpu_ack_b = env.io_inb(0x0330);
+
+        // Trigger SB16 8-bit IRQ via 0xF2 -> must cleanly fire Slave PIC IRQ 9 (vector 0x29)!
+        env.io_outb(0x022C, 0xF2u);
+        for (int i = 0; i < 120 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t sb_irq9_vec = env.dut.sb_intr ? env.host_inta() : 0u;
+        (void)env.io_inb(0x022E);
+        env.io_outb(0xA0, 0x20u); env.io_outb(0x20, 0x20u);
+        env.io_outw(0x0224, 0x0280u); // Restore SB16 IRQ 5
+
+        // Verify Gameport responds across full 8-port PnP range 0x200..0x207 (buttons unpressed -> upper nibble 0xF0)
+        bool gp_soc_ok = ((env.io_inb(0x0200) & 0xF0u) == 0xF0u) &&
+                         ((env.io_inb(0x0201) & 0xF0u) == 0xF0u) &&
+                         ((env.io_inb(0x0207) & 0xF0u) == 0xF0u);
+        env.check(no_mpu_collision && mpu_ack_b == 0xFEu && sb_irq9_vec == 0x29u && gp_soc_ok,
+                  "T7f: Full-SoC SB16 IRQ 9 suppresses MPU-401 IRQ 9 collision, fires 0x29 cleanly, & decodes Gameport 0x200..0x207");
+    }
 
     // =========================================================================
     // Global DDR3 Arbiter & Safety Assertions

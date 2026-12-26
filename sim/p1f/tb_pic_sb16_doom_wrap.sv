@@ -52,7 +52,12 @@ module tb_pic_sb16_doom_wrap
     // 44.1 kHz mixed stereo PCM output
     output logic               pcm_valid,
     output logic signed [23:0] pcm_l,
-    output logic signed [23:0] pcm_r
+    output logic signed [23:0] pcm_r,
+
+    // Audio PnP sideband exports
+    output logic               game_io_en,
+    output logic [11:3]        game_io_base,
+    output logic               sb_claims_irq9
 );
 
     blk_hps_i_t [3:0] ide_blk_i;
@@ -183,10 +188,13 @@ module tb_pic_sb16_doom_wrap
         .isa_rsp     (isa_rsp_aud),
         .ioctl_rom   ('0),
         .ioctl_wait  (aud_wait_unused),
-        .awe_mfben   (awe_mfben_unused),
-        .mpu_io_en   (mpu_en_unused),
-        .mpu_io_base (mpu_base_unused),
-        .pcm_out     (pcm_out),
+        .awe_mfben      (awe_mfben_unused),
+        .mpu_io_en      (mpu_en_unused),
+        .mpu_io_base    (mpu_base_unused),
+        .game_io_en     (game_io_en),
+        .game_io_base   (game_io_base),
+        .sb_claims_irq9 (sb_claims_irq9),
+        .pcm_out        (pcm_out),
         .sdram_cke   (sdram_cke_unused),
         .sdram_a     (sdram_a_unused),
         .sdram_ba    (sdram_ba_unused),

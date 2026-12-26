@@ -34,21 +34,21 @@ For detailed internal bus contracts, clock domain rules, and pipeline microarchi
 
 All three release bitstreams are compiled from the same unified RTL repository in Quartus Prime `17.0.2 Build 602` (`PentiumPC.qsf`, `PentiumPC_GUS.qsf` with `PENTIUM_SOUND_GUS=1`, and `PentiumPC_ET6000.qsf` with `PENTIUM_VIDEO_ET6000=1`) and close **172 / 172** TimeQuest checks (`WNS >= 0.000 ns`, `TNS = 0.000 ns`, `0` M10K drops) across all four PVT corners (`Slow 1100mV 100C`, `Slow 1100mV -40C`, `Fast 1100mV 100C`, `Fast 1100mV -40C`) at `80.0 MHz` `clk_cpu`, `108.0 MHz` `clk_vga`, `108.0 MHz` (`PentiumPC_ET6000.rbf`) or `90.3168 MHz` (Matrox builds) `clk_sdram`, `45.1584 MHz` `clk_aud`, and `148.54 MHz` `clk_hdmi`.
 
-| Metric | `PentiumPC.rbf` (AWE32, Seed 40) | `PentiumPC_GUS.rbf` (GUS, Seed 60) | `PentiumPC_ET6000.rbf` (ET6000, Seed 9) | Cyclone V Limit |
+| Metric | `PentiumPC.rbf` (AWE32, Seed 40) | `PentiumPC_GUS.rbf` (GUS, Seed 60) | `PentiumPC_ET6000.rbf` (ET6000, Seed 3) | Cyclone V Limit |
 |---|---:|---:|---:|---:|
-| **ALMs** | `40,779` (`97%`) | `39,984` (`95%`) | `41,053` (`98%`) | `41,910` |
-| **Registers** | `38,128` | `37,408` | `40,267` | — |
+| **ALMs** | `40,779` (`97%`) | `39,984` (`95%`) | `41,156` (`98%`) | `41,910` |
+| **Registers** | `38,128` | `37,408` | `40,196` | — |
 | **M10K RAM Blocks** | `539` (`97%`, `0` drops) | `533` (`96%`, `0` drops) | `539` (`97%`, `0` drops) | `553` |
 | **Block Memory Bits** | `3,865,711` (`68%`) | `3,831,799` (`68%`) | `4,179,687` (`74%`) | `5,662,720` |
 | **DSP Blocks** | `51` (`46%`) | `43` (`38%`) | `39` (`35%`) | `112` |
 | **PLLs** | `5` (`83%`) | `5` (`83%`) | `5` (`83%`) | `6` |
 | **4-Corner STA Checks Passed** | `172 / 172` (`TNS = 0.000 ns`) | `172 / 172` (`TNS = 0.000 ns`) | `172 / 172` (`TNS = 0.000 ns`) | `172` |
-| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.135 ns`** *(Slow 100C; `+0.139 ns` Slow -40C)* | **`+0.053 ns`** *(Slow 100C; `+0.125 ns` Slow -40C)* | **`+0.375 ns`** *(Slow 100C; `+0.540 ns` Slow -40C)* | `>= 0.000 ns` |
-| **`clk_sdram` / `clk_vga` Setup WNS** | **`+0.924 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.701 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.267 ns`** *(`108.0 MHz` `pll_vram`, Slow 100C)* | `>= 0.000 ns` |
-| **`148.54 MHz` `pll_hdmi` Setup WNS** | **`+0.029 ns`** *(Slow -40C; `+0.124 ns` Slow 100C)* | **`+0.055 ns`** *(Slow -40C; `+0.368 ns` Slow 100C)* | **`+0.212 ns`** *(Slow -40C; `+0.421 ns` Slow 100C)* | `>= 0.000 ns` |
-| **Worst Setup WNS (All Clocks)** | **`+0.029 ns`** *(Slow -40C, `pll_hdmi`)* | **`+0.053 ns`** *(Slow 100C, `clk_cpu`)* | **`+0.212 ns`** *(Slow -40C, `pll_hdmi`)* | `>= 0.000 ns` |
-| **Worst Hold WNS (All Clocks)** | **`+0.109 ns`** *(Fast -40C, `clk_cpu`)* | **`+0.117 ns`** *(Fast -40C, `clk_aud`/`clk_vga`; `clk_cpu +0.121 ns`)* | **`+0.059 ns`** *(Fast -40C, `pll_vram`/`pll_hdmi`; `clk_cpu +0.109 ns`)* | `>= 0.000 ns` |
-| **Worst Recovery / Removal / MPW** | `+3.450` / `+0.546` / `+0.461 ns` | `+3.575` / `+0.497` / `+0.461 ns` | `+3.506` / `+0.459` / `+0.625 ns` | `>= 0.000 ns` |
+| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.135 ns`** *(Slow 100C; `+0.139 ns` Slow -40C)* | **`+0.053 ns`** *(Slow 100C; `+0.125 ns` Slow -40C)* | **`+0.352 ns`** *(Slow 100C; `+0.538 ns` Slow -40C)* | `>= 0.000 ns` |
+| **`clk_sdram` / `clk_vga` Setup WNS** | **`+0.924 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.701 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.271 ns`** *(`108.0 MHz` `pll_vram`, Slow 100C)* | `>= 0.000 ns` |
+| **`148.54 MHz` `pll_hdmi` Setup WNS** | **`+0.029 ns`** *(Slow -40C; `+0.124 ns` Slow 100C)* | **`+0.055 ns`** *(Slow -40C; `+0.368 ns` Slow 100C)* | **`+0.068 ns`** *(Slow -40C; `+0.421 ns` Slow 100C)* | `>= 0.000 ns` |
+| **Worst Setup WNS (All Clocks)** | **`+0.029 ns`** *(Slow -40C, `pll_hdmi`)* | **`+0.053 ns`** *(Slow 100C, `clk_cpu`)* | **`+0.068 ns`** *(Slow -40C, `pll_hdmi`)* | `>= 0.000 ns` |
+| **Worst Hold WNS (All Clocks)** | **`+0.109 ns`** *(Fast -40C, `clk_cpu`)* | **`+0.117 ns`** *(Fast -40C, `clk_aud`/`clk_vga`; `clk_cpu +0.121 ns`)* | **`+0.106 ns`** *(Fast -40C, `pll_hdmi`; `clk_cpu +0.109 ns`)* | `>= 0.000 ns` |
+| **Worst Recovery / Removal / MPW** | `+3.450` / `+0.546` / `+0.461 ns` | `+3.575` / `+0.497` / `+0.461 ns` | `+4.439` / `+0.403` / `+0.625 ns` | `>= 0.000 ns` |
 
 ---
 
@@ -123,7 +123,7 @@ The build script applies a small patch to SeaBIOS's `ata_try_dma()` so that `INT
 2. **`PentiumPC_ET6000.rbf` (`DOS_ULTIMATE=1`) Cache & Peripheral Tradeoffs**: To maximize DOS real-mode/protected-mode game frame rates and VESA LFB bandwidth, `PentiumPC_ET6000.rbf` enlarges the CPU caches to `32 KB` L1I + `32 KB` L1D (with hardware page-color `[12]` alias tracking for PIPT residency) and a `1024`-entry BTB — double an authentic `P55C`'s `16 KB` / `16 KB` L1 caches — while adding a hardware next-line L2 stream prefetcher, an extra `M2A/M2B` pipeline stage, and a 5-DSP x87/MMX pipeline. To give the `ET6000`'s `12`-M10K MDRAM engine 100% dedicated `108.0 MHz` 4-bank interleaved external GPIO SDRAM bandwidth and give the `256 KB` L2 cache a direct zero-arbiter connection to HPS DDR3, `RTL8029AS` Ethernet and SDRAM-backed `EMU8000`/`GF1` wavetable synthesis are omitted in `PentiumPC_ET6000.rbf` (`SB16 DSP v4.05`, `YMF262` OPL3, and `MPU-401` external MIDI remain active). Use `PentiumPC.rbf` or `PentiumPC_GUS.rbf` when you want strict `16 KB`/`16 KB` `P55C` L1 sizing, PCI Ethernet, `8 MB` Matrox `MGA-2064W` 3D/GUI acceleration, or `EMU8000`/`GF1` wavetable audio.
 3. **In-Order Single-Issue Pipeline vs. Dual-Issue `U+V`**: Full variable-length x86 `U+V` dual-issue decode and dual-ported L1D would consume `~7,000–9,000` extra ALMs on Cyclone V and roughly halve `fmax`. My single-issue pipeline at `80.0 MHz` (8-stage on Matrox builds; 9-stage `M2A/M2B` retimed on `PentiumPC_ET6000.rbf`) with `0-cycle` load-use forwarding, BTB/RAS, and `256 KB` on-chip L2 achieves higher real-world throughput while fitting alongside the full PCI motherboard.
 4. **SeaBIOS Virtual-8086 `INT 13h` PIO Fallback**: Unmodified SeaBIOS attempts `SFF-8038i` Bus-Master DMA even when `INT 13h` is invoked from Virtual-8086 mode (such as during Windows 95 real-mode/V86 disk accesses), where `ES:BX` is a paged linear address rather than a physical PRDT address. I patch SeaBIOS in [`fw/build_seabios.sh`](fw/build_seabios.sh) to fall back to PIO whenever `CR0.PE = 1`.
-5. **Overclocked Turbo Presets (`85..100 MHz` Matrox / `85..120 MHz` ET6000)**: Strict 4-corner TimeQuest signoff across all three bitstreams is at `80.0 MHz` `clk_cpu` (`+0.375 ns` Slow 100C `clk_cpu` setup slack on `PentiumPC_ET6000.rbf`). The `85..100 MHz` (Matrox) and `85..120 MHz` (`PentiumPC_ET6000.rbf`) OSD Turbo presets rely on positive silicon margin on individual DE10-Nano boards; drop back toward `80 MHz` if you encounter instability.
+5. **Overclocked Turbo Presets (`85..100 MHz` Matrox / `85..120 MHz` ET6000)**: Strict 4-corner TimeQuest signoff across all three bitstreams is at `80.0 MHz` `clk_cpu` (`+0.352 ns` Slow 100C `clk_cpu` setup slack on `PentiumPC_ET6000.rbf`). The `85..100 MHz` (Matrox) and `85..120 MHz` (`PentiumPC_ET6000.rbf`) OSD Turbo presets rely on positive silicon margin on individual DE10-Nano boards; drop back toward `80 MHz` if you encounter instability.
 6. **Peripheral Stubs & Scope Limits**:
    - `PIIX4` Fn 2 UHCI USB (`00:01.2`) and `LM78` hardware monitor (`0x295/0x296`) are register-level stubs for clean OS Plug-and-Play enumeration; there is no live USB host controller or analog sensor block.
    - Matrox `MGA-2064W` `STORM` implements hardware 2D acceleration and untextured 3D Gouraud/Z-buffer rendering matching original Millennium silicon (hardware texture mapping was not part of the MGA-2064W).

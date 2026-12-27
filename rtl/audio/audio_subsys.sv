@@ -1175,13 +1175,18 @@ module audio_subsys
         cdda_rd_data_q <= cdda_ram[cdda_rptr_q[7:0]];
     end
 
-    logic signed [15:0] cdda_raw_l_q, cdda_raw_r_q;
-    logic signed [21:0] cdda_acc_q, cdda_sh_q;
-    logic [5:0]         cdda_mul_q;
+    logic signed [15:0] cdda_raw_l_q, cdda_raw_r_q, cdda_st0_q;
     logic signed [23:0] cd_l24_q, cd_r24_q;
 
     wire [4:0] eff_cd_vol_l = en_sb_aud ? mix_cd_l : ((en_emu_aud || en_gus_aud) ? 5'd24 : 5'd0);
     wire [4:0] eff_cd_vol_r = en_sb_aud ? mix_cd_r : ((en_emu_aud || en_gus_aud) ? 5'd24 : 5'd0);
+
+    wire               cdda_is_r_w   = frame_cnt_q[1];
+    wire               cdda_is_st1_w = frame_cnt_q[0];
+    wire signed [15:0] cdda_mul_a_w  = cdda_is_st1_w ? cdda_st0_q : (cdda_is_r_w ? cdda_raw_r_q : cdda_raw_l_q);
+    wire [5:0]         cdda_mul_b_w  = cdda_is_st1_w ? {1'b0, (cdda_is_r_w ? eff_cd_vol_r : eff_cd_vol_l)}
+                                                     : (cdda_is_r_w ? cdda_att_r_meta2 : cdda_att_l_meta2);
+    (* multstyle = "dsp" *) wire signed [22:0] cdda_prod_w = cdda_mul_a_w * $signed({1'b0, cdda_mul_b_w});
 
     always_ff @(posedge clk_aud) begin
         cdda_wgray_aud_meta1  <= cdda_wgray_q;
@@ -1201,9 +1206,7 @@ module audio_subsys
             cdda_fl_ack_aud_q <= 1'b0;
             cdda_raw_l_q      <= 16'sd0;
             cdda_raw_r_q      <= 16'sd0;
-            cdda_acc_q        <= 22'sd0;
-            cdda_sh_q         <= 22'sd0;
-            cdda_mul_q        <= 6'd0;
+            cdda_st0_q        <= 16'sd0;
             cd_l24_q          <= 24'sd0;
             cd_r24_q          <= 24'sd0;
         end else begin
@@ -1228,24 +1231,14 @@ module audio_subsys
                 end
             end
 
-            // Time-shared 1-bit/cycle shift-add CD-DA volume scaler in slots 62..63 (0 DSPs, 0 barrel shifters)
-            if (&frame_cnt_q[9:5]) begin
-                automatic logic is_r   = frame_cnt_q[4];
-                automatic logic is_st1 = frame_cnt_q[3];
-                if (frame_cnt_q[2:0] == 3'd0) begin
-                    automatic logic signed [15:0] src16 = is_st1 ? cdda_acc_q[20:5] : (is_r ? cdda_raw_r_q : cdda_raw_l_q);
-                    cdda_acc_q <= 22'sd0;
-                    cdda_sh_q  <= {{6{src16[15]}}, src16};
-                    cdda_mul_q <= is_st1 ? {1'b0, (is_r ? eff_cd_vol_r : eff_cd_vol_l)}
-                                         : (is_r ? cdda_att_r_meta2 : cdda_att_l_meta2);
+            // Time-shared 4-cycle DSP CD-DA volume scaler in slots 1000..1003
+            if (frame_cnt_q[9:2] == 8'd250) begin
+                if (!cdda_is_st1_w) begin
+                    cdda_st0_q <= cdda_prod_w[20:5];
+                end else if (cdda_is_r_w) begin
+                    cd_r24_q <= {cdda_prod_w[21:0], 2'b00};
                 end else begin
-                    if (cdda_mul_q[0]) cdda_acc_q <= cdda_acc_q + cdda_sh_q;
-                    cdda_sh_q  <= {cdda_sh_q[20:0], 1'b0};
-                    cdda_mul_q <= {1'b0, cdda_mul_q[5:1]};
-                    if (frame_cnt_q[3:0] == 4'd14) begin
-                        if (is_r) cd_r24_q <= {cdda_acc_q, 2'b00};
-                        else      cd_l24_q <= {cdda_acc_q, 2'b00};
-                    end
+                    cd_l24_q <= {cdda_prod_w[21:0], 2'b00};
                 end
             end
         end

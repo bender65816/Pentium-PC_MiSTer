@@ -941,7 +941,7 @@ int main(int argc, char** argv) {
     uint32_t escd = env.mem_read32(0xFFFFD000u);
     uint64_t escd_ddr = env.ddr_peek64(DDR3_BIOS_BASE + (0x3D000u >> 3));
     env.check(escd == 0x47464341u && (escd_ddr & 0xFFFFFFFFULL) == 0x47464341ULL,
-              "T6: JEDEC 29EE020 ESCD page-program commits coherently to M10K cache & DDR3");
+              "T6: JEDEC 29EE020 ESCD page-program commits coherently to DDR3_BIOS_BASE");
 
     // =========================================================================
     // TEST 7: 8254 PIT -> 8259A PIC INTA vector + ELCR PIRQ sharing + Port 61/80/92
@@ -2350,6 +2350,59 @@ int main(int argc, char** argv) {
         env.check(play10_ok && !merr && !serr && env.cdda_pushed.size() == 1176u &&
                   env.cdda_pushed[588].first == s301_l && env.cdda_pushed[588].second == s301_r,
                   "T17g: PLAY AUDIO (10) (len=1 & len=0 no-op) + PLAY AUDIO MSF start=FF:FF:FF continue seamlessly");
+    }
+
+    // =========================================================================
+    // TEST 18: Baked-in 256 KB Socket 7 SeaBIOS fallback & external boot0.rom override
+    // =========================================================================
+    std::printf("[T18] Baked-in 256 KB SeaBIOS POR unpack & external boot0.rom override\n");
+    {
+        env.dut.bio_download = 0;
+        env.dut.bio_wr       = 0;
+        env.ddr3.clear();
+        env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ true);
+
+        int up_guard = 0;
+        while (env.ddr_peek64(DDR3_BIOS_BASE + 0x7FFFu) == 0ULL && up_guard++ < 1000000) {
+            env.tick();
+        }
+        for (int i = 0; i < 32; ++i) env.tick();
+
+        uint32_t fnv = 0x811C9DC5u;
+        for (uint32_t qw = 0; qw < 0x8000u; ++qw) {
+            uint64_t w = env.ddr_peek64(DDR3_BIOS_BASE + qw);
+            for (int b = 0; b < 8; ++b) {
+                uint8_t byte_v = static_cast<uint8_t>((w >> (b * 8)) & 0xFFu);
+                fnv = (fnv ^ byte_v) * 0x01000193u;
+            }
+        }
+        uint64_t sb_rst0 = env.mem_read64(0xFFFFFFF0u);
+        uint64_t sb_rst1 = env.mem_read64(0xFFFFFFF8u);
+        env.check(up_guard < 1000000 && fnv == 0xDEE4181Du &&
+                  sb_rst0 == 0x2F3630F000E05BEAULL && sb_rst1 == 0x00FC0039392F3332ULL,
+                  "T18a: Cold boot without boot0.rom unpacks exact 256 KB Socket 7 SeaBIOS into DDR3_BIOS_BASE");
+
+        // Warm reset (por_rst=0) must preserve unpacked SeaBIOS without re-unpacking
+        env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ false);
+        env.check(env.mem_read64(0xFFFFFFF0u) == 0x2F3630F000E05BEAULL,
+                  "T18b: Warm reset preserves unpacked SeaBIOS in DDR3_BIOS_BASE");
+
+        // Cold boot WITH external boot0.rom (Award BIOS override) must abort SeaBIOS and boot external ROM
+        env.ddr3.clear();
+        env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ true);
+        env.dut.bio_download = 1;
+        env.dut.bio_index    = 0x00;
+        bio_put16(0x3FFF0u, 0xE0EAu);
+        bio_put16(0x3FFF2u, 0x00F0u);
+        bio_put16(0x3FFF4u, 0x31F0u);
+        bio_put16(0x3FFF6u, 0x2F32u);
+        env.dut.bio_download = 0;
+        for (int i = 0; i < 16; ++i) env.tick();
+        uint64_t aw_cold = env.mem_read64(0xFFFFFFF0u);
+        env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ false);
+        uint64_t aw_warm = env.mem_read64(0xFFFFFFF0u);
+        env.check(aw_cold == 0x2F3231F000F0E0EAULL && aw_warm == 0x2F3231F000F0E0EAULL,
+                  "T18c: External boot0.rom download overrides baked-in SeaBIOS and persists across warm reset");
     }
 
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",

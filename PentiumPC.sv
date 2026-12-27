@@ -27,7 +27,6 @@ assign AUDIO_MIX = status[20:19];
 assign LED_POWER = {1'b1, ~acpi_soft_off};
 assign LED_DISK  = {1'b1, (|sd_rd) | (|sd_wr)};
 assign BUTTONS   = 2'b00;
-assign USER_OUT  = {6'h3F, midi_txd};
 
 `ifdef PENTIUM_VIDEO_ET6000
 localparam bit CFG_ENABLE_AWE32  = 1'b0;
@@ -135,6 +134,12 @@ localparam CONF_STR = {
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
 `endif
+    "h0-;",
+    "h0O[26],MT32-pi,On,Off;",
+    "h1O[28],Synth,Munt,FluidSynth;",
+    "h1H2O[30:29],Munt ROM,MT-32 v1,MT-32 v2,CM-32L;",
+    "h1h2O[33:31],SoundFont,0,1,2,3,4,5,6,7;",
+    "h1T[34],Reset Notes;",
     "-;",
     "T[0],Reset PC;",
     "V,v",`BUILD_DATE
@@ -240,7 +245,13 @@ wire  [24:0] ps2_mouse;
 wire  [15:0] ps2_mouse_ext;
 wire  [31:0] joy0, joy1;
 wire  [15:0] joy_a0, joy_a1;
+wire   [7:0] uart_mode;
 wire  [31:0] uart_speed;
+
+logic        mt32_avail_meta1_q, mt32_avail_meta2_q;
+wire         mt32_disable = status[26];
+wire         mt32_use     = mt32_avail_meta2_q & ~mt32_disable;
+wire         mt32_mute    = mt32_avail_meta2_q &  mt32_disable;
 
 wire [VDNUM-1:0] img_mounted;
 wire             img_readonly;
@@ -310,13 +321,13 @@ generate
     end
 endgenerate
 
-hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hps_io (
+hps_io #(.CONF_STR(CONF_STR), .CONF_STR_BRAM(1), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hps_io (
     .clk_sys            (clk_cpu),
     .HPS_BUS            (HPS_BUS),
 
     .buttons            (buttons),
     .status             (status),
-    .status_menumask    (16'h0000),
+    .status_menumask    ({13'd0, status[28], mt32_use, mt32_avail_meta2_q}),
     .forced_scandoubler (forced_scandoubler),
     .direct_video       (direct_video),
     .gamma_bus          (gamma_bus),
@@ -333,6 +344,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .BLKSZ(2), .PS2DIV(0), .WIDE(1)) hp
     .joystick_l_analog_0(joy_a0),
     .joystick_l_analog_1(joy_a1),
 
+    .uart_mode          (uart_mode),
     .uart_speed         (uart_speed),
 
     .img_mounted        (img_mounted),
@@ -477,7 +489,16 @@ aud_pcm_t           soc_pcm;
 wire                pc_spkr_out;
 wire signed  [15:0] aux_pcm_l, aux_pcm_r;
 wire                midi_txd;
+wire                mt32_midi_rx;
+wire                com1_txd, com1_rts, com1_dtr;
+wire                uart_is_midi = (uart_mode == 8'd3);
+wire                ext_midi_rxd = (uart_is_midi ? UART_RXD : 1'b1) &
+                                   ((mt32_use || !mt32_avail_meta2_q) ? mt32_midi_rx : 1'b1);
 wire                acpi_soft_off;
+
+assign UART_TXD = uart_is_midi ? midi_txd : com1_txd;
+assign UART_RTS = uart_is_midi ? 1'b0     : com1_rts;
+assign UART_DTR = uart_is_midi ? 1'b0     : com1_dtr;
 wire         [15:0] sdram_dq_o;
 wire                sdram_dq_oe;
 wire          [7:0] port80_post;
@@ -559,12 +580,13 @@ pentium_pc_top #(
     .ps2_mouse     (ps2_mouse),
     .ps2_mouse_ext (ps2_mouse_ext),
     .uart_speed    (uart_speed),
-    .uart_rxd      (UART_RXD),
-    .uart_txd      (UART_TXD),
-    .uart_cts      (UART_CTS),
-    .uart_dsr      (UART_DSR),
-    .uart_rts      (UART_RTS),
-    .uart_dtr      (UART_DTR),
+    .uart_rxd      (uart_is_midi ? 1'b1 : UART_RXD),
+    .uart_txd      (com1_txd),
+    .uart_cts      (uart_is_midi ? 1'b0 : UART_CTS),
+    .uart_dsr      (uart_is_midi ? 1'b0 : UART_DSR),
+    .uart_rts      (com1_rts),
+    .uart_dtr      (com1_dtr),
+    .midi_rxd      (ext_midi_rxd),
     .midi_txd      (midi_txd),
     .joy0          (joy0),
     .joy1          (joy1),
@@ -611,6 +633,59 @@ wire aud_card_off = (status[2:1] == 2'd3);
 wire aud_card_off = (status[2:1] >= 2'd2);
 `endif
 
+wire signed [15:0] resamp_audio_l, resamp_audio_r;
+wire        [15:0] mt32_i2s_l, mt32_i2s_r;
+wire               mt32_available;
+
+logic              mt32_rst_meta1_q, mt32_rst_meta2_q;
+logic              mt32_aud_en_meta1_q, mt32_aud_en_meta2_q;
+logic        [5:0] mt32_cfg_meta1_q, mt32_cfg_meta2_q;
+logic signed [15:0] final_audio_l_q, final_audio_r_q;
+
+initial begin
+    mt32_avail_meta1_q   = 1'b0;
+    mt32_avail_meta2_q   = 1'b0;
+    mt32_rst_meta1_q     = 1'b1;
+    mt32_rst_meta2_q     = 1'b1;
+    mt32_aud_en_meta1_q  = 1'b0;
+    mt32_aud_en_meta2_q  = 1'b0;
+    mt32_cfg_meta1_q     = 6'd0;
+    mt32_cfg_meta2_q     = 6'd0;
+    final_audio_l_q      = 16'sd0;
+    final_audio_r_q      = 16'sd0;
+end
+
+always @(posedge clk_cpu) begin
+    mt32_avail_meta1_q <= mt32_available;
+    mt32_avail_meta2_q <= mt32_avail_meta1_q;
+end
+
+mt32pi u_mt32pi (
+    .CLK_AUDIO       (CLK_AUDIO),
+    .CLK_VIDEO       (CLK_VIDEO),
+    .CE_PIXEL        (CE_PIXEL),
+    .VGA_VS          (VGA_VS),
+    .VGA_DE          (VGA_DE),
+    .USER_IN         (USER_IN),
+    .USER_OUT        (USER_OUT),
+    .reset           (mt32_rst_meta2_q),
+    .midi_tx         (midi_txd | mt32_mute),
+    .midi_rx         (mt32_midi_rx),
+    .mt32_i2s_r      (mt32_i2s_r),
+    .mt32_i2s_l      (mt32_i2s_l),
+    .mt32_available  (mt32_available),
+    .mt32_mode_req   (mt32_cfg_meta2_q[5]),
+    .mt32_rom_req    (mt32_cfg_meta2_q[4:3]),
+    .mt32_sf_req     ({5'd0, mt32_cfg_meta2_q[2:0]}),
+    .mt32_mode       (),
+    .mt32_rom        (),
+    .mt32_sf         (),
+    .mt32_newmode    (),
+    .mt32_lcd_en     (),
+    .mt32_lcd_pix    (),
+    .mt32_lcd_update ()
+);
+
 audio_out_resampler u_audio_out_resampler (
     .clk_aud     (clk_aud),
     .clk_cpu     (clk_cpu),
@@ -620,9 +695,30 @@ audio_out_resampler u_audio_out_resampler (
     .pc_spkr_out (pc_spkr_out),
     .aux_pcm_l   (aud_card_off ? 16'sd0 : aux_pcm_l),
     .aux_pcm_r   (aud_card_off ? 16'sd0 : aux_pcm_r),
-    .audio_l     (AUDIO_L),
-    .audio_r     (AUDIO_R)
+    .audio_l     (resamp_audio_l),
+    .audio_r     (resamp_audio_r)
 );
+
+wire signed [16:0] mix_mt32_l = $signed({resamp_audio_l[15], resamp_audio_l}) +
+                                (mt32_aud_en_meta2_q ? $signed({mt32_i2s_l[15], mt32_i2s_l}) : 17'sd0);
+wire signed [16:0] mix_mt32_r = $signed({resamp_audio_r[15], resamp_audio_r}) +
+                                (mt32_aud_en_meta2_q ? $signed({mt32_i2s_r[15], mt32_i2s_r}) : 17'sd0);
+
+always @(posedge CLK_AUDIO) begin
+    mt32_rst_meta1_q    <= hard_rst | pc_rst | status[34];
+    mt32_rst_meta2_q    <= mt32_rst_meta1_q;
+    mt32_aud_en_meta1_q <= mt32_use;
+    mt32_aud_en_meta2_q <= mt32_aud_en_meta1_q;
+    mt32_cfg_meta1_q    <= {status[28], status[30:29], status[33:31]};
+    mt32_cfg_meta2_q    <= mt32_cfg_meta1_q;
+    final_audio_l_q     <= (mix_mt32_l > 17'sd32767)  ? 16'sd32767  :
+                           (mix_mt32_l < -17'sd32768) ? -16'sd32768 : mix_mt32_l[15:0];
+    final_audio_r_q     <= (mix_mt32_r > 17'sd32767)  ? 16'sd32767  :
+                           (mix_mt32_r < -17'sd32768) ? -16'sd32768 : mix_mt32_r[15:0];
+end
+
+assign AUDIO_L = final_audio_l_q;
+assign AUDIO_R = final_audio_r_q;
 assign LED_USER = port80_post[0];
 
 endmodule

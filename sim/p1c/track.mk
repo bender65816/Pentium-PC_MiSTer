@@ -14,6 +14,7 @@ P1C_SV := \
 	$(ROOT)/rtl/pkg/pci_pkg.sv \
 	$(ROOT)/rtl/pkg/et6000_pkg.sv \
 	$(ROOT)/rtl/pkg/isa_pkg.sv \
+	$(ROOT)/rtl/chipset/seabios_bios_rom.sv \
 	$(ROOT)/rtl/chipset/chipset_bios_flash.sv \
 	$(ROOT)/rtl/chipset/piix4_pic_pit.sv \
 	$(ROOT)/rtl/chipset/piix4_dma_8237.sv \

@@ -39,6 +39,7 @@ P2B_SV := \
 	$(ROOT)/rtl/fpu/fpu_trans.sv \
 	$(ROOT)/rtl/fpu/mmx_alu.sv \
 	$(ROOT)/rtl/fpu/p55c_fpu_mmx.sv \
+	$(ROOT)/rtl/chipset/seabios_bios_rom.sv \
 	$(ROOT)/rtl/chipset/chipset_bios_flash.sv \
 	$(ROOT)/rtl/chipset/piix4_pic_pit.sv \
 	$(ROOT)/rtl/chipset/piix4_dma_8237.sv \

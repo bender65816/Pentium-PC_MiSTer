@@ -287,6 +287,7 @@ module tb_motherboard_wrap
         .uart_dsr      (1'b0),
         .uart_rts      (uart_rts_unused),
         .uart_dtr      (uart_dtr_unused),
+        .midi_rxd      (1'b1),
         .midi_txd      (midi_txd_unused),
         .joy0          (32'd0),
         .joy1          (32'd0),

@@ -79,11 +79,8 @@ module l2_cache
     (* ramstyle = "M10K" *) logic [7:0] data_b6 [0:DATA_DEPTH-1];
     (* ramstyle = "M10K" *) logic [7:0] data_b7 [0:DATA_DEPTH-1];
 
-    // 4 way tag M10Ks (2048 x 16 = 4 M10Ks each -> 16 M10Ks total).
-    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w0 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w1 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w2 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [TAG_BITS-1:0] tag_w3 [0:SETS-1];
+    // Packed 4-way tag M10K (2048 x 64 = 13 M10Ks instead of 16).
+    (* ramstyle = "M10K" *) logic [4*TAG_BITS-1:0] tag_ram [0:SETS-1];
 
     // Packed metadata M10Ks: 8 consecutive sets per row (cleared in 256 cycles).
     (* ramstyle = "M10K" *) logic [31:0] valid_ram [0:SWEEP_DEPTH-1];
@@ -136,11 +133,18 @@ module l2_cache
     assign data_rdata_q = {data_r7_q, data_r6_q, data_r5_q, data_r4_q,
                            data_r3_q, data_r2_q, data_r1_q, data_r0_q};
 
+    wire [TAG_BITS-1:0] tag_w0_nxt = tag_we[0] ? tag_wdata : tag_r0_q;
+    wire [TAG_BITS-1:0] tag_w1_nxt = tag_we[1] ? tag_wdata : tag_r1_q;
+    wire [TAG_BITS-1:0] tag_w2_nxt = tag_we[2] ? tag_wdata : tag_r2_q;
+    wire [TAG_BITS-1:0] tag_w3_nxt = tag_we[3] ? tag_wdata : tag_r3_q;
+
     always_ff @(posedge clk_cpu) begin
-        if (tag_we[0]) begin tag_w0[tag_addr] <= tag_wdata; tag_r0_q <= tag_wdata; end else tag_r0_q <= tag_w0[tag_addr];
-        if (tag_we[1]) begin tag_w1[tag_addr] <= tag_wdata; tag_r1_q <= tag_wdata; end else tag_r1_q <= tag_w1[tag_addr];
-        if (tag_we[2]) begin tag_w2[tag_addr] <= tag_wdata; tag_r2_q <= tag_wdata; end else tag_r2_q <= tag_w2[tag_addr];
-        if (tag_we[3]) begin tag_w3[tag_addr] <= tag_wdata; tag_r3_q <= tag_wdata; end else tag_r3_q <= tag_w3[tag_addr];
+        if (|tag_we) begin
+            tag_ram[tag_addr] <= {tag_w3_nxt, tag_w2_nxt, tag_w1_nxt, tag_w0_nxt};
+            {tag_r3_q, tag_r2_q, tag_r1_q, tag_r0_q} <= {tag_w3_nxt, tag_w2_nxt, tag_w1_nxt, tag_w0_nxt};
+        end else begin
+            {tag_r3_q, tag_r2_q, tag_r1_q, tag_r0_q} <= tag_ram[tag_addr];
+        end
     end
 
     always_ff @(posedge clk_cpu) begin

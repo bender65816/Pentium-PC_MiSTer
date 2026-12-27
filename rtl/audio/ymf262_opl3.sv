@@ -337,6 +337,7 @@ module ymf262_opl3 #(
         endcase
     endfunction
 
+    (* syn_encoding = "user" *)
     typedef enum logic [3:0] {
         OPL_IDLE    = 4'd0,
         OPL_HW_RD   = 4'd1,

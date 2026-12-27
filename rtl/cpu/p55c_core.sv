@@ -316,7 +316,9 @@ module p55c_core
         .upd_mispred      (btb_upd_mispred_q)
     );
 
-    p55c_tlb_ptw u_tlb_ptw (
+    p55c_tlb_ptw #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_tlb_ptw (
         .clk_cpu            (clk_cpu),
         .rst                (hard_rst),
         .cr0_pg             (cr0_q[31]),

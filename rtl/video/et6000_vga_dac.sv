@@ -263,16 +263,13 @@ module et6000_vga_dac
     logic [5:0]  pll_den_init;
     logic [2:0]  pll_sh_init;
 
+    wire [7:0]  pll_m_val_w = {1'b0, pll_m_lat_q} + 8'd2;
+    (* multstyle = "dsp" *) wire [17:0] pll_m_543_w = pll_m_val_w * 10'd543;
+
     always_comb begin
-        logic [7:0]  m_val;
-        logic [17:0] m_543;
-        m_val        = {1'b0, pll_m_lat_q} + 8'd2;
-        // 543 * m_val = (m_val << 9) + (m_val << 5) - m_val
-        m_543        = {1'b0, m_val, 9'd0} + {5'd0, m_val, 5'd0} - {10'd0, m_val};
-        pll_num_init = {m_543[16:0], 1'b0}; // * 2 for pre-shift rounding bit
+        pll_num_init = {pll_m_543_w[16:0], 1'b0}; // * 2 for pre-shift rounding bit
         pll_den_init = {1'b0, pll_n_lat_q[4:0]} + 6'd2;
         pll_sh_init  = 3'd2 + {1'b0, pll_n_lat_q[6:5]} + {2'd0, sr01_q[3]};
-        if (m_543[17] || pll_n_lat_q[7]) begin end
     end
 
     // -------------------------------------------------------------------------

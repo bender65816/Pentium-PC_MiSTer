@@ -210,15 +210,19 @@ module piix4_ide_bm
         end
     end
 
-    // 32x32 dual-channel swap context RAM (16 words/channel)
+    // 32x32 dual-channel swap context RAM (16 words/channel, single-port write-through)
     (* ramstyle = "M10K" *) logic [31:0] ctx_ram [0:31];
     logic [4:0]  ctx_addr;
     logic        ctx_we;
     logic [31:0] ctx_wdata, ctx_rdata_q;
 
     always_ff @(posedge clk_cpu) begin
-        if (ctx_we) ctx_ram[ctx_addr] <= ctx_wdata;
-        ctx_rdata_q <= ctx_ram[ctx_addr];
+        if (ctx_we) begin
+            ctx_ram[ctx_addr] <= ctx_wdata;
+            ctx_rdata_q       <= ctx_wdata;
+        end else begin
+            ctx_rdata_q <= ctx_ram[ctx_addr];
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -686,23 +690,28 @@ module piix4_ide_bm
     logic [15:0] eng_fifo_wdata;
 
     always_comb begin
-        eng_fifo_addr  = fifo_idx_q[9:0];
-        eng_fifo_we    = 1'b0;
-        eng_fifo_wdata = 16'h0000;
+        automatic logic [7:0] ast = (cdda_state_q == CDDA_PLAY)  ? 8'h11 :
+                                    (cdda_state_q == CDDA_PAUSE) ? 8'h12 :
+                                    (cdda_state_q == CDDA_DONE)  ? 8'h13 : 8'h15;
+        eng_fifo_addr = fifo_idx_q[9:0];
+        eng_fifo_we   = 1'b0;
+
+        case (fsm_q)
+            ST_ID_FILL, ST_ATAPI_FILL: eng_fifo_wdata = fill_rom_word;
+            ST_WIN_POST:               eng_fifo_wdata = {ast, 8'h00};
+            ST_PIO_WAIT:               eng_fifo_wdata = tf_wdata[15:0];
+            ST_PIO_WR1, ST_BM_WR_F1:   eng_fifo_wdata = tmp16_q;
+            default:                   eng_fifo_wdata = bm_is32_q ? dma_rdata[15:0] : (buf_addr_q[1] ? dma_rdata[31:16] : dma_rdata[15:0]);
+        endcase
 
         if (eng_run) begin
             case (fsm_q)
                 ST_ID_FILL, ST_ATAPI_FILL: begin
-                    eng_fifo_we    = fill_phase_q;
-                    eng_fifo_wdata = fill_rom_word;
+                    eng_fifo_we = fill_phase_q;
                 end
                 ST_WIN_POST: begin
                     if ((win_op_q == 2'd2) && (dyn_step_q == 3'd2)) begin
-                        automatic logic [7:0] ast = (cdda_state_q == CDDA_PLAY)  ? 8'h11 :
-                                                    (cdda_state_q == CDDA_PAUSE) ? 8'h12 :
-                                                    (cdda_state_q == CDDA_DONE)  ? 8'h13 : 8'h15;
-                        eng_fifo_we    = 1'b1;
-                        eng_fifo_wdata = {ast, 8'h00};
+                        eng_fifo_we = 1'b1;
                     end
                 end
                 ST_MSEL_PARSE: begin
@@ -710,21 +719,18 @@ module piix4_ide_bm
                 end
                 ST_PIO_WAIT: begin
                     if (tf_valid && !tf_is_ctl && (tf_reg == 3'd0) && tf_we && drq_q && !atapi_cdb_eff && op_is_wr_q) begin
-                        eng_fifo_we    = 1'b1;
-                        eng_fifo_wdata = tf_wdata[15:0];
+                        eng_fifo_we = 1'b1;
                     end
                 end
                 ST_PIO_RD0, ST_BM_RD_F1, ST_BM_MEM_WR: begin
                     eng_fifo_addr = fifo_idx_p1[9:0];
                 end
                 ST_PIO_WR1, ST_BM_WR_F1: begin
-                    eng_fifo_we    = !atapi_cdb_eff;
-                    eng_fifo_wdata = tmp16_q;
+                    eng_fifo_we = !atapi_cdb_eff;
                 end
                 ST_BM_MEM_RDW: begin
                     if (dma_rvalid) begin
-                        eng_fifo_we    = 1'b1;
-                        eng_fifo_wdata = bm_is32_q ? dma_rdata[15:0] : (buf_addr_q[1] ? dma_rdata[31:16] : dma_rdata[15:0]);
+                        eng_fifo_we = 1'b1;
                     end
                 end
                 default: ;

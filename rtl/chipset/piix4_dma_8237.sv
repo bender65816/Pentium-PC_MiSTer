@@ -53,8 +53,12 @@ module piix4_dma_8237
     logic [15:0] ram_rdata_q;
 
     always_ff @(posedge clk_cpu) begin
-        if (ram_we) reg_ram[ram_addr] <= ram_wdata;
-        ram_rdata_q <= reg_ram[ram_addr];
+        if (ram_we) begin
+            reg_ram[ram_addr] <= ram_wdata;
+            ram_rdata_q       <= ram_wdata;
+        end else begin
+            ram_rdata_q <= reg_ram[ram_addr];
+        end
     end
 
     logic        sweep_q;
@@ -100,6 +104,7 @@ module piix4_dma_8237
     assign io_needs_ram = ((sel_dma1 || sel_dma2) && !dma_reg[3]) || sel_page || sel_hipage;
 
     // Unified DMA + M10K RMW FSM
+    (* syn_encoding = "user" *)
     typedef enum logic [4:0] {
         D_IDLE      = 5'd0,
         D_IO_RD     = 5'd1,

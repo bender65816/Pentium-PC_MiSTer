@@ -41,9 +41,11 @@ RTL_SRCS := \
 VFLAGS := --cc --exe --build -j 0 -O3 \
 	-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME
 
-.PHONY: all run bios build-sim clean
+.PHONY: all run test-et6k bios build-sim clean
 
 all: run
+
+test-et6k: run
 
 $(BUILD)/sys_bios_test.bin: sys_bios_test.S sys_bios_test.ld
 	@mkdir -p $(BUILD)

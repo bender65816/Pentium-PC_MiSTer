@@ -1103,8 +1103,8 @@ module et6000_bios_rom
 
     // -------------------------------------------------------------------------
     // Zero-Dictionary-M10K POR LZSS-12 Unpacker + Upper-32 KB 0xFF Pad Engine
-    // Lookbacks hit either stage_qw_q (current unwritten qword), lb_qw_q
-    // (1-qword lookback latch), or 0x40_0000..0x40_7FFF via rom_mem_*.
+    // Lookbacks hit either stage_qw_q (current unwritten qword) or
+    // 0x40_0000..0x40_7FFF directly via rom_mem_rdata.
     // -------------------------------------------------------------------------
     typedef enum logic [3:0] {
         UP_WAIT_INIT = 4'd0,
@@ -1129,113 +1129,70 @@ module et6000_bios_rom
     logic [3:0]  rem_bits_q;
     logic [11:0] match_dist_q;
     logic [4:0]  match_len_q;
-    logic [4:0]  match_rem_after_flush_q;
     logic        is_long_len_q;
 
     logic [15:0] out_cnt_q;
     logic [63:0] stage_qw_q;
-    logic [63:0] flush_qw_q;
 
-    logic        lb_valid_q;
-    logic [11:0] lb_qw_idx_q;
-    logic [63:0] lb_qw_q;
-    logic [11:0] pad_qw_idx_q;
+    wire [14:0] match_src_addr = out_cnt_q[14:0] - {3'b000, match_dist_q};
+    wire        match_in_stage = (match_src_addr[14:3] == out_cnt_q[14:3]);
+    wire [63:0] match_qw_mux   = (st_q == UP_MATCH) ? stage_qw_q : rom_mem_rdata;
+    wire [7:0]  match_src_byte = match_qw_mux[{match_src_addr[2:0], 3'b000} +: 8];
 
-    logic [14:0] match_src_addr;
-    logic        match_in_stage, match_in_lb;
-    logic [7:0]  match_src_byte;
-
-    always_comb begin
-        match_src_addr = out_cnt_q[14:0] - {3'b000, match_dist_q};
-        match_in_stage = (match_src_addr[14:3] == out_cnt_q[14:3]);
-        match_in_lb    = lb_valid_q && (lb_qw_idx_q == match_src_addr[14:3]);
-        if (match_in_stage) begin
-            match_src_byte = stage_qw_q[{match_src_addr[2:0], 3'b000} +: 8];
-        end else begin
-            match_src_byte = lb_qw_q[{match_src_addr[2:0], 3'b000} +: 8];
-        end
-    end
+    wire        cur_bit    = bit_sr_q[9];
+    wire        lit_emit   = (st_q == UP_LIT) && (bit_cnt_q != 4'd0) && (rem_bits_q == 4'd0);
+    wire        lb_hit     = ((st_q == UP_LB_RD_REQ) ? rom_mem_ready : (st_q == UP_LB_RD_RSP)) && rom_mem_rvalid;
+    wire        match_emit = ((st_q == UP_MATCH) && match_in_stage) || lb_hit;
+    wire        emit_en    = lit_emit || match_emit;
+    wire [7:0]  emit_byte  = lit_emit ? {shift_acc_q[6:0], cur_bit} : match_src_byte;
 
     assign unpack_done = (st_q == UP_DONE);
     assign unpack_busy = (st_q != UP_DONE);
 
     always_comb begin
-        rom_mem_valid   = 1'b0;
-        rom_mem_we      = 1'b0;
-        rom_mem_qw_addr = 20'd0;
-        rom_mem_wdata   = 64'd0;
+        rom_mem_valid   = (st_q == UP_LB_RD_REQ) || (st_q == UP_FLUSH_REQ) || (st_q == UP_PAD_HI32K);
+        rom_mem_we      = (st_q == UP_FLUSH_REQ) || (st_q == UP_PAD_HI32K);
+        rom_mem_qw_addr = (st_q == UP_LB_RD_REQ) ? {1'b1, 7'b000_0000, match_src_addr[14:3]}
+                                                 : {1'b1, 6'b000_000,  out_cnt_q[15:3]};
+        rom_mem_wdata   = (st_q == UP_PAD_HI32K) ? 64'hFFFF_FFFF_FFFF_FFFF : stage_qw_q;
         rom_mem_be      = 8'hFF;
-
-        case (st_q)
-            UP_LB_RD_REQ: begin
-                rom_mem_valid   = 1'b1;
-                rom_mem_we      = 1'b0;
-                rom_mem_qw_addr = {1'b1, 7'b000_0000, match_src_addr[14:3]};
-            end
-            UP_FLUSH_REQ: begin
-                rom_mem_valid   = 1'b1;
-                rom_mem_we      = 1'b1;
-                rom_mem_qw_addr = {1'b1, 7'b000_0000, out_cnt_q[14:3]};
-                rom_mem_wdata   = flush_qw_q;
-            end
-            UP_PAD_HI32K: begin
-                rom_mem_valid   = 1'b1;
-                rom_mem_we      = 1'b1;
-                rom_mem_qw_addr = {1'b1, 7'b000_0001, pad_qw_idx_q};
-                rom_mem_wdata   = 64'hFFFF_FFFF_FFFF_FFFF;
-            end
-            default: ;
-        endcase
     end
 
-    wire parse_st = (st_q == UP_TAG)      || (st_q == UP_LIT)     ||
-                    (st_q == UP_OFF_SEL)  || (st_q == UP_OFF_BITS)||
-                    (st_q == UP_LEN_SEL)  || (st_q == UP_LEN_BITS);
-    wire cur_bit  = bit_sr_q[9];
-
-    function automatic logic [63:0] put_byte64(
-        input logic [63:0] orig,
-        input logic [2:0]  lane,
-        input logic [7:0]  val
-    );
-        logic [63:0] res;
-        res = orig;
-        res[{lane, 3'b000} +: 8] = val;
-        return res;
-    endfunction
-
     always_ff @(posedge clk_cpu) begin
+        rom_bank_s1_q  <= rom_addr_q[13:12];
+        rom_sub_s1_q   <= rom_addr_q[1:0];
+        rom_bank_dly_q <= rom_bank_s1_q;
+        rom_sub_dly_q  <= rom_sub_s1_q;
+
+        if (emit_en) begin
+            for (int b = 0; b < 8; b++) begin
+                if (out_cnt_q[2:0] == b[2:0]) stage_qw_q[b * 8 +: 8] <= emit_byte;
+            end
+        end
+
         if (rst) begin
-            st_q                    <= UP_WAIT_INIT;
-            rom_addr_q              <= 14'd0;
-            rom_bank_s1_q           <= 2'd0;
-            rom_bank_dly_q          <= 2'd0;
-            rom_sub_s1_q            <= 2'd0;
-            rom_sub_dly_q           <= 2'd0;
-            rom_wait_cnt_q          <= 2'd3;
-            bit_sr_q                <= 10'd0;
-            bit_cnt_q               <= 4'd0;
-            shift_acc_q             <= 11'd0;
-            rem_bits_q              <= 4'd0;
-            match_dist_q            <= 12'd0;
-            match_len_q             <= 5'd0;
-            match_rem_after_flush_q <= 5'd0;
-            is_long_len_q           <= 1'b0;
-            out_cnt_q               <= 16'd0;
-            stage_qw_q              <= 64'd0;
-            flush_qw_q              <= 64'd0;
-            lb_valid_q              <= 1'b0;
-            lb_qw_idx_q             <= 12'd0;
-            lb_qw_q                 <= 64'd0;
-            pad_qw_idx_q            <= 12'd0;
+            st_q           <= UP_WAIT_INIT;
+            rom_addr_q     <= 14'd0;
+            rom_wait_cnt_q <= 2'd3;
+            bit_cnt_q      <= 4'd0;
+            match_len_q    <= 5'd0;
+            out_cnt_q      <= 16'd0;
         end else begin
-            // Pipeline 2-stage synchronous M10K + fabric mux read metadata in background
-            rom_bank_s1_q  <= rom_addr_q[13:12];
-            rom_sub_s1_q   <= rom_addr_q[1:0];
-            rom_bank_dly_q <= rom_bank_s1_q;
-            rom_sub_dly_q  <= rom_sub_s1_q;
             if (rom_wait_cnt_q != 2'd0) begin
                 rom_wait_cnt_q <= rom_wait_cnt_q - 2'd1;
+            end
+
+            if (match_emit) begin
+                match_len_q <= match_len_q - 5'd1;
+            end
+
+            if (emit_en) begin
+                if (out_cnt_q[2:0] == 3'd7) begin
+                    st_q <= UP_FLUSH_REQ;
+                end else begin
+                    out_cnt_q <= out_cnt_q + 16'd1;
+                    st_q      <= (lit_emit || (match_len_q == 5'd1)) ? UP_TAG : UP_MATCH;
+                end
             end
 
             case (st_q)
@@ -1253,7 +1210,7 @@ module et6000_bios_rom
                             rom_addr_q     <= rom_addr_q + 14'd1;
                             rom_wait_cnt_q <= 2'd3;
                         end
-                    end else if (parse_st) begin
+                    end else begin
                         bit_sr_q  <= {bit_sr_q[8:0], 1'b0};
                         bit_cnt_q <= bit_cnt_q - 4'd1;
 
@@ -1269,21 +1226,7 @@ module et6000_bios_rom
                             end
 
                             UP_LIT: begin
-                                if (rem_bits_q == 4'd0) begin
-                                    logic [7:0]  lit_b;
-                                    logic [63:0] next_qw;
-                                    lit_b   = {shift_acc_q[6:0], cur_bit};
-                                    next_qw = put_byte64(stage_qw_q, out_cnt_q[2:0], lit_b);
-                                    stage_qw_q <= next_qw;
-                                    if (out_cnt_q[2:0] == 3'd7) begin
-                                        flush_qw_q              <= next_qw;
-                                        match_rem_after_flush_q <= 5'd0;
-                                        st_q                    <= UP_FLUSH_REQ;
-                                    end else begin
-                                        out_cnt_q <= out_cnt_q + 16'd1;
-                                        st_q      <= UP_TAG;
-                                    end
-                                end else begin
+                                if (rem_bits_q != 4'd0) begin
                                     shift_acc_q <= {shift_acc_q[9:0], cur_bit};
                                     rem_bits_q  <= rem_bits_q - 4'd1;
                                 end
@@ -1329,76 +1272,36 @@ module et6000_bios_rom
                 end
 
                 UP_MATCH: begin
-                    if (match_in_stage || match_in_lb) begin
-                        logic [63:0] next_qw;
-                        next_qw    = put_byte64(stage_qw_q, out_cnt_q[2:0], match_src_byte);
-                        stage_qw_q <= next_qw;
-                        if (out_cnt_q[2:0] == 3'd7) begin
-                            flush_qw_q              <= next_qw;
-                            match_rem_after_flush_q <= match_len_q - 5'd1;
-                            st_q                    <= UP_FLUSH_REQ;
-                        end else begin
-                            out_cnt_q <= out_cnt_q + 16'd1;
-                            if ((out_cnt_q + 16'd1) == 16'd32768) begin
-                                pad_qw_idx_q <= 12'd0;
-                                st_q         <= UP_PAD_HI32K;
-                            end else if (match_len_q == 5'd1) begin
-                                st_q <= UP_TAG;
-                            end else begin
-                                match_len_q <= match_len_q - 5'd1;
-                            end
-                        end
-                    end else begin
+                    if (!match_in_stage) begin
                         st_q <= UP_LB_RD_REQ;
                     end
                 end
 
                 UP_LB_RD_REQ: begin
-                    if (rom_mem_ready) begin
-                        if (rom_mem_rvalid) begin
-                            lb_qw_q     <= rom_mem_rdata;
-                            lb_qw_idx_q <= match_src_addr[14:3];
-                            lb_valid_q  <= 1'b1;
-                            st_q        <= UP_MATCH;
-                        end else begin
-                            st_q <= UP_LB_RD_RSP;
-                        end
+                    if (rom_mem_ready && !rom_mem_rvalid) begin
+                        st_q <= UP_LB_RD_RSP;
                     end
                 end
 
-                UP_LB_RD_RSP: begin
-                    if (rom_mem_rvalid) begin
-                        lb_qw_q     <= rom_mem_rdata;
-                        lb_qw_idx_q <= match_src_addr[14:3];
-                        lb_valid_q  <= 1'b1;
-                        st_q        <= UP_MATCH;
-                    end
-                end
+                UP_LB_RD_RSP: ;
 
                 UP_FLUSH_REQ: begin
                     if (rom_mem_ready) begin
-                        lb_qw_q     <= flush_qw_q;
-                        lb_qw_idx_q <= out_cnt_q[14:3];
-                        lb_valid_q  <= 1'b1;
-                        out_cnt_q   <= out_cnt_q + 16'd1;
-                        if ((out_cnt_q + 16'd1) == 16'd32768) begin
-                            pad_qw_idx_q <= 12'd0;
-                            st_q         <= UP_PAD_HI32K;
-                        end else if (match_rem_after_flush_q != 5'd0) begin
-                            match_len_q <= match_rem_after_flush_q;
-                            st_q        <= UP_MATCH;
+                        out_cnt_q <= out_cnt_q + 16'd1;
+                        if (out_cnt_q[14:0] == 15'h7FFF) begin
+                            st_q <= UP_PAD_HI32K;
                         end else begin
-                            st_q <= UP_TAG;
+                            st_q <= (match_len_q != 5'd0) ? UP_MATCH : UP_TAG;
                         end
                     end
                 end
 
                 UP_PAD_HI32K: begin
                     if (rom_mem_ready) begin
-                        if (pad_qw_idx_q == 12'hFFF) begin
+                        if (out_cnt_q[14:3] == 12'hFFF) begin
                             st_q <= UP_DONE;
                         end else begin
-                            pad_qw_idx_q <= pad_qw_idx_q + 12'd1;
+                            out_cnt_q <= out_cnt_q + 16'd8;
                         end
                     end
                 end

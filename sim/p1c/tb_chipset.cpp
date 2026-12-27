@@ -38,6 +38,11 @@ struct ChipsetEnv {
     // Virtual disk images: HDD 0 (.vhd 512B sectors) & CD-ROM 2 (.iso 2048B blocks = 4x512B)
     std::vector<uint8_t> hdd0;
     std::vector<uint8_t> iso2;
+    std::vector<uint8_t> toc2;
+    uint32_t             cdda2_base_lba = 0;
+    std::vector<uint8_t> cdda2;
+    std::vector<std::pair<int16_t, int16_t>> cdda_pushed;
+    uint32_t             cdda_flush_cnt = 0;
 
     // HPS block transfer state machines for channels 0 and 2
     struct HpsCh {
@@ -88,6 +93,9 @@ struct ChipsetEnv {
         dut.isa_claim = 0; dut.isa_iochrdy = 1; dut.isa_iochk_n = 1;
         dut.isa_rdata = 0xFFFFFFFFu; dut.isa_irq = 0; dut.isa_drq = 0;
         dut.ddr_ready = 1; dut.ddr_rvalid = 0; dut.ddr_rdata = 0;
+        dut.nic_ddr_valid = 0; dut.nic_ddr_we = 0; dut.nic_ddr_addr = 0;
+        dut.nic_ddr_wdata = 0; dut.nic_ddr_be = 0;
+        dut.cdda_need_data = 1; dut.cdda_fifo_empty = 1;
 
         // Populate mock Matrox 00:09.0 PCI config
         mga_cfg[0] = 0x0519102Bu; // VID=102B, DID=0519
@@ -169,10 +177,135 @@ struct ChipsetEnv {
             // HPS -> FPGA read sector (256 x 16-bit words)
             sd_ack_bit = 1;
             if (st.word_idx < 256) {
-                size_t off = size_t(st.lba) * 512u + size_t(st.word_idx) * 2u;
                 uint16_t w = 0;
-                if (off + 1 < img.size()) {
-                    w = uint16_t(img[off]) | (uint16_t(img[off + 1]) << 8);
+                if (ch == 2 && st.lba >= 0xC0000000u) {
+                    if (!toc2.empty() && toc2[3] == 1u) {
+                        uint8_t win[1024] = {};
+                        auto put_addr = [&](uint8_t* d, bool msf, uint32_t lba, uint32_t msf_off = 150u) {
+                            if (msf) {
+                                uint32_t a = lba + msf_off;
+                                d[0] = 0u;
+                                d[1] = static_cast<uint8_t>(a / 4500u);
+                                d[2] = static_cast<uint8_t>((a / 75u) % 60u);
+                                d[3] = static_cast<uint8_t>(a % 75u);
+                            } else {
+                                d[0] = static_cast<uint8_t>((lba >> 24) & 0xFFu);
+                                d[1] = static_cast<uint8_t>((lba >> 16) & 0xFFu);
+                                d[2] = static_cast<uint8_t>((lba >> 8) & 0xFFu);
+                                d[3] = static_cast<uint8_t>(lba & 0xFFu);
+                            }
+                        };
+                        auto get_trk = [&](int idx, uint8_t& ctl, uint32_t& tlba) {
+                            const uint8_t* e = &toc2[8 + idx * 8];
+                            ctl  = e[0];
+                            tlba = (uint32_t(e[5]) << 16) | (uint32_t(e[6]) << 8) | uint32_t(e[7]);
+                        };
+                        int n = int(toc2[1]);
+                        uint32_t op = (st.lba >> 28) & 0xFu;
+                        size_t byte_off = size_t(st.word_idx) * 2u;
+                        if (op == 0xCu) {
+                            int sub       = int(st.lba & 1u);
+                            int start_trk = int((st.lba >> 1) & 0xFFu);
+                            int tfmt      = int((st.lba >> 9) & 0x03u);
+                            bool msf      = (((st.lba >> 11) & 1u) != 0u);
+                            uint16_t words = 0;
+                            if (tfmt == 1) {
+                                uint8_t ctl = 0x14; uint32_t tlba = 0;
+                                get_trk(0, ctl, tlba);
+                                win[0] = 0; win[1] = 10; win[2] = 1; win[3] = 1;
+                                win[5] = ctl; win[6] = 1;
+                                put_addr(win + 8, msf, tlba);
+                                words = 6;
+                            } else if (start_trk != 0xAA && start_trk > n) {
+                                words = 0xFFFFu;
+                            } else {
+                                int sidx = (start_trk == 0xAA) ? n : ((start_trk <= 1) ? 0 : (start_trk - 1));
+                                int cnt = 0;
+                                for (int i = sidx; i <= n; ++i, ++cnt) {
+                                    uint8_t ctl = 0x14; uint32_t tlba = 0;
+                                    get_trk(i, ctl, tlba);
+                                    uint8_t* d = win + 4 + cnt * 8;
+                                    d[1] = ctl;
+                                    d[2] = static_cast<uint8_t>((i == n) ? 0xAA : (i + 1));
+                                    put_addr(d + 4, msf, tlba);
+                                }
+                                uint16_t dlen = static_cast<uint16_t>(2 + cnt * 8);
+                                win[0] = static_cast<uint8_t>(dlen >> 8);
+                                win[1] = static_cast<uint8_t>(dlen & 0xFFu);
+                                win[2] = 1;
+                                win[3] = static_cast<uint8_t>(n);
+                                words  = static_cast<uint16_t>((4 + cnt * 8) / 2);
+                            }
+                            win[1020] = static_cast<uint8_t>(words & 0xFFu);
+                            win[1021] = static_cast<uint8_t>(words >> 8);
+                            win[1022] = 0x5Au; win[1023] = 0xA5u;
+                            byte_off += size_t(sub) * 512u;
+                        } else if (op == 0xDu) {
+                            uint32_t dlba = st.lba & 0xFFFFFFu;
+                            bool fmt01    = (((st.lba >> 24) & 1u) != 0u);
+                            bool msf      = (((st.lba >> 25) & 1u) != 0u);
+                            bool subq_en  = (((st.lba >> 26) & 1u) != 0u);
+                            uint8_t cur_ctl = 0x14, cur_trk = 1;
+                            uint32_t t_st = 0;
+                            for (int i = 0; i < n; ++i) {
+                                uint8_t ctl = 0; uint32_t tlba = 0;
+                                get_trk(i, ctl, tlba);
+                                if (dlba >= tlba) { cur_ctl = ctl; cur_trk = static_cast<uint8_t>(i + 1); t_st = tlba; }
+                            }
+                            uint16_t words = 2;
+                            if (subq_en) {
+                                win[3] = fmt01 ? 0x0Cu : 0x14u;
+                                if (fmt01) {
+                                    win[4] = 0x01u; win[5] = cur_ctl; win[6] = cur_trk; win[7] = 0x01u;
+                                    put_addr(win + 8, msf, dlba, 150u);
+                                    put_addr(win + 12, msf, (dlba >= t_st) ? (dlba - t_st) : 0u, 0u);
+                                    words = 8;
+                                } else {
+                                    words = 12;
+                                }
+                            }
+                            win[508] = static_cast<uint8_t>(words & 0xFFu);
+                            win[509] = static_cast<uint8_t>(words >> 8);
+                            win[510] = 0x5Au; win[511] = 0xA5u;
+                        } else if (op == 0xEu) {
+                            int end_trk   = int(st.lba & 0xFFu);
+                            int start_trk = int((st.lba >> 8) & 0xFFu);
+                            uint32_t st_lba = 0, end_lba = 0;
+                            if (start_trk >= 1 && start_trk <= n) {
+                                uint8_t ctl = 0;
+                                get_trk(start_trk - 1, ctl, st_lba);
+                                int eidx = (end_trk <= 0 || end_trk > n) ? n : end_trk;
+                                get_trk(eidx, ctl, end_lba);
+                            }
+                            win[0] = static_cast<uint8_t>(st_lba & 0xFFu);
+                            win[1] = static_cast<uint8_t>((st_lba >> 8) & 0xFFu);
+                            win[2] = static_cast<uint8_t>((st_lba >> 16) & 0xFFu);
+                            win[4] = static_cast<uint8_t>(end_lba & 0xFFu);
+                            win[5] = static_cast<uint8_t>((end_lba >> 8) & 0xFFu);
+                            win[6] = static_cast<uint8_t>((end_lba >> 16) & 0xFFu);
+                            win[510] = 0x5Au; win[511] = 0xA5u;
+                        }
+                        if (byte_off + 1 < sizeof(win)) {
+                            w = uint16_t(win[byte_off]) | (uint16_t(win[byte_off + 1]) << 8);
+                        }
+                    }
+                } else if (ch == 2 && st.lba >= 0x80000000u) {
+                    uint64_t aoff  = uint64_t(st.lba - 0x80000000u) * 512ULL + uint64_t(st.word_idx) * 2ULL;
+                    uint32_t frame = static_cast<uint32_t>(aoff / 2560ULL);
+                    uint32_t foff  = static_cast<uint32_t>(aoff % 2560ULL);
+                    if (foff >= 2352u) {
+                        w = 0xBEEFu; // Sentinel in 208B sub-block padding (must never be pushed)
+                    } else if (frame >= cdda2_base_lba) {
+                        size_t idx = size_t(frame - cdda2_base_lba) * 2352u + foff;
+                        if (idx + 1 < cdda2.size()) {
+                            w = uint16_t(cdda2[idx]) | (uint16_t(cdda2[idx + 1]) << 8);
+                        }
+                    }
+                } else {
+                    size_t off = size_t(st.lba) * 512u + size_t(st.word_idx) * 2u;
+                    if (off + 1 < img.size()) {
+                        w = uint16_t(img[off]) | (uint16_t(img[off + 1]) << 8);
+                    }
                 }
                 buff_addr = static_cast<uint16_t>(st.word_idx);
                 buff_dout = w;
@@ -296,12 +429,18 @@ struct ChipsetEnv {
         uint8_t  ddr_be_lat = dut.ddr_be;
         uint8_t  ddr_bc_lat = dut.ddr_burstcnt;
         bool ddr_pop = (dut.ddr_rvalid != 0);
+        bool cdda_push_lat = (dut.cdda_push != 0);
+        bool cdda_fl_lat   = (dut.cdda_flush != 0);
+        int16_t cdda_l_lat = static_cast<int16_t>(dut.cdda_left);
+        int16_t cdda_r_lat = static_cast<int16_t>(dut.cdda_right);
 
         dut.clk_cpu = 1;
         dut.eval();
         cycle++;
 
         // Post-edge updates
+        if (cdda_fl_lat) cdda_flush_cnt++;
+        if (cdda_push_lat) cdda_pushed.emplace_back(cdda_l_lat, cdda_r_lat);
         if (sn_v_lat) {
             snoop_count++;
             if (sn_i_lat) snoop_inv_count++;
@@ -666,12 +805,14 @@ int main(int argc, char** argv) {
     env.mem_write32(0xE0000000u, 0xDEADBEEFu);
     env.check(env.mem_read32(0xE0000000u) == 0xDEADBEEFu, "T2: External PCI MMIO write/read forwarding");
 
+#if !defined(DOS_ULTIMATE) || !DOS_ULTIMATE
     // Test Fn2 UHCI BAR4 sizing & empty 2-port I/O stub
     env.pci_cfg_wr32(0, 1, 2, 0x20, 0xFFFFFFFFu);
     env.check(env.pci_cfg_rd32(0, 1, 2, 0x20) == 0xFFFFFFE1u, "T2: PIIX4 Fn2 UHCI BAR4 32-byte I/O size probe");
     env.pci_cfg_wr32(0, 1, 2, 0x20, 0x0000D001u);
     env.pci_cfg_wr8(0, 1, 2, 0x04, 0x01u); // IOSE
     env.check(env.io_inw(0xD010) == 0x0080u && env.io_inw(0xD012) == 0x0080u, "T2: UHCI PORTSC1/2 empty = 0x0080");
+#endif
 
     // =========================================================================
     // TEST 3: DRB0..5 sizing, DRB3/DRB4 cascade writes, float above cfg_ram_sz
@@ -955,6 +1096,7 @@ int main(int argc, char** argv) {
     env.check(tmr1 > tmr0 && (tmr1 - tmr0) >= 9 && (tmr1 - tmr0) <= 14 && (tmr1 >> 24) == 0,
               "T10: ACPI 24-bit 3.579545 MHz PMTMR increments at exact NCO rate");
 
+#if !defined(DOS_ULTIMATE) || !DOS_ULTIMATE
     // Enable SMBus at 0x5000
     env.pci_cfg_wr32(0, 1, 3, 0x90, 0x00005001u); // SMBBA = 0x5000
     env.pci_cfg_wr8(0, 1, 3, 0xD2, 0x01u);        // SMB_HST_EN = 1
@@ -979,6 +1121,7 @@ int main(int argc, char** argv) {
     uint8_t nack_st = 0;
     (void)smb_read_byte(0x52, 0, &nack_st);
     env.check((nack_st & 0x04u) != 0, "T10: SMBus returns DEV_ERR on unpopulated slave 0x52");
+#endif
 
     // ACPI S5 soft-off via PMCNTRL (SUS_EN=bit13, SUS_TYP=000 -> 0x2000)
     env.check(env.dut.acpi_soft_off == 0, "T10: acpi_soft_off idle 0");
@@ -1239,6 +1382,975 @@ int main(int argc, char** argv) {
               cmos_rd(0x10) == 0x00u && cmos_rd(0x14) == 0x0Cu &&
               cmos_rd(0x18) == 0x3Cu && warm_sum == warm_stored,
               "T14b: Warm reset preserves user CMOS NVRAM while syncing fdd0_present/cfg_ram_sz & 0x2E/0x2F");
+
+    // =========================================================================
+    // TEST 15: 8259A HOST_SPEC_INTA 1-cycle skew, simultaneous rising-edge
+    //          preservation, & 55,000+ concurrent IRQ collision stress test
+    // =========================================================================
+    std::printf("[T15] 8259A HOST_SPEC_INTA 1-cycle skew, rising-edge preservation & 55k+ IRQ collisions\n");
+    // Program standard DOS PIC vector bases: Master 0x08 (0x08..0x0F), Slave 0x70 (0x70..0x77)
+    env.dut.isa_irq = 0;
+    env.dut.pirq_n  = 0xFu;
+    env.io_outb(0x04D0, 0x00u); // ELCR1 = all edge-triggered
+    env.io_outb(0x04D1, 0x00u); // ELCR2 = all edge-triggered
+    env.io_outb(0x0043, 0x30u); // Disarm PIT Ch0 (OUT0=0) during deterministic cycle tests
+    env.io_outb(0x0020, 0x11u); env.io_outb(0x0021, 0x08u); env.io_outb(0x0021, 0x04u); env.io_outb(0x0021, 0x01u);
+    env.io_outb(0x00A0, 0x11u); env.io_outb(0x00A1, 0x70u); env.io_outb(0x00A1, 0x02u); env.io_outb(0x00A1, 0x01u);
+    env.io_outb(0x0021, 0x00u); env.io_outb(0x00A1, 0x00u);
+    env.io_outb(0x0020, 0x0Bu); // Default Master OCW3 read = ISR
+    env.io_outb(0x00A0, 0x0Bu); // Default Slave  OCW3 read = ISR
+    for (int i = 0; i < 8; ++i) env.tick();
+
+    // 15a-1: Master IRQ1 arriving on T-1 -> T while HOST_SPEC_INTA samples IRQ5 (0x0D) on cycle T
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 5);
+    env.tick(); // Edge E0: m_irr_q[5] <= 1
+    env.dut.isa_irq = (1u << 5) | (1u << 1);
+    env.tick(); // Edge E1 (T-1 -> T): inta_vec_q <= 0x0D, m_irr_q[1] <= 1
+    uint8_t v15_a1 = env.host_inta(); // Cycle T: latches 0x0D, pulses inta_req on T+1
+    uint8_t m_isr_a1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Au);
+    uint8_t m_irr_a1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Bu);
+    env.check(v15_a1 == 0x0Du && m_isr_a1 == 0x20u && (m_irr_a1 & 0x22u) == 0x02u,
+              "T15a-1: IRQ1 on T-1->T preserves IRQ5 INTA ack (ISR=0x20, IRR[5]=0, IRR[1]=1)");
+    // Clear IRQ5, send Master EOI, verify next INTA is IRQ1 (0x09) and NOT spurious INT 0x0D
+    env.dut.isa_irq = (1u << 1);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_a1_next = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    env.dut.isa_irq = 0;
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_a1_next == 0x09u && env.dut.sb_intr == 0,
+              "T15a-1: Follow-up INTA delivers pending IRQ1 (0x09) with zero spurious INT 0x0D");
+
+    // 15a-2: Slave cascade IRQ12 arriving so s_int_q asserts on T-1 -> T while INTA samples IRQ5 (0x0D)
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 5) | (1u << 12);
+    env.tick(); // Edge E0: m_irr_q[5] <= 1, s_irr_q[4] <= 1 (s_int_q still 0 during T-1)
+    env.tick(); // Edge E1 (T-1 -> T): inta_vec_q <= 0x0D, s_int_q <= 1, s_hi_cand_q <= 4
+    uint8_t v15_a2 = env.host_inta();
+    uint8_t m_isr_a2 = env.io_inb(0x0020);
+    uint8_t s_isr_a2 = env.io_inb(0x00A0);
+    env.check(v15_a2 == 0x0Du && m_isr_a2 == 0x20u && s_isr_a2 == 0x00u,
+              "T15a-2: Cascade IRQ12 on T-1->T does not corrupt Master/Slave ISR during IRQ5 INTA");
+    env.dut.isa_irq = (1u << 12);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_a2_next = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    uint8_t m_isr_a2_n  = env.io_inb(0x0020);
+    uint8_t s_isr_a2_n  = env.io_inb(0x00A0);
+    env.dut.isa_irq = 0;
+    env.io_outb(0x00A0, 0x20u);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_a2_next == 0x74u && m_isr_a2_n == 0x04u && s_isr_a2_n == 0x10u && env.dut.sb_intr == 0,
+              "T15a-2: Follow-up INTA cleanly acknowledges Slave IRQ12 (0x74)");
+
+    // 15a-3: Swept phase collision of real 8254 PIT Ch0 IRQ0 edge vs IRQ5 HOST_SPEC_INTA
+    bool pit_skew_ok = true;
+    int  pit_0d_08_collisions = 0;
+    for (int delay = 0; delay < 90; ++delay) {
+        env.io_outb(0x0043, 0x30u); // Mode 0, OUT0=0
+        env.io_outb(0x0040, 0x01u);
+        env.io_outb(0x0040, 0x00u); // Fires OUT0 0->1 after 1 PIT tick (~67 clk_cpu cycles)
+        for (int d = 0; d < delay; ++d) env.tick();
+        env.wait_host_ready();
+        env.dut.isa_irq = (1u << 5);
+        env.tick();
+        env.tick();
+        uint8_t va = env.host_inta();
+        uint8_t isra = env.io_inb(0x0020);
+        if (va == 0x0Du) {
+            if (isra != 0x20u) pit_skew_ok = false;
+            env.dut.isa_irq = 0;
+            env.io_outb(0x0020, 0x20u);
+            // Wait for PIT IRQ0 to finish firing and acknowledge it
+            int g = 0;
+            while (!env.dut.sb_intr && g++ < 250) env.tick();
+            if (!env.dut.sb_intr) { pit_skew_ok = false; }
+            else {
+                uint8_t vb = env.host_inta();
+                uint8_t isrb = env.io_inb(0x0020);
+                if (vb != 0x08u || isrb != 0x01u) pit_skew_ok = false;
+                else pit_0d_08_collisions++;
+                env.io_outb(0x0020, 0x20u);
+            }
+        } else if (va == 0x08u) {
+            if (isra != 0x01u) pit_skew_ok = false;
+            env.io_outb(0x0020, 0x20u);
+            for (int k = 0; k < 4; ++k) env.tick();
+            if (!env.dut.sb_intr) { pit_skew_ok = false; }
+            else {
+                uint8_t vb = env.host_inta();
+                uint8_t isrb = env.io_inb(0x0020);
+                if (vb != 0x0Du || isrb != 0x20u) pit_skew_ok = false;
+                env.dut.isa_irq = 0;
+                env.io_outb(0x0020, 0x20u);
+            }
+        } else {
+            pit_skew_ok = false;
+        }
+        env.io_outb(0x0043, 0x30u);
+        for (int k = 0; k < 4; ++k) env.tick();
+        if (env.dut.sb_intr) pit_skew_ok = false;
+    }
+    env.check(pit_skew_ok && pit_0d_08_collisions > 0,
+              "T15a-3: 90-phase sweep of 8254 PIT IRQ0 vs IRQ5 HOST_SPEC_INTA has 0 skew/spurious errors");
+
+    // 15b-1: Simultaneous 0->1 rising edge on Master IRQ5 during inta_req cycle (T+1 -> T+2)
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 5);
+    env.tick();
+    env.dut.isa_irq = 0;
+    env.tick(); // IRQ5 latched in m_irr_q[5], m_prev_q[5]==0, sb_intr==1
+    env.dut.h_valid       = 1;
+    env.dut.h_is_special  = 1;
+    env.dut.h_special_cyc = 1; // HOST_SPEC_INTA on cycle T
+    env.tick();                // Edge T -> T+1: inta_req == 1 during T+1
+    env.host_idle();
+    env.dut.isa_irq = (1u << 5); // Simultaneous new 0->1 rising edge on cycle T+1
+    uint8_t v15_b1 = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+    env.tick();                // Edge T+1 -> T+2: acks 1st IRQ5 and preserves 2nd rising edge
+    uint8_t m_isr_b1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Au);
+    uint8_t m_irr_b1 = env.io_inb(0x0020);
+    env.io_outb(0x0020, 0x0Bu);
+    env.io_outb(0x0020, 0x20u); // EOI for 1st IRQ5 while 2nd IRQ5 remains pending
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_b1_second = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    env.dut.isa_irq = 0;
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_b1 == 0x0Du && m_isr_b1 == 0x20u && (m_irr_b1 & 0x20u) == 0x20u &&
+              v15_b1_second == 0x0Du && env.dut.sb_intr == 0,
+              "T15b-1: Simultaneous Master IRQ5 rising edge on inta_req cycle is preserved (0 lost edges)");
+
+    // 15b-2: Simultaneous 0->1 rising edge on Slave IRQ12 during inta_req cycle (T+1 -> T+2)
+    env.wait_host_ready();
+    env.dut.isa_irq = (1u << 12);
+    env.tick();
+    env.dut.isa_irq = 0;
+    env.tick();
+    env.tick(); // s_irr_q[4]==1, s_prev_q[4]==0, s_int_q==1, sb_intr==1
+    env.dut.h_valid       = 1;
+    env.dut.h_is_special  = 1;
+    env.dut.h_special_cyc = 1; // HOST_SPEC_INTA on cycle T
+    env.tick();                // Edge T -> T+1: inta_req == 1 during T+1
+    env.host_idle();
+    env.dut.isa_irq = (1u << 12); // Simultaneous new 0->1 rising edge on Slave IRQ12 during T+1
+    uint8_t v15_b2 = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+    env.tick();                // Edge T+1 -> T+2
+    uint8_t s_isr_b2 = env.io_inb(0x00A0);
+    env.io_outb(0x00A0, 0x0Au);
+    uint8_t s_irr_b2 = env.io_inb(0x00A0);
+    env.io_outb(0x00A0, 0x0Bu);
+    env.io_outb(0x00A0, 0x20u);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    uint8_t v15_b2_second = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+    env.dut.isa_irq = 0;
+    env.io_outb(0x00A0, 0x20u);
+    env.io_outb(0x0020, 0x20u);
+    for (int i = 0; i < 4; ++i) env.tick();
+    env.check(v15_b2 == 0x74u && s_isr_b2 == 0x10u && (s_irr_b2 & 0x10u) == 0x10u &&
+              v15_b2_second == 0x74u && env.dut.sb_intr == 0,
+              "T15b-2: Simultaneous Slave IRQ12 rising edge on inta_req cycle is preserved (0 lost edges)");
+
+    // 15c: 55,000+ concurrent randomized & phase-swept IRQ collisions (IRQ0, IRQ1, IRQ5, IRQ12, IRQ14)
+    env.io_outb(0x0043, 0x34u); // PIT Ch0 Mode 2 rate generator
+    env.io_outb(0x0040, 0x04u);
+    env.io_outb(0x0040, 0x00u); // Continuous IRQ0 pulses (~300 kHz in sim time)
+
+    uint32_t rng = 0xC0DE1234u;
+    auto next_rng = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    // Device channels: 0=IRQ1 (0x09), 1=IRQ5 (SB16 INT 0x0D), 2=IRQ12 (0x74), 3=IRQ14 (0x76)
+    const int     dev_irq_bit[4] = {1, 5, 12, 14};
+    const uint8_t dev_vec[4]     = {0x09u, 0x0Du, 0x74u, 0x76u};
+    bool     dev_line[4]      = {false, false, false, false};
+    int      dev_pend_cnt[4]  = {0, 0, 0, 0};
+    uint64_t dev_set_cycle[4] = {0, 0, 0, 0};
+    uint64_t dev_sent[4]      = {0, 0, 0, 0};
+    uint64_t dev_acked[4]     = {0, 0, 0, 0};
+    uint64_t pit_acked        = 0;
+    uint64_t t1_reedges       = 0;
+
+    auto sync_isa_lines = [&]() {
+        uint16_t mask = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (dev_line[k]) mask |= static_cast<uint16_t>(1u << dev_irq_bit[k]);
+        }
+        env.dut.isa_irq = mask;
+    };
+
+    auto trigger_dev = [&](int k) {
+        if (dev_pend_cnt[k] == 0 && !dev_line[k]) {
+            dev_line[k]      = true;
+            dev_set_cycle[k] = env.cycle;
+            dev_pend_cnt[k]  = 1;
+            dev_sent[k]++;
+            sync_isa_lines();
+        }
+    };
+
+    uint64_t total_intas        = 0;
+    uint64_t vec_isr_mismatches = 0;
+    uint64_t drain_timeouts     = 0;
+    uint64_t spurious_int0d     = 0;
+    uint64_t spurious_other     = 0;
+    const uint64_t TARGET_INTAS = 55000;
+    bool draining = false;
+    int  idle_drain_ticks = 0;
+
+    while (true) {
+        if (!draining && total_intas >= TARGET_INTAS) {
+            draining = true;
+            env.io_outb(0x0043, 0x30u); // Stop PIT Ch0 so pending IRQs drain cleanly
+        }
+        if (!draining) {
+            uint32_t r = next_rng();
+            trigger_dev(r & 3u);
+            if (r & 0x10u) trigger_dev((r >> 2) & 3u);
+        }
+
+        // Wait for sb_intr while injecting random background edges
+        int wait_guard = 0;
+        while (!env.dut.sb_intr) {
+            if (!draining) {
+                uint32_t r = next_rng();
+                if ((r & 3u) == 0u) trigger_dev((r >> 2) & 3u);
+            } else {
+                bool any_pending = false;
+                for (int k = 0; k < 4; ++k) if (dev_pend_cnt[k] > 0) any_pending = true;
+                if (!any_pending && ++idle_drain_ticks > 20) break;
+            }
+            env.tick();
+            if (++wait_guard > 5000) {
+                drain_timeouts++;
+                break;
+            }
+        }
+        if (draining && !env.dut.sb_intr) {
+            bool any_pending = false;
+            for (int k = 0; k < 4; ++k) if (dev_pend_cnt[k] > 0) any_pending = true;
+            if (!any_pending) break;
+        }
+        if (wait_guard > 5000) break;
+
+        // Deliberately inject T-2 / T-1 / T collision edges right before HOST_SPEC_INTA
+        env.wait_host_ready();
+        if (!draining) {
+            uint32_t r = next_rng();
+            int mode = int(total_intas & 7ULL);
+            if (mode == 0 && dev_pend_cnt[1] == 1 && dev_pend_cnt[0] == 0) {
+                // Force exact T-1 -> T Master IRQ1 vs SB16 IRQ5 collision
+                trigger_dev(0);
+                env.tick();
+            } else if (mode == 1 && dev_pend_cnt[1] == 1 && dev_pend_cnt[2] == 0) {
+                // Force exact T-1 -> T Slave IRQ12 vs SB16 IRQ5 collision
+                trigger_dev(2);
+                env.tick();
+                env.tick();
+            } else if (mode == 2) {
+                trigger_dev(r & 3u);
+                if (r & 0x10u) env.tick();
+            } else if (mode == 3) {
+                for (unsigned s = 0; s < ((r >> 4) & 3u); ++s) env.tick();
+            }
+        }
+
+        // Issue HOST_SPEC_INTA on cycle T
+        env.wait_host_ready();
+        // Prepare pulsed re-trigger on T+1 inta_req cycle when candidate is already latched in IRR
+        int pulse_ch = -1;
+        if (!draining && ((total_intas % 3ULL) == 0ULL)) {
+            int cand = int((total_intas / 3ULL) & 3ULL);
+            if (dev_line[cand] && dev_pend_cnt[cand] == 1 && (env.cycle >= dev_set_cycle[cand] + 2ULL)) {
+                dev_line[cand] = false;
+                sync_isa_lines();
+                pulse_ch = cand;
+            }
+        }
+
+        env.dut.h_valid       = 1;
+        env.dut.h_is_special  = 1;
+        env.dut.h_special_cyc = 1; // HOST_SPEC_INTA
+        env.tick();                // Edge T -> T+1 (prev_q samples 0 for pulse_ch; inta_req == 1 on T+1)
+        env.host_idle();
+
+        uint8_t vec_t1 = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+        if (pulse_ch >= 0 && env.dut.h_rvalid && vec_t1 == dev_vec[pulse_ch]) {
+            // Drive fresh 0->1 rising edge on the exact channel being acknowledged during inta_req==1
+            dev_line[pulse_ch]      = true;
+            dev_set_cycle[pulse_ch] = env.cycle;
+            dev_pend_cnt[pulse_ch]  = 2;
+            dev_sent[pulse_ch]++;
+            t1_reedges++;
+            sync_isa_lines();
+        } else if (!draining && ((next_rng() & 3u) == 0u)) {
+            trigger_dev(next_rng() & 3u);
+        }
+
+        int rguard = 0;
+        while (!env.dut.h_rvalid && rguard++ < 100) env.tick();
+        uint8_t vec = static_cast<uint8_t>(env.dut.h_rdata & 0xFFu);
+        env.tick(); // Edge T+1 -> T+2 (executes inta_req acknowledge)
+        total_intas++;
+
+        // Verify ISR bit in 8259A matches returned vector 100% of the time
+        uint8_t m_isr = env.io_inb(0x0020);
+        if (vec >= 0x08u && vec <= 0x0Fu) {
+            uint8_t m_bit = vec - 0x08u;
+            if (m_bit == 2u || (m_isr & (1u << m_bit)) == 0u) {
+                vec_isr_mismatches++;
+            }
+            if (m_bit == 0u) {
+                pit_acked++;
+            } else if (m_bit == 1u || m_bit == 5u) {
+                int ch = (m_bit == 1u) ? 0 : 1;
+                if (dev_pend_cnt[ch] == 0) {
+                    if (ch == 1) spurious_int0d++;
+                    else         spurious_other++;
+                } else {
+                    dev_pend_cnt[ch]--;
+                    dev_acked[ch]++;
+                    if (dev_pend_cnt[ch] == 0) {
+                        dev_line[ch] = false;
+                        sync_isa_lines();
+                    }
+                }
+            } else {
+                vec_isr_mismatches++;
+            }
+            env.io_outb(0x0020, 0x20u); // Master EOI
+        } else if (vec >= 0x70u && vec <= 0x77u) {
+            uint8_t s_bit = vec - 0x70u;
+            uint8_t s_isr = env.io_inb(0x00A0);
+            if ((m_isr & 0x04u) == 0u || (s_isr & (1u << s_bit)) == 0u) {
+                vec_isr_mismatches++;
+            }
+            if (s_bit == 4u || s_bit == 6u) {
+                int ch = (s_bit == 4u) ? 2 : 3;
+                if (dev_pend_cnt[ch] == 0) {
+                    spurious_other++;
+                } else {
+                    dev_pend_cnt[ch]--;
+                    dev_acked[ch]++;
+                    if (dev_pend_cnt[ch] == 0) {
+                        dev_line[ch] = false;
+                        sync_isa_lines();
+                    }
+                }
+            } else {
+                vec_isr_mismatches++;
+            }
+            env.io_outb(0x00A0, 0x20u); // Slave EOI
+            env.io_outb(0x0020, 0x20u); // Master EOI
+        } else {
+            vec_isr_mismatches++;
+        }
+    }
+
+    // Drain any final in-flight PIT IRQ0 latched right as PIT was disarmed
+    for (int d = 0; d < 4; ++d) {
+        for (int k = 0; k < 4; ++k) env.tick();
+        if (env.dut.sb_intr) {
+            uint8_t v = env.host_inta();
+            if (v == 0x08u) { pit_acked++; env.io_outb(0x0020, 0x20u); }
+        }
+    }
+
+    uint64_t lost_edges = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (dev_sent[k] != dev_acked[k]) {
+            lost_edges += (dev_sent[k] > dev_acked[k]) ? (dev_sent[k] - dev_acked[k]) : (dev_acked[k] - dev_sent[k]);
+        }
+    }
+    std::printf("  [T15c stats] INTAs=%llu (PIT0=%llu, IRQ1=%llu/%llu, IRQ5=%llu/%llu, IRQ12=%llu/%llu, IRQ14=%llu/%llu, T1_reedges=%llu) "
+                "mismatches=%llu spurious_0D=%llu spurious_other=%llu lost_edges=%llu timeouts=%llu\n",
+                (unsigned long long)total_intas, (unsigned long long)pit_acked,
+                (unsigned long long)dev_acked[0], (unsigned long long)dev_sent[0],
+                (unsigned long long)dev_acked[1], (unsigned long long)dev_sent[1],
+                (unsigned long long)dev_acked[2], (unsigned long long)dev_sent[2],
+                (unsigned long long)dev_acked[3], (unsigned long long)dev_sent[3],
+                (unsigned long long)t1_reedges,
+                (unsigned long long)vec_isr_mismatches,
+                (unsigned long long)spurious_int0d,
+                (unsigned long long)spurious_other,
+                (unsigned long long)lost_edges,
+                (unsigned long long)drain_timeouts);
+    env.check(total_intas >= 50000ULL && pit_acked > 1000ULL &&
+              dev_sent[0] > 1000ULL && dev_sent[1] > 1000ULL &&
+              dev_sent[2] > 1000ULL && dev_sent[3] > 1000ULL &&
+              t1_reedges > 500ULL && drain_timeouts == 0ULL &&
+              vec_isr_mismatches == 0ULL && spurious_int0d == 0ULL &&
+              spurious_other == 0ULL && lost_edges == 0ULL,
+              "T15c: 55,000+ concurrent IRQ0/1/5/12/14 HOST_SPEC_INTA collisions (0 mismatches, 0 spurious, 0 lost edges)");
+
+    // 15d: Award TX97-X vs SeaBIOS automatic PCI PIRQ routing (tx97_pirq_swizzle)
+    {
+        uint8_t saved_imr_m = env.io_inb(0x0021);
+        uint8_t saved_imr_s = env.io_inb(0x00A1);
+        uint8_t saved_elcr2 = env.io_inb(0x04D1);
+
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x0021, static_cast<uint8_t>(~(1u << 2)));                  // Unmask Master IRQ2 cascade
+        env.io_outb(0x00A1, static_cast<uint8_t>(~((1u << 2) | (1u << 3))));    // Unmask Slave IRQ10 & IRQ11
+        env.io_outb(0x04D1, 0x0Cu);                                             // IRQ10 & IRQ11 level-triggered
+
+        // Case 1: Award TX97-X table: PIRQA#=0x80 (disabled), PIRQB#=0x80, PIRQC#=0x0B (NIC), PIRQD#=0x0A (VGA)
+        env.pci_cfg_wr8(0, 1, 0, 0x60, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x61, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x62, 0x0Bu);
+        env.pci_cfg_wr8(0, 1, 0, 0x63, 0x0Au);
+
+        // Assert pirq_n[3]=0 (00:0B.0 INTB# NIC) -> swizzled to PIRQC# -> Slave IRQ11 (vector 0x73)
+        env.dut.pirq_n = 0x7u;
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t award_nic_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+        bool award_nic_clr = (env.dut.sb_intr == 0);
+
+        // Assert pirq_n[0]=0 (00:09.0 INTA# VGA) -> swizzled to PIRQD# -> Slave IRQ10 (vector 0x72)
+        env.dut.pirq_n = 0xEu;
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t award_vga_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+        bool award_vga_clr = (env.dut.sb_intr == 0);
+
+        // Case 2: SeaBIOS table: PIRQA#=0x0A (VGA), PIRQB#=0x80, PIRQC#=0x80 (disabled), PIRQD#=0x0B (NIC)
+        env.pci_cfg_wr8(0, 1, 0, 0x60, 0x0Au);
+        env.pci_cfg_wr8(0, 1, 0, 0x61, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x62, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x63, 0x0Bu);
+
+        env.dut.pirq_n = 0xEu; // pirq_n[0]=0 -> PIRQA# -> IRQ10 (0x72)
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t sea_vga_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+
+        env.dut.pirq_n = 0x7u; // pirq_n[3]=0 -> PIRQD# -> IRQ11 (0x73)
+        for (int i = 0; i < 16 && !env.dut.sb_intr; ++i) env.tick();
+        uint8_t sea_nic_vec = env.dut.sb_intr ? env.host_inta() : 0xFFu;
+        env.dut.pirq_n = 0xFu;
+        env.io_outb(0x00A0, 0x20u);
+        env.io_outb(0x0020, 0x20u);
+        for (int i = 0; i < 8; ++i) env.tick();
+
+        env.pci_cfg_wr8(0, 1, 0, 0x60, 0x80u);
+        env.pci_cfg_wr8(0, 1, 0, 0x63, 0x80u);
+        env.io_outb(0x04D1, saved_elcr2);
+        env.io_outb(0x00A1, saved_imr_s);
+        env.io_outb(0x0021, saved_imr_m);
+
+        env.check(award_nic_vec == 0x73u && award_nic_clr &&
+                  award_vga_vec == 0x72u && award_vga_clr &&
+                  sea_vga_vec == 0x72u && sea_nic_vec == 0x73u,
+                  "T15d: Award TX97-X tx97_pirq_swizzle (PIRQC#/D#) & SeaBIOS (PIRQA#/D#) route VGA/NIC IRQs cleanly");
+    }
+
+#if defined(DOS_ULTIMATE) && DOS_ULTIMATE
+    // =========================================================================
+    // TEST 16: DOS_ULTIMATE=1 Zero-Latency NIC DDR3 Mailbox Port (2'd3)
+    //   - Verify 0 added cycles on grant_host_ddr / host_rsp under same-cycle
+    //     contention with nic_ddr_req
+    //   - Verify concurrent Host DRAM + PIIX4 ATA BM-DMA + NIC DDR3 traffic
+    //   - Verify safe drain of in-flight 2'd3 read across NIC soft-reset drop
+    // =========================================================================
+    std::printf("[T16] DOS_ULTIMATE=1 NIC DDR3 mailbox port (0 added host cycles + soft-reset drain)\n");
+    static constexpr uint32_t ENET_BASE = 0x03FE0000u;
+
+    // 16a) Baseline host DRAM read latency with nic_ddr_req idle
+    env.ddr_poke64(DDR3_DRAM_BASE + 0x2000u, 0xCAFEBABE11223344ULL);
+    env.ddr_poke64(ENET_BASE + 0x10u,        0x3130485445435050ULL);
+    env.host_idle();
+    env.dut.nic_ddr_valid = 0;
+    while (!env.dut.h_ready) env.tick();
+
+    uint64_t t0_base = env.cycle;
+    env.dut.h_valid = 1;
+    env.dut.h_is_io = 0;
+    env.dut.h_we    = 0;
+    env.dut.h_addr  = 0x002000u * 8u;
+    env.dut.h_be    = 0xFFu;
+    env.tick();
+    env.host_idle();
+    while (!env.dut.h_rvalid) env.tick();
+    uint64_t lat_base = env.cycle - t0_base;
+    uint64_t h_rd0    = env.dut.h_rdata;
+    env.tick();
+
+    // 16b) Exact same-cycle contention: assert host DRAM read AND nic_ddr_req read together
+    while (!env.dut.h_ready) env.tick();
+    uint64_t t0_cont = env.cycle;
+    env.dut.h_valid          = 1;
+    env.dut.h_is_io          = 0;
+    env.dut.h_we             = 0;
+    env.dut.h_addr           = 0x002000u * 8u;
+    env.dut.h_be             = 0xFFu;
+    env.dut.nic_ddr_valid    = 1;
+    env.dut.nic_ddr_we       = 0;
+    env.dut.nic_ddr_addr     = ENET_BASE + 0x10u;
+    env.dut.nic_ddr_be       = 0xFFu;
+    env.tick(); // Host latches into H_DRAM_REQ; NIC wins idle cycle or waits behind H_DRAM_REQ
+    env.host_idle();
+
+    // Drive a second back-to-back NIC request across H_DRAM_REQ so NIC contends directly with H_DRAM_REQ
+    bool nic_acc1 = (env.dut.nic_ddr_ready != 0);
+    if (nic_acc1) {
+        env.dut.nic_ddr_addr = ENET_BASE + 0x11u;
+        env.ddr_poke64(ENET_BASE + 0x11u, 0xA5A55A5AF00DFACEULL);
+    }
+    bool     saw_nic_rv = false;
+    uint64_t nic_rd_val = 0;
+    uint64_t lat_cont   = 0;
+    uint64_t h_rd1      = 0;
+    for (int g = 0; g < 32; ++g) {
+        env.dut.eval();
+        bool rdy = (env.dut.nic_ddr_valid != 0) && (env.dut.nic_ddr_ready != 0);
+        if (env.dut.nic_ddr_rvalid) {
+            saw_nic_rv = true;
+            nic_rd_val = env.dut.nic_ddr_rdata;
+        }
+        if (lat_cont == 0 && env.dut.h_rvalid) {
+            lat_cont = env.cycle - t0_cont;
+            h_rd1    = env.dut.h_rdata;
+        }
+        if (lat_cont != 0 && saw_nic_rv && !env.dut.nic_ddr_valid) break;
+        env.tick();
+        if (rdy) env.dut.nic_ddr_valid = 0;
+    }
+    env.tick();
+
+    // Also measure direct H_DRAM_REQ vs nic_ddr_req contention on the exact grant cycle:
+    // Start host read on T -> T+1 (H_MEM_DEC) -> T+2 (H_DRAM_REQ), assert nic_ddr_req on T+2!
+    while (!env.dut.h_ready) env.tick();
+    uint64_t t0_exact = env.cycle;
+    env.dut.h_valid = 1;
+    env.dut.h_is_io = 0;
+    env.dut.h_we    = 0;
+    env.dut.h_addr  = 0x002000u * 8u;
+    env.dut.h_be    = 0xFFu;
+    env.tick(); // H_IDLE -> H_MEM_DEC
+    env.host_idle();
+    env.tick(); // H_MEM_DEC -> H_DRAM_REQ
+    env.dut.nic_ddr_valid    = 1;
+    env.dut.nic_ddr_we       = 0;
+    env.dut.nic_ddr_addr     = ENET_BASE + 0x10u;
+    env.dut.nic_ddr_be       = 0xFFu;
+    env.dut.eval();
+    bool nic_blocked_by_host = (env.dut.nic_ddr_ready == 0);
+    uint64_t lat_exact = 0;
+    bool     nic_done_after = false;
+    uint64_t nic_after_val  = 0;
+    for (int g = 0; g < 32; ++g) {
+        env.dut.eval();
+        bool rdy = (env.dut.nic_ddr_valid != 0) && (env.dut.nic_ddr_ready != 0);
+        if (lat_exact == 0 && env.dut.h_rvalid) lat_exact = env.cycle - t0_exact;
+        if (env.dut.nic_ddr_rvalid) { nic_done_after = true; nic_after_val = env.dut.nic_ddr_rdata; }
+        if (lat_exact != 0 && nic_done_after && !env.dut.nic_ddr_valid) break;
+        env.tick();
+        if (rdy) env.dut.nic_ddr_valid = 0;
+    }
+    env.tick();
+    env.check(h_rd0 == 0xCAFEBABE11223344ULL && h_rd1 == h_rd0 &&
+              nic_blocked_by_host && lat_exact == lat_base &&
+              nic_done_after && nic_after_val == 0x3130485445435050ULL,
+              "T16a: Exact H_DRAM_REQ vs nic_ddr_req contention adds 0 cycles to host_rsp & serves NIC read cleanly");
+
+    // 16c) Concurrent Host DRAM R/W + PIIX4 ATA BM-DMA + 64 NIC DDR3 mailbox R/W beats
+    // Re-enable PIIX4 Fn1 BAR4 (0xF000) + HDD0 mount after T14b warm reset
+    env.dut.ide_img_size_0  = env.hdd0.size();
+    env.dut.ide_img_mounted = 1u;
+    env.tick();
+    env.dut.ide_img_mounted = 0u;
+    env.tick();
+    env.pci_cfg_wr32(0, 1, 1, 0x20, 0x0000F001u);
+    env.pci_cfg_wr8(0, 1, 1, 0x04, 0x05u);
+
+    const uint32_t prdt16 = 0x00120000u;
+    env.dram_poke32(prdt16 + 0, 0x00240000u);
+    env.dram_poke32(prdt16 + 4, 0x80000000u | 512u);
+    env.io_outb(0xF000, 0x00u);
+    env.io_outb(0xF002, 0x06u);
+    env.io_outl(0xF004, prdt16);
+    env.io_outb(0x01F2, 1u);
+    env.io_outb(0x01F3, 7u);
+    env.io_outb(0x01F4, 0u);
+    env.io_outb(0x01F5, 0u);
+    env.io_outb(0x01F6, 0xE0u);
+    env.io_outb(0x01F7, 0xC8u); // ATA READ DMA LBA 7
+    env.io_outb(0xF000, 0x09u);
+
+    bool nic_stress_ok = true;
+    for (uint32_t k = 0; k < 32; ++k) {
+        uint64_t pat = 0x3130485400000000ULL ^ (uint64_t(k) * 0x0102030405060709ULL);
+        // NIC write beat
+        env.dut.nic_ddr_valid    = 1;
+        env.dut.nic_ddr_we       = 1;
+        env.dut.nic_ddr_addr     = ENET_BASE + 0x40u + k;
+        env.dut.nic_ddr_wdata    = pat;
+        env.dut.nic_ddr_be       = 0xFFu;
+        int wg = 0;
+        while (wg++ < 200) {
+            env.dut.eval();
+            bool rdy = (env.dut.nic_ddr_ready != 0);
+            env.tick();
+            if (rdy) break;
+        }
+        env.dut.nic_ddr_valid = 0;
+        env.dut.nic_ddr_we    = 0;
+
+        // Concurrent host DRAM write + read
+        env.mem_write32(0x00340000u + k * 4u, 0xA0000000u ^ k);
+        if (env.mem_read32(0x00340000u + k * 4u) != (0xA0000000u ^ k)) nic_stress_ok = false;
+
+        // NIC readback beat
+        env.dut.nic_ddr_valid    = 1;
+        env.dut.nic_ddr_we       = 0;
+        env.dut.nic_ddr_addr     = ENET_BASE + 0x40u + k;
+        env.dut.nic_ddr_be       = 0xFFu;
+        bool got_rv = false;
+        uint64_t got_q = 0;
+        int rg = 0;
+        while (!got_rv && rg++ < 200) {
+            env.dut.eval();
+            bool rdy = (env.dut.nic_ddr_ready != 0);
+            env.tick();
+            if (rdy) env.dut.nic_ddr_valid = 0;
+            if (env.dut.nic_ddr_rvalid) { got_rv = true; got_q = env.dut.nic_ddr_rdata; }
+        }
+        env.dut.nic_ddr_valid = 0;
+        if (!got_rv || got_q != pat) nic_stress_ok = false;
+    }
+    int bmg = 0;
+    while (((env.io_inb(0xF002) & 0x05u) != 0x04u) && bmg++ < 20000) env.tick();
+    env.io_outb(0xF000, 0x00u);
+    for (int i = 0; i < 512; ++i) {
+        if (env.dram_peek8(0x00240000u + uint32_t(i)) != env.hdd0[7 * 512 + i]) nic_stress_ok = false;
+    }
+    env.check(nic_stress_ok, "T16b: Concurrent Host DRAM + PIIX4 ATA BM-DMA + 64 NIC DDR3 beats 100% coherent");
+
+    // 16d) Mid-read NIC soft-reset drop safety: issue NIC read with multi-cycle DDR latency, drop valid immediately
+    env.ddr_poke64(ENET_BASE + 0x99u, 0xDEAD10EC8029CAFEULL);
+    env.dut.nic_ddr_valid    = 1;
+    env.dut.nic_ddr_we       = 0;
+    env.dut.nic_ddr_addr     = ENET_BASE + 0x99u;
+    env.dut.nic_ddr_be       = 0xFFu;
+    while (true) {
+        env.dut.eval();
+        bool rdy = (env.dut.nic_ddr_ready != 0);
+        env.tick();
+        if (rdy) break;
+    }
+    env.ddr_rd_delay      = 5; // Hold in-flight 2'd3 read open for 5 cycles
+    env.dut.nic_ddr_valid = 0; // Simulate u_rtl8029 soft reset dropping request mid-flight
+    bool leaked_to_host   = false;
+    for (int i = 0; i < 10; ++i) {
+        if (env.dut.h_rvalid) leaked_to_host = true;
+        env.tick();
+    }
+    env.check(!leaked_to_host && env.mem_read64(0x002000u * 8u) == 0xCAFEBABE11223344ULL,
+              "T16c: In-flight 2'd3 NIC read drains safely across NIC soft reset without leaking to host_rsp");
+#endif
+
+    // =========================================================================
+    // TEST 17: Multi-Track Mixed-Mode ATAPI TOC, Sub-Channel Q & Red Book CD-DA
+    // =========================================================================
+    std::printf("[T17] Multi-Track Mixed-Mode ATAPI TOC, Sub-Channel Q & Red Book CD-DA\n");
+    {
+        auto put_toc_entry = [&](int idx, uint8_t ctl, uint8_t trk, uint32_t lba) {
+            uint8_t* e = &env.toc2[8 + idx * 8];
+            uint32_t a = lba + 150u;
+            e[0] = ctl;
+            e[1] = trk;
+            e[2] = static_cast<uint8_t>(a / 4500u);
+            e[3] = static_cast<uint8_t>((a / 75u) % 60u);
+            e[4] = static_cast<uint8_t>(a % 75u);
+            e[5] = static_cast<uint8_t>((lba >> 16) & 0xFFu);
+            e[6] = static_cast<uint8_t>((lba >> 8) & 0xFFu);
+            e[7] = static_cast<uint8_t>(lba & 0xFFu);
+        };
+
+        // 3-track mixed-mode disc:
+        //   Track 1 (Data  0x14): LBA 0   (00:02:00)
+        //   Track 2 (Audio 0x10): LBA 300 (00:06:00)
+        //   Track 3 (Audio 0x10): LBA 450 (00:08:00), Lead-out 0xAA: LBA 452 (00:08:02)
+        env.toc2.assign(1024, 0);
+        env.toc2[0] = 1; // First track = 1
+        env.toc2[1] = 3; // Last track  = 3
+        env.toc2[2] = 4; // Descriptor count incl. lead-out
+        env.toc2[3] = 1; // Valid = 1
+        put_toc_entry(0, 0x14, 0x01, 0u);
+        put_toc_entry(1, 0x10, 0x02, 300u);
+        put_toc_entry(2, 0x10, 0x03, 450u);
+        put_toc_entry(3, 0x10, 0xAA, 452u);
+
+        // Populate deterministic Red Book PCM sectors at LBA 300..451 (152 sectors x 588 stereo samples)
+        env.cdda2_base_lba = 300u;
+        env.cdda2.resize(152u * 2352u);
+        for (uint32_t f = 0; f < 152u; ++f) {
+            for (uint32_t s = 0; s < 588u; ++s) {
+                int16_t sl = static_cast<int16_t>(0x1000 + int((f * 17u + s) & 0x0FFFu));
+                int16_t sr = static_cast<int16_t>(-0x1000 - int((f * 29u + s) & 0x0FFFu));
+                size_t off = size_t(f) * 2352u + size_t(s) * 4u;
+                env.cdda2[off + 0] = static_cast<uint8_t>(uint16_t(sl) & 0xFFu);
+                env.cdda2[off + 1] = static_cast<uint8_t>(uint16_t(sl) >> 8);
+                env.cdda2[off + 2] = static_cast<uint8_t>(uint16_t(sr) & 0xFFu);
+                env.cdda2[off + 3] = static_cast<uint8_t>(uint16_t(sr) >> 8);
+            }
+        }
+
+        // Mount Slot 4 (ide_blk[2]) and IMMEDIATELY issue READ TOC (AllocLen=4 header probe)
+        // to stress concurrent TOC auto-load (0xC0000000..0xC0000001) + waiting ATAPI CDB!
+        env.dut.ide_img_size_2  = 452ULL * 2048ULL;
+        env.dut.ide_img_mounted = (1u << 2);
+        env.tick();
+        env.dut.ide_img_mounted = 0u;
+        env.tick();
+
+        auto run_cdb_pio = [&](const uint8_t cdb[12], std::vector<uint8_t>& out, bool* err_out = nullptr) {
+            out.clear();
+            env.io_outb(0x0171, 0x00);
+            env.io_outb(0x0174, 0x00); env.io_outb(0x0175, 0x08);
+            env.io_outb(0x0176, 0xA0);
+            env.io_outb(0x0177, 0xA0);
+            int g = 0;
+            while ((env.io_inb(0x0177) & 0x88u) != 0x08u && g++ < 2000) env.tick();
+            for (int i = 0; i < 6; ++i) {
+                uint16_t w = uint16_t(cdb[i * 2]) | (uint16_t(cdb[i * 2 + 1]) << 8);
+                env.io_outw(0x0170, w);
+            }
+            g = 0;
+            while ((env.io_inb(0x0177) & 0x80u) != 0u && g++ < 4000) env.tick();
+            uint8_t st = env.io_inb(0x0177);
+            if (err_out) *err_out = ((st & 0x01u) != 0u);
+            if (st & 0x08u) {
+                uint16_t bc = uint16_t(env.io_inb(0x0174)) | (uint16_t(env.io_inb(0x0175)) << 8);
+                int words = (bc + 1) / 2;
+                for (int i = 0; i < words; ++i) {
+                    uint16_t w = env.io_inw(0x0170);
+                    out.push_back(static_cast<uint8_t>(w & 0xFFu));
+                    out.push_back(static_cast<uint8_t>(w >> 8));
+                }
+                g = 0;
+                while ((env.io_inb(0x0177) & 0x88u) != 0u && g++ < 500) env.tick();
+            }
+        };
+
+        // 17a) First-command MODE SENSE (10) Page 0x2A probe (dyn_alloc_w_q == 0 at boot!) +
+        //      READ TOC Format 00b, AllocLen = 4 header probe immediately after mount
+        std::vector<uint8_t> buf;
+        bool err = false;
+        uint8_t cdb_boot_ms2a[12] = {0x5A, 0, 0x2A, 0,0,0,0, 0x00, 28, 0,0,0};
+        run_cdb_pio(cdb_boot_ms2a, buf, &err);
+        env.check(!err && buf.size() == 24u && (buf[8] & 0x3Fu) == 0x2Au && (buf[12] & 0x01u) == 0x01u,
+                  "T17a0: Boot-time MODE SENSE (10) Page 0x2A prior to READ TOC returns full 24B capabilities");
+        uint8_t cdb_ms6_0e[12] = {0x1A, 0, 0x0E, 0, 20, 0,0,0,0,0,0,0};
+        run_cdb_pio(cdb_ms6_0e, buf, &err);
+        env.check(!err && buf.size() == 20u && buf[0] == 0x13u && buf[4] == 0x0Eu && buf[5] == 0x0Eu &&
+                  buf[12] == 0x01u && buf[13] == 0xFFu && buf[14] == 0x02u && buf[15] == 0xFFu,
+                  "T17a0: MODE SENSE (6) Page 0x0E returns exact 20B Audio Control Page");
+
+        uint8_t cdb_toc_hdr[12] = {0x43, 0x02, 0x00, 0,0,0, 0x00, 0x00, 0x04, 0,0,0};
+        run_cdb_pio(cdb_toc_hdr, buf, &err);
+        env.check(!err && buf.size() == 4u &&
+                  buf[0] == 0x00u && buf[1] == 34u && buf[2] == 1u && buf[3] == 3u,
+                  "T17a: READ TOC AllocLen=4 header probe returns Len=34, First=1, Last=3 after live TOC auto-load");
+
+        // 17b) READ TOC Format 00b MSF from StartTrack=2 (Tracks 2, 3, 0xAA = 4+24 = 28 bytes)
+        uint8_t cdb_toc_msf[12] = {0x43, 0x02, 0x00, 0,0,0, 0x02, 0x00, 64, 0,0,0};
+        run_cdb_pio(cdb_toc_msf, buf, &err);
+        env.check(!err && buf.size() == 28u &&
+                  buf[0] == 0x00u && buf[1] == 26u && buf[2] == 1u && buf[3] == 3u &&
+                  buf[5] == 0x10u && buf[6] == 0x02u && buf[9]  == 0u && buf[10] == 6u && buf[11] == 0u &&
+                  buf[13]== 0x10u && buf[14]== 0x03u && buf[17] == 0u && buf[18] == 8u && buf[19] == 0u &&
+                  buf[21]== 0x10u && buf[22]== 0xAAu && buf[25] == 0u && buf[26] == 8u && buf[27] == 2u,
+                  "T17b: READ TOC MSF StartTrack=2 returns exact Audio CTL=0x10 & MSF for Tracks 2, 3, and 0xAA");
+
+        // 17c) READ TOC Format 00b LBA from StartTrack=1 (Tracks 1, 2, 3, 0xAA = 36 bytes) + Format 01b Multi-session
+        uint8_t cdb_toc_lba[12] = {0x43, 0x00, 0x00, 0,0,0, 0x01, 0x00, 64, 0,0,0};
+        run_cdb_pio(cdb_toc_lba, buf, &err);
+        auto rd_be32 = [&](const std::vector<uint8_t>& v, size_t o) -> uint32_t {
+            return (uint32_t(v[o]) << 24) | (uint32_t(v[o + 1]) << 16) |
+                   (uint32_t(v[o + 2]) << 8) | uint32_t(v[o + 3]);
+        };
+        env.check(!err && buf.size() == 36u &&
+                  buf[5] == 0x14u && buf[6] == 1u && rd_be32(buf, 8)  == 0u &&
+                  buf[13]== 0x10u && buf[14]== 2u && rd_be32(buf, 16) == 300u &&
+                  buf[21]== 0x10u && buf[22]== 3u && rd_be32(buf, 24) == 450u &&
+                  buf[29]== 0x10u && buf[30]== 0xAAu && rd_be32(buf, 32) == 452u,
+                  "T17c: READ TOC LBA returns Data CTL=0x14 Track 1 & Audio CTL=0x10 Tracks 2..3 + Lead-out");
+
+        uint8_t cdb_toc_ses[12] = {0x43, 0x02, 0x01, 0,0,0, 0x00, 0x00, 12, 0x40, 0,0};
+        run_cdb_pio(cdb_toc_ses, buf, &err);
+        env.check(!err && buf.size() == 12u && buf[1] == 10u && buf[2] == 1u && buf[3] == 1u &&
+                  buf[6] == 1u && buf[10] == 2u && buf[11] == 0u,
+                  "T17c: READ TOC Format 01b Multi-session returns Session 1..1 Track 1 at 00:02:00");
+
+        // Invalid StartTrack = 9 -> SK=5 / ASC=0x24
+        uint8_t cdb_toc_bad[12] = {0x43, 0x02, 0x00, 0,0,0, 0x09, 0x00, 20, 0,0,0};
+        run_cdb_pio(cdb_toc_bad, buf, &err);
+        uint8_t cdb_sense[12] = {0x03, 0,0,0, 18, 0,0,0,0,0,0,0};
+        std::vector<uint8_t> sbuf;
+        bool serr = false;
+        run_cdb_pio(cdb_sense, sbuf, &serr);
+        env.check(err && !serr && sbuf.size() >= 14u && (sbuf[2] & 0x0Fu) == 5u && sbuf[12] == 0x24u,
+                  "T17c: READ TOC out-of-range StartTrack=9 reports ILLEGAL REQUEST (SK=5, ASC=0x24)");
+
+        // 17d) MODE SENSE (10) Page 0x2A (AudioPlay=1) & Page 0x0E + MODE SELECT (10) volume update
+        uint8_t cdb_ms2a[12] = {0x5A, 0, 0x2A, 0,0,0,0, 0x00, 28, 0,0,0};
+        run_cdb_pio(cdb_ms2a, buf, &err);
+        env.check(!err && buf.size() >= 16u && (buf[8] & 0x3Fu) == 0x2Au && (buf[12] & 0x01u) == 0x01u,
+                  "T17d: MODE SENSE (10) Page 0x2A advertises AudioPlay=1 for SFF-8020i CD-DA drivers");
+
+        uint8_t cdb_ms0e_cur[12] = {0x5A, 0, 0x0E, 0,0,0,0, 0x00, 24, 0,0,0};
+        uint8_t cdb_ms0e_chg[12] = {0x5A, 0, 0x4E, 0,0,0,0, 0x00, 24, 0,0,0};
+        std::vector<uint8_t> chg_buf;
+        run_cdb_pio(cdb_ms0e_cur, buf, &err);
+        run_cdb_pio(cdb_ms0e_chg, chg_buf, &serr);
+        env.check(!err && !serr && buf.size() == 24u && chg_buf.size() == 24u &&
+                  buf[8] == 0x0Eu && buf[9] == 0x0Eu &&
+                  buf[16] == 0x01u && buf[17] == 0xFFu && buf[18] == 0x02u && buf[19] == 0xFFu &&
+                  chg_buf[16] == 0x0Fu && chg_buf[17] == 0xFFu && chg_buf[18] == 0x0Fu && chg_buf[19] == 0xFFu,
+                  "T17d: MODE SENSE (10) Page 0x0E returns default 0xFF stereo & PC=01b changeable mask");
+
+        // MODE SELECT (10) (0x55): 8-byte header + 16-byte Page 0x0E setting Vol0=0x80, Vol1=0x40
+        uint8_t msel_payload[24] = {
+            0x00, 0x16, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0E, 0x0E, 0x04, 0x00, 0x00, 0x00, 0x00, 0x4B,
+            0x01, 0x80, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00
+        };
+        uint8_t cdb_msel10[12] = {0x55, 0x10, 0,0,0,0,0, 0x00, 24, 0,0,0};
+        env.io_outb(0x0171, 0x00);
+        env.io_outb(0x0174, 0x00); env.io_outb(0x0175, 0x08);
+        env.io_outb(0x0176, 0xA0);
+        env.io_outb(0x0177, 0xA0);
+        guard = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+        for (int i = 0; i < 6; ++i) {
+            env.io_outw(0x0170, uint16_t(cdb_msel10[i * 2]) | (uint16_t(cdb_msel10[i * 2 + 1]) << 8));
+        }
+        guard = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && guard++ < 1000) env.tick();
+        for (int i = 0; i < 12; ++i) {
+            env.io_outw(0x0170, uint16_t(msel_payload[i * 2]) | (uint16_t(msel_payload[i * 2 + 1]) << 8));
+        }
+        guard = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0u && guard++ < 1000) env.tick();
+        run_cdb_pio(cdb_ms0e_cur, buf, &err);
+        env.check(!err && env.dut.cdda_vol_l == 0x80u && env.dut.cdda_vol_r == 0x40u &&
+                  buf[17] == 0x80u && buf[19] == 0x40u,
+                  "T17d: MODE SELECT (10) Page 0x0E updates live CD-DA volume (0x80 / 0x40) & readback");
+
+        // 17e) READ SUB-CHANNEL idle (0x15), PLAY AUDIO MSF (0x47), PAUSE/RESUME (0x4B),
+        //      588-sample frame exactness, and 0x11 -> 0x12 -> 0x11 -> 0x13 -> 0x15 lifecycle
+        uint8_t cdb_subq[12] = {0x42, 0x02, 0x40, 0x01, 0,0, 0, 0x00, 16, 0,0,0};
+        run_cdb_pio(cdb_subq, buf, &err);
+        env.check(!err && buf.size() == 16u && buf[1] == 0x15u,
+                  "T17e: READ SUB-CHANNEL reports 0x15 (Idle) prior to audio playback");
+
+        env.cdda_pushed.clear();
+        env.dut.cdda_need_data  = 1;
+        env.dut.cdda_fifo_empty = 0; // Simulate audio FIFO holding samples during playback
+
+        // Play 1 sector of Track 2: MSF 00:06:00 (LBA 300) -> 00:06:01 (LBA 301) = 588 stereo samples
+        uint8_t cdb_play_msf[12] = {0x47, 0, 0, 0, 6, 0, 0, 6, 1, 0,0,0};
+        run_cdb_pio(cdb_play_msf, buf, &err);
+        env.check(!err && env.dut.cdda_playing == 1u, "T17e: PLAY AUDIO MSF enters active CDDA_PLAY state");
+
+        // Pause before FIFO drains, verify Sub-Channel Q reports 0x12 (Paused), Track 2, CTL 0x10
+        uint8_t cdb_pause[12]  = {0x4B, 0,0,0,0,0,0,0, 0x00, 0,0,0};
+        uint8_t cdb_resume[12] = {0x4B, 0,0,0,0,0,0,0, 0x01, 0,0,0};
+        run_cdb_pio(cdb_pause, buf, &err);
+        run_cdb_pio(cdb_subq, buf, &serr);
+        bool pause_ok = !err && !serr && env.dut.cdda_playing == 0u &&
+                        buf[1] == 0x12u && buf[5] == 0x10u && buf[6] == 0x02u && buf[7] == 0x01u;
+
+        // Resume, let all 5 sub-blocks (588 samples) stream in, verify 0x11 while FIFO non-empty
+        run_cdb_pio(cdb_resume, buf, &err);
+        guard = 0;
+        while (env.cdda_pushed.size() < 588u && guard++ < 10000) env.tick();
+        for (int i = 0; i < 64; ++i) env.tick(); // Confirm zero extra samples beyond 588
+        run_cdb_pio(cdb_subq, buf, &serr);
+        bool play_subq_ok = !err && !serr && env.dut.cdda_playing == 1u &&
+                            buf[1] == 0x11u && buf[6] == 0x02u &&
+                            buf[9] == 0u && buf[10] == 6u && buf[11] == 1u &&
+                            buf[13] == 0u && buf[14] == 0u && buf[15] == 1u;
+
+        bool pcm_exact = (env.cdda_pushed.size() == 588u);
+        for (uint32_t s = 0; pcm_exact && s < 588u; ++s) {
+            int16_t exp_l = static_cast<int16_t>(0x1000 + int(s & 0x0FFFu));
+            int16_t exp_r = static_cast<int16_t>(-0x1000 - int(s & 0x0FFFu));
+            if (env.cdda_pushed[s].first != exp_l || env.cdda_pushed[s].second != exp_r) pcm_exact = false;
+        }
+        env.check(pause_ok && play_subq_ok && pcm_exact,
+                  "T17e: PLAY AUDIO MSF + PAUSE/RESUME + SubQ (0x12/0x11, Track 2, MSF 00:06:01) & exact 588 stereo samples");
+
+        // Now mark audio FIFO drained -> CDDA_DONE: first SubQ reports 0x13, second reports 0x15!
+        env.dut.cdda_fifo_empty = 1;
+        for (int i = 0; i < 16; ++i) env.tick();
+        std::vector<uint8_t> subq_done1, subq_done2;
+        run_cdb_pio(cdb_subq, subq_done1, &err);
+        run_cdb_pio(cdb_subq, subq_done2, &serr);
+        env.check(!err && !serr && env.dut.cdda_playing == 0u &&
+                  subq_done1[1] == 0x13u && subq_done2[1] == 0x15u,
+                  "T17e: Natural end-of-play transitions Sub-Channel Q 0x11 -> 0x13 (once) -> 0x15");
+
+        // 17f) PLAY AUDIO TRACK/INDEX (0x48) on Track 3 (LBA 450..452 = 2 sectors = 1176 samples) + STOP (0x4E)
+        env.cdda_pushed.clear();
+        env.dut.cdda_fifo_empty = 0;
+        uint8_t cdb_play_trk[12] = {0x48, 0,0,0, 0x03, 0x01, 0, 0x03, 0x01, 0,0,0};
+        run_cdb_pio(cdb_play_trk, buf, &err);
+        guard = 0;
+        while (env.cdda_pushed.size() < 1176u && guard++ < 20000) env.tick();
+        for (int i = 0; i < 64; ++i) env.tick();
+        int16_t t3_s0_l = static_cast<int16_t>(0x1000 + int((150u * 17u + 0u) & 0x0FFFu));
+        int16_t t3_s0_r = static_cast<int16_t>(-0x1000 - int((150u * 29u + 0u) & 0x0FFFu));
+        uint8_t cdb_stop[12] = {0x4E, 0,0,0,0,0,0,0,0,0,0,0};
+        run_cdb_pio(cdb_stop, buf, &serr);
+        env.check(!err && !serr && env.cdda_pushed.size() == 1176u &&
+                  env.cdda_pushed[0].first == t3_s0_l && env.cdda_pushed[0].second == t3_s0_r &&
+                  env.dut.cdda_playing == 0u,
+                  "T17f: PLAY AUDIO TRACK/INDEX Track 3 streams exact 1176 stereo samples & STOP halts cleanly");
+
+        // 17g) PLAY AUDIO (10) (0x45) LBA 300 len=1 + len=0 no-op + PLAY AUDIO MSF (0x47) start=FF:FF:FF -> 00:06:02
+        env.cdda_pushed.clear();
+        uint8_t cdb_play10[12] = {0x45, 0, 0x00, 0x00, 0x01, 0x2C, 0, 0x00, 0x01, 0,0,0};
+        uint8_t cdb_play10_nop[12] = {0x45, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0x00, 0x00, 0,0,0};
+        run_cdb_pio(cdb_play10, buf, &err);
+        run_cdb_pio(cdb_play10_nop, buf, &serr);
+        guard = 0;
+        while (env.cdda_pushed.size() < 588u && guard++ < 10000) env.tick();
+        bool play10_ok = !err && !serr && env.dut.cdda_playing == 1u && env.cdda_pushed.size() == 588u;
+        uint8_t cdb_play_cur_msf[12] = {0x47, 0, 0, 0xFF, 0xFF, 0xFF, 0, 6, 2, 0,0,0};
+        bool merr = false;
+        run_cdb_pio(cdb_play_cur_msf, buf, &merr);
+        guard = 0;
+        while (env.cdda_pushed.size() < 1176u && guard++ < 10000) env.tick();
+        int16_t s301_l = static_cast<int16_t>(0x1000 + int((1u * 17u + 0u) & 0x0FFFu));
+        int16_t s301_r = static_cast<int16_t>(-0x1000 - int((1u * 29u + 0u) & 0x0FFFu));
+        run_cdb_pio(cdb_stop, buf, &serr);
+        env.check(play10_ok && !merr && !serr && env.cdda_pushed.size() == 1176u &&
+                  env.cdda_pushed[588].first == s301_l && env.cdda_pushed[588].second == s301_r,
+                  "T17g: PLAY AUDIO (10) (len=1 & len=0 no-op) + PLAY AUDIO MSF start=FF:FF:FF continue seamlessly");
+    }
 
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",
                 env.pass_cnt, env.fail_cnt, (unsigned long long)env.cycle);

@@ -196,6 +196,7 @@ module ymf262_opl3 #(
     // Global OPL3 registers & timers
     logic [7:0]  idx_bank0_q, idx_bank1_q;
     logic        sel_bank1_q;
+    logic        wse_q;          // Bank 0 reg 0x01 bit 5
     logic        opl3_new_q;     // Bank 1 reg 0x05 bit 0
     logic [5:0]  conn4_q;        // Bank 1 reg 0x04 bits [5:0]
     logic [7:0]  reg_bd_q;       // Bank 0 reg 0xBD (AM/VIB depth, rhythm, perc keys)
@@ -215,7 +216,11 @@ module ymf262_opl3 #(
     logic        tick_49k7;
     logic        tick_pend_q;
     logic [13:0] eg_cnt_q;
-    logic [22:0] lfsr_q;         // 23-bit YMF262 rhythm noise LFSR
+    logic [7:0]  trem_pos_q;     // 0..209 stepped every 64 frames -> 3.70 Hz symmetric triangle
+    logic [4:0]  trem_val_q;     // 0..26 attenuation steps
+    logic [22:0] lfsr_q;         // 23-bit YMF262 rhythm noise LFSR (clocked per operator slot)
+    logic [9:0]  rm_hh_ph_q;     // Op 13 (Hi-Hat) 10-bit phase
+    logic [9:0]  rm_tc_ph_q;     // Op 17 (Top Cymbal) 10-bit phase
 
     // 16-entry host register write M10K FIFO (prevents drops during active 36-op pass)
     logic        hw_push_c, hw_pop_c;
@@ -357,9 +362,9 @@ module ymf262_opl3 #(
         hw_push_c     = 1'b0;
         hw_push_val_c = 17'd0;
         if (!rst_aud && reg_wr && port_off[0]) begin
-            automatic logic       b = (port_off == 2'd3) ? 1'b1 : sel_bank1_q;
+            automatic logic       b = (port_off == 2'd3) ? (opl3_new_q || (idx_bank1_q == 8'h05)) : sel_bank1_q;
             automatic logic [7:0] r = b ? idx_bank1_q : idx_bank0_q;
-            if (!((!b && ((r == 8'h02) || (r == 8'h03) || (r == 8'h04) || (r == 8'h08) || (r == 8'hBD))) ||
+            if (!((!b && ((r == 8'h01) || (r == 8'h02) || (r == 8'h03) || (r == 8'h04) || (r == 8'h08) || (r == 8'hBD))) ||
                   ( b && ((r == 8'h04) || (r == 8'h05)))) && (hw_cnt_q < 5'd16)) begin
                 hw_push_c     = 1'b1;
                 hw_push_val_c = {b, r, reg_wdata};
@@ -419,8 +424,13 @@ module ymf262_opl3 #(
                              {w_ch_q[9:8], w_ch_q[7:0]};
     wire [2:0]  opl_blk_w  = (cur_is_4op_q && cur_pos4_q[1]) ?
                              ch_a_cache_q[12:10] : w_ch_q[12:10];
+    wire [2:0]  vib_raw_w  = (eg_cnt_q[11:10] == 2'b00) ? 3'd0 :
+                             ((opl_fnum_w[9:7] >> eg_cnt_q[10]) >> (!reg_bd_q[6]));
+    wire [10:0] opl_fnum_vib_w = !w_op0_q[6] ? {1'b0, opl_fnum_w} :
+                                 (eg_cnt_q[12] ? ({1'b0, opl_fnum_w} - {8'd0, vib_raw_w})
+                                               : ({1'b0, opl_fnum_w} + {8'd0, vib_raw_w}));
     wire [11:0] opl_m2sh_w = {7'd0, mult_x2(w_op0_q[3:0])} << opl_blk_w;
-    (* multstyle = "dsp" *) wire [21:0] opl_fmul_w = opl_fnum_w * opl_m2sh_w;
+    (* multstyle = "dsp" *) wire [22:0] opl_fmul_w = opl_fnum_vib_w * opl_m2sh_w;
 
     logic [12:0] exp_inv_pow2;
     always_comb begin
@@ -494,9 +504,12 @@ module ymf262_opl3 #(
                     end else if (hw_is_ch) begin
                         ch_we    = 1'b1;
                         ch_waddr = hw_ch_idx;
-                        if (hw_reg_cur >= 8'hC0)      ch_wdata = {8'd0, hw_data_cur, ch_rdata_q[15:0]};
-                        else if (hw_reg_cur >= 8'hB0) ch_wdata = {ch_rdata_q[31:16], hw_data_cur, ch_rdata_q[7:0]};
-                        else                          ch_wdata = {ch_rdata_q[31:8], hw_data_cur};
+                        if (hw_reg_cur >= 8'hC0)
+                            ch_wdata = {8'd0, (opl3_new_q ? hw_data_cur : (hw_data_cur | 8'h30)), ch_rdata_q[15:0]};
+                        else if (hw_reg_cur >= 8'hB0)
+                            ch_wdata = {ch_rdata_q[31:16], hw_data_cur, ch_rdata_q[7:0]};
+                        else
+                            ch_wdata = {ch_rdata_q[31:8], hw_data_cur};
                     end
                 end
                 OPL_RD0: begin
@@ -507,7 +520,7 @@ module ymf262_opl3 #(
                 OPL_RD2: op_raddr = {cur_op_q, 2'd2};
                 OPL_RD3: op_raddr = {cur_op_q, 2'd3};
                 OPL_SIN_REQ: begin
-                    ws = opl3_new_q ? w_op1_q[20:18] : {1'b0, w_op1_q[19:18]};
+                    ws = opl3_new_q ? w_op1_q[20:18] : (wse_q ? {1'b0, w_op1_q[19:18]} : 3'd0);
                     if ((ws == 3'd4) || (ws == 3'd5)) begin
                         qidx     = ph10_q[7] ? {~ph10_q[6:0], 1'b0} : {ph10_q[6:0], 1'b0};
                         lut_addr = {1'b0, qidx};
@@ -517,7 +530,7 @@ module ymf262_opl3 #(
                     end
                 end
                 OPL_LOGSIN: begin
-                    ws = opl3_new_q ? w_op1_q[20:18] : {1'b0, w_op1_q[19:18]};
+                    ws = opl3_new_q ? w_op1_q[20:18] : (wse_q ? {1'b0, w_op1_q[19:18]} : 3'd0);
                     if (ws == 3'd6)      wave_att = 14'd0;
                     else if (ws == 3'd7) wave_att = {2'd0, (ph10_q[9] ? ~ph10_q[8:0] : ph10_q[8:0]), 3'd0};
                     else                 wave_att = {2'd0, lut_q};
@@ -551,6 +564,7 @@ module ymf262_opl3 #(
             idx_bank0_q     <= 8'h00;
             idx_bank1_q     <= 8'h00;
             sel_bank1_q     <= 1'b0;
+            wse_q           <= 1'b0;
             opl3_new_q      <= 1'b0;
             conn4_q         <= 6'd0;
             reg_bd_q        <= 8'h00;
@@ -570,7 +584,11 @@ module ymf262_opl3 #(
             tick_acc_q      <= 20'd0;
             tick_pend_q     <= 1'b0;
             eg_cnt_q        <= 14'd0;
+            trem_pos_q      <= 8'd0;
+            trem_val_q      <= 5'd0;
             lfsr_q          <= 23'h000001;
+            rm_hh_ph_q      <= 10'd0;
+            rm_tc_ph_q      <= 10'd0;
             st_q            <= OPL_IDLE;
             hw_return_run_q <= 1'b0;
             slot_q          <= 6'd0;
@@ -626,14 +644,23 @@ module ymf262_opl3 #(
             // Host ISA register writes
             if (reg_wr) begin
                 case (port_off)
-                    2'd0: begin idx_bank0_q <= reg_wdata; sel_bank1_q <= 1'b0; end
-                    2'd2: begin idx_bank1_q <= reg_wdata; sel_bank1_q <= 1'b1; end
+                    2'd0: begin
+                        idx_bank0_q <= reg_wdata;
+                        sel_bank1_q <= 1'b0;
+                    end
+                    2'd2: begin
+                        idx_bank1_q <= reg_wdata;
+                        sel_bank1_q <= opl3_new_q || (reg_wdata == 8'h05);
+                        if (!opl3_new_q && (reg_wdata != 8'h05)) idx_bank0_q <= reg_wdata;
+                    end
                     2'd1, 2'd3: begin
                         logic b;
                         logic [7:0] r;
-                        b = (port_off == 2'd3) ? 1'b1 : sel_bank1_q;
+                        b = (port_off == 2'd3) ? (opl3_new_q || (idx_bank1_q == 8'h05)) : sel_bank1_q;
                         r = b ? idx_bank1_q : idx_bank0_q;
-                        if (!b && (r == 8'h02)) begin
+                        if (!b && (r == 8'h01)) begin
+                            wse_q <= reg_wdata[5];
+                        end else if (!b && (r == 8'h02)) begin
                             t1_reload_q <= reg_wdata;
                         end else if (!b && (r == 8'h03)) begin
                             t2_reload_q <= reg_wdata;
@@ -669,9 +696,16 @@ module ymf262_opl3 #(
                             hw_return_run_q <= 1'b0;
                             st_q            <= OPL_HW_RD;
                         end else if (tick_pend_q && en_awe) begin
+                            logic [7:0] next_tpos;
+                            logic [7:0] tri_raw;
                             tick_pend_q  <= 1'b0;
                             eg_cnt_q     <= eg_cnt_q + 14'd1;
-                            lfsr_q       <= {lfsr_q[21:0], lfsr_q[22] ^ lfsr_q[8]};
+                            if (eg_cnt_q[5:0] == 6'h3F) begin
+                                next_tpos   = (trem_pos_q == 8'd209) ? 8'd0 : (trem_pos_q + 8'd1);
+                                tri_raw     = (next_tpos < 8'd105) ? next_tpos : (8'd210 - next_tpos);
+                                trem_pos_q <= next_tpos;
+                                trem_val_q <= tri_raw[6:2];
+                            end
                             slot_q       <= 6'd0;
                             acc_l_q      <= 22'sd0;
                             acc_r_q      <= 22'sd0;
@@ -685,7 +719,10 @@ module ymf262_opl3 #(
 
                     OPL_HW_RD: st_q <= OPL_HW_WR;
                     OPL_HW_WR: begin
-                        st_q <= hw_return_run_q ? OPL_RD0 : OPL_IDLE;
+                        if (hw_cnt_q > 5'd1)
+                            st_q <= OPL_HW_RD;
+                        else
+                            st_q <= hw_return_run_q ? OPL_RD0 : OPL_IDLE;
                     end
 
                     OPL_RD0: st_q <= OPL_RD1;
@@ -707,8 +744,7 @@ module ymf262_opl3 #(
                     OPL_EG_PH: begin
                         logic [9:0]  fnum;
                         logic [2:0]  blk;
-                        logic [3:0]  mult_reg;
-                        logic        egt, ksr, am_en, vib_en;
+                        logic        egt, ksr, am_en, is_rhy_ch, rm_xor;
                         logic [3:0]  ar, dr, sl, rr;
                         logic [5:0]  tl;
                         logic [1:0]  ksl;
@@ -724,13 +760,16 @@ module ymf262_opl3 #(
                         logic [19:0] f_inc;
                         logic signed [15:0] mod_sig, fb_sum, fb_sh;
                         logic [19:0] ph_mod;
-                        logic [9:0]  ph10;
+                        logic [9:0]  ph10, hh_ph, tc_ph;
                         logic [2:0]  ws;
                         logic [8:0]  sl_lvl;
                         logic [2:0]  fb;
                         logic        cnt0, cnt1;
 
-                        w_op3_q  <= op_rdata_q;
+                        w_op3_q   <= op_rdata_q;
+                        lfsr_q    <= {lfsr_q[21:0], lfsr_q[22] ^ lfsr_q[8]};
+                        is_rhy_ch  = reg_bd_q[5] && (cur_ch_q >= 5'd6) && (cur_ch_q <= 5'd8);
+
                         fnum     = (cur_is_4op_q && cur_pos4_q[1]) ?
                                    {ch_a_cache_q[9:8], ch_a_cache_q[7:0]} :
                                    {w_ch_q[9:8], w_ch_q[7:0]};
@@ -739,17 +778,15 @@ module ymf262_opl3 #(
                         kon      = (cur_is_4op_q && cur_pos4_q[1]) ?
                                    ch_a_cache_q[13] : w_ch_q[13];
 
-                        if (reg_bd_q[5]) begin
-                            if (cur_ch_q == 5'd6) kon = kon | reg_bd_q[4];
-                            if (cur_ch_q == 5'd7) kon = kon | (slot_q[0] ? reg_bd_q[3] : reg_bd_q[0]);
-                            if (cur_ch_q == 5'd8) kon = kon | (slot_q[0] ? reg_bd_q[1] : reg_bd_q[2]);
+                        if (is_rhy_ch) begin
+                            if (cur_ch_q == 5'd6)      kon = reg_bd_q[4];
+                            else if (cur_ch_q == 5'd7) kon = slot_q[0] ? reg_bd_q[3] : reg_bd_q[0];
+                            else                       kon = slot_q[0] ? reg_bd_q[1] : reg_bd_q[2];
                         end
 
                         am_en    = w_op0_q[7];
-                        vib_en   = w_op0_q[6];
-                        egt      = w_op0_q[5];
+                        egt      = is_rhy_ch ? 1'b0 : w_op0_q[5];
                         ksr      = w_op0_q[4];
-                        mult_reg = w_op0_q[3:0];
                         ksl      = w_op0_q[15:14];
                         tl       = w_op0_q[13:8];
                         ar       = w_op0_q[23:20];
@@ -760,7 +797,7 @@ module ymf262_opl3 #(
                         kon_prev = w_op1_q[21];
                         eg_st    = w_op1_q[17:16];
                         eg_att   = w_op1_q[15:7];
-                        sl_lvl   = (sl == 4'd15) ? 9'd496 : {sl, 5'd0};
+                        sl_lvl   = (sl == 4'd15) ? 9'd496 : {1'b0, sl, 4'd0};
 
                         if (kon && !kon_prev) begin
                             eg_st = 2'd0;
@@ -812,26 +849,23 @@ module ymf262_opl3 #(
                                     eg_att = eg_att - att_d;
                                 end
                             end else begin
-                                if (eg_att + {6'd0, inc_mag} >= 9'd511)
-                                    eg_att = 9'd511;
+                                if ({1'b0, eg_att} + {7'd0, inc_mag} >= 10'h1F8)
+                                    eg_att = 9'h1FF;
                                 else
                                     eg_att = eg_att + {6'd0, inc_mag};
-                                if ((eg_st == 2'd1) && (eg_att >= sl_lvl))
-                                    eg_st = 2'd2;
                             end
                         end
+                        if ((eg_st == 2'd1) && (eg_att >= sl_lvl))
+                            eg_st = 2'd2;
+                        if ((eg_st != 2'd0) && (eg_att >= 9'h1F8))
+                            eg_att = 9'h1FF;
 
                         cur_kon_q   <= kon;
                         new_eg_st_q <= eg_st;
                         new_att_q   <= eg_att;
 
-                        // DSP-backed phase increment: f_inc = ((fnum << blk) * mult_x2) >> 1
-                        f_inc = {1'b0, opl_fmul_w[19:1]};
-                        if (vib_en && eg_cnt_q[10]) begin
-                            logic [9:0] vib_d;
-                            vib_d = fnum >> (reg_bd_q[6] ? 3'd6 : 3'd7);
-                            f_inc = eg_cnt_q[11] ? (f_inc - {10'd0, vib_d}) : (f_inc + {10'd0, vib_d});
-                        end
+                        // DSP-backed phase increment (with pre-DSP Block*MULT-scaled vibrato)
+                        f_inc       = opl_fmul_w[20:1];
                         new_phase_q <= (kon && !kon_prev) ? 20'd0 : (w_op2_q[19:0] + f_inc);
 
                         fb      = cur_is_4op_q ? ch_a_cache_q[19:17] : w_ch_q[19:17];
@@ -849,27 +883,39 @@ module ymf262_opl3 #(
                             default: fb_sh = 16'sd0;
                         endcase
                         mod_sig = 16'sd0;
-                        if (cur_is_4op_q) begin
+                        if (reg_bd_q[5] && ((cur_ch_q == 5'd7) || (cur_ch_q == 5'd8))) begin
+                            mod_sig = 16'sd0;
+                        end else if (cur_is_4op_q) begin
                             case (cur_pos4_q)
                                 2'd0: mod_sig = fb_sh;
-                                2'd1: if (!cnt0)         mod_sig = prev_op_out_q >>> 1;
-                                2'd2: if (!cnt1 || cnt0) mod_sig = prev_op_out_q >>> 1;
-                                2'd3: if (!(cnt0 && cnt1)) mod_sig = prev_op_out_q >>> 1;
+                                2'd1: if (!cnt0)           mod_sig = prev_op_out_q;
+                                2'd2: if (!cnt1 || cnt0)   mod_sig = prev_op_out_q;
+                                2'd3: if (!(cnt0 && cnt1)) mod_sig = prev_op_out_q;
                             endcase
                         end else begin
-                            if (!slot_q[0])   mod_sig = fb_sh;
-                            else if (!cnt0)   mod_sig = prev_op_out_q >>> 1;
+                            if (!slot_q[0]) mod_sig = fb_sh;
+                            else if (!cnt0) mod_sig = prev_op_out_q;
                         end
 
+                        hh_ph  = (cur_op_q == 6'd13) ? w_op2_q[19:10] : rm_hh_ph_q;
+                        tc_ph  = (cur_op_q == 6'd17) ? w_op2_q[19:10] : rm_tc_ph_q;
+                        rm_xor = (hh_ph[2] ^ hh_ph[7]) | (hh_ph[3] ^ tc_ph[5]) | (tc_ph[3] ^ tc_ph[5]);
+                        if (cur_op_q == 6'd13) rm_hh_ph_q <= w_op2_q[19:10];
+                        if (cur_op_q == 6'd17) rm_tc_ph_q <= w_op2_q[19:10];
+
                         ph_mod = w_op2_q[19:0] + {mod_sig[9:0], 10'd0};
-                        if (reg_bd_q[5] && ((cur_ch_q == 5'd7) || ((cur_ch_q == 5'd8) && slot_q[0]))) begin
-                            ph10 = lfsr_q[0] ? 10'h300 : 10'h100;
+                        if (reg_bd_q[5] && (cur_ch_q == 5'd7) && !slot_q[0]) begin
+                            ph10 = {rm_xor, (rm_xor ^ lfsr_q[0]) ? 9'h0D0 : 9'h034};
+                        end else if (reg_bd_q[5] && (cur_ch_q == 5'd7) && slot_q[0]) begin
+                            ph10 = {hh_ph[8], hh_ph[8] ^ lfsr_q[0], 8'h00};
+                        end else if (reg_bd_q[5] && (cur_ch_q == 5'd8) && slot_q[0]) begin
+                            ph10 = {rm_xor, 9'h080};
                         end else begin
                             ph10 = ph_mod[19:10];
                         end
                         ph10_q <= ph10;
 
-                        ws          = opl3_new_q ? w_op1_q[20:18] : {1'b0, w_op1_q[19:18]};
+                        ws          = opl3_new_q ? w_op1_q[20:18] : (wse_q ? {1'b0, w_op1_q[19:18]} : 3'd0);
                         sign_q      <= 1'b0;
                         zero_wave_q <= 1'b0;
                         case (ws)
@@ -884,16 +930,15 @@ module ymf262_opl3 #(
                         endcase
 
                         begin
-                            logic [7:0]        ksl_att;
+                            logic [8:0]        ksl_sh;
                             logic signed [7:0] ksl_tmp;
                             logic [4:0]        am_att;
                             ksl_tmp = $signed({1'b0, ksl_base(fnum[9:6])}) - $signed({1'b0, (3'd7 - blk), 3'd0});
-                            if ((ksl == 2'd0) || (ksl_tmp <= 8'sd0)) ksl_att = 8'd0;
-                            else if (ksl == 2'd1)                    ksl_att = {1'b0, ksl_tmp[6:0]} >> 1;
-                            else if (ksl == 2'd2)                    ksl_att = {1'b0, ksl_tmp[6:0]} >> 2;
-                            else                                     ksl_att = {1'b0, ksl_tmp[6:0]};
-                            am_att = am_en ? (reg_bd_q[7] ? {eg_cnt_q[12:9], 1'b0} : {2'd0, eg_cnt_q[12:10]}) : 5'd0;
-                            total_att_q <= {2'd0, eg_att, 3'd0} + {3'd0, tl, 5'd0} + {4'd0, ksl_att, 2'd0} + {6'd0, am_att, 3'd0};
+                            ksl_sh  = ((ksl == 2'd0) || (ksl_tmp <= 8'sd0)) ? 9'd0 :
+                                      ({ksl_tmp[6:0], 2'b00} >> (2'd3 - ksl));
+                            am_att  = am_en ? (reg_bd_q[7] ? trem_val_q : {2'd0, trem_val_q[4:2]}) : 5'd0;
+                            total_att_q <= {2'd0, eg_att, 3'd0} + {3'd0, tl, 5'd0} +
+                                           {2'd0, ksl_sh, 3'd0} + {6'd0, am_att, 3'd0};
                         end
 
                         st_q <= OPL_SIN_REQ;
@@ -904,7 +949,7 @@ module ymf262_opl3 #(
                     OPL_LOGSIN: begin
                         logic [2:0]  ws;
                         logic [13:0] wave_att;
-                        ws = opl3_new_q ? w_op1_q[20:18] : {1'b0, w_op1_q[19:18]};
+                        ws = opl3_new_q ? w_op1_q[20:18] : (wse_q ? {1'b0, w_op1_q[19:18]} : 3'd0);
                         if (ws == 3'd6)      wave_att = 14'd0;
                         else if (ws == 3'd7) wave_att = {2'd0, (ph10_q[9] ? ~ph10_q[8:0] : ph10_q[8:0]), 3'd0};
                         else                 wave_att = {2'd0, lut_q};
@@ -926,11 +971,14 @@ module ymf262_opl3 #(
                     end
 
                     OPL_ACC: begin
-                        logic is_carrier;
+                        logic is_carrier, is_rhy_ch;
                         logic cnt0, cnt1;
                         logic pan_l, pan_r;
-                        cnt0 = cur_is_4op_q ? ch_a_cache_q[16] : w_ch_q[16];
-                        cnt1 = w_ch_q[16];
+                        logic [7:0] c0_eff;
+                        logic signed [21:0] op_acc;
+                        is_rhy_ch = reg_bd_q[5] && (cur_ch_q >= 5'd6) && (cur_ch_q <= 5'd8);
+                        cnt0      = cur_is_4op_q ? ch_a_cache_q[16] : w_ch_q[16];
+                        cnt1      = w_ch_q[16];
                         if (cur_is_4op_q) begin
                             case (cur_pos4_q)
                                 2'd0: is_carrier = cnt0;
@@ -941,14 +989,20 @@ module ymf262_opl3 #(
                         end else begin
                             is_carrier = slot_q[0] || cnt0;
                         end
-                        if (reg_bd_q[5] && ((cur_ch_q == 5'd7) || (cur_ch_q == 5'd8))) is_carrier = 1'b1;
+                        if (reg_bd_q[5] && (cur_ch_q == 5'd6))
+                            is_carrier = slot_q[0];
+                        else if (reg_bd_q[5] && ((cur_ch_q == 5'd7) || (cur_ch_q == 5'd8)))
+                            is_carrier = 1'b1;
 
-                        pan_l = opl3_new_q ? (w_ch_q[20] | w_ch_q[22]) : 1'b1;
-                        pan_r = opl3_new_q ? (w_ch_q[21] | w_ch_q[23]) : 1'b1;
+                        c0_eff = (cur_is_4op_q && cur_pos4_q[1]) ? ch_a_cache_q[23:16] : w_ch_q[23:16];
+                        pan_l  = c0_eff[4] | c0_eff[6];
+                        pan_r  = c0_eff[5] | c0_eff[7];
+                        op_acc = is_rhy_ch ? {{5{op_out_q[15]}}, op_out_q, 1'b0}
+                                           : {{6{op_out_q[15]}}, op_out_q};
 
                         if (is_carrier) begin
-                            if (pan_l) acc_l_q <= acc_l_q + {{6{op_out_q[15]}}, op_out_q};
-                            if (pan_r) acc_r_q <= acc_r_q + {{6{op_out_q[15]}}, op_out_q};
+                            if (pan_l) acc_l_q <= acc_l_q + op_acc;
+                            if (pan_r) acc_r_q <= acc_r_q + op_acc;
                         end
                         prev_op_out_q <= op_out_q;
                         st_q          <= OPL_WB1;

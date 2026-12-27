@@ -54,6 +54,8 @@ struct MemSys {
     bool     snoop_saw_wb = false;
     uint32_t snoop_dma_write_val = 0;
     bool     snoop_do_dma_write = false;
+    int      snoop_burst_rem = 0;
+    int      snoop_gap = 0;
 
     MemSys() : ram(RAM_SIZE, 0), rom(ROM_SIZE, 0x90) {}
 
@@ -267,10 +269,13 @@ int main(int argc, char** argv) {
                         sys.smi_cnt++;
                         sys.smi_pulse = 4;
                     } else if (port == 0xE0) {
-                        // Trigger DMA snoop: bit 0 = inv, bit 1 = write DMA pattern after snoop
+                        // Trigger DMA snoop: bit 0 = inv, bit 1 = write DMA pattern after snoop,
+                        // bit 2 = back-to-back 2nd cache-line snoop at dma_addr + 32
                         sys.snoop_active       = true;
                         sys.snoop_inv          = (wval & 1u) != 0;
                         sys.snoop_do_dma_write = (wval & 2u) != 0;
+                        sys.snoop_burst_rem    = (wval & 4u) ? 1 : 0;
+                        sys.snoop_gap          = 0;
                         sys.snoop_line         = (sys.dma_addr >> 5) & 0x07FFFFFFu;
                         sys.snoop_saw_dirty    = false;
                         sys.snoop_saw_wb       = false;
@@ -293,8 +298,10 @@ int main(int argc, char** argv) {
                 } else {
                     uint32_t rval = 0xFFFFFFFFu;
                     if (port == 0xE0) {
-                        // Return snoop status & RAM dword at dma_addr!
-                        rval = (sys.snoop_saw_dirty ? 1u : 0u) | (sys.snoop_saw_wb ? 2u : 0u);
+                        // Bits 1:0 = hit_dirty | wb_done; bit 8 = snoop active/queued
+                        rval = (sys.snoop_saw_dirty ? 1u : 0u) |
+                               (sys.snoop_saw_wb ? 2u : 0u) |
+                               ((sys.snoop_active || sys.snoop_burst_rem > 0) ? 0x100u : 0u);
                     } else if (port == 0xE4) {
                         // Direct backing-RAM peek at dma_addr (bypasses caches!)
                         rval = (uint32_t)(sys.read64(sys.dma_addr & ~7u) >> ((sys.dma_addr & 4u) * 8));
@@ -343,10 +350,22 @@ int main(int argc, char** argv) {
                 sys.write8(a + 3, (sys.snoop_dma_write_val >> 24) & 0xFF);
             }
             sys.snoop_active = false;
+            sys.snoop_gap    = (sys.snoop_burst_rem > 0) ? 1 : 0;
         }
 
         // Clock edge
         tick();
+
+        if (!sys.snoop_active && sys.snoop_burst_rem > 0) {
+            if (sys.snoop_gap > 0) {
+                --sys.snoop_gap;
+            } else {
+                --sys.snoop_burst_rem;
+                sys.dma_addr += 32u;
+                sys.snoop_line   = (sys.dma_addr >> 5) & 0x07FFFFFFu;
+                sys.snoop_active = true;
+            }
+        }
 
         if (top->dbg_eip == last_eip) {
             stuck_cnt++;
@@ -383,12 +402,14 @@ int main(int argc, char** argv) {
            sys.smiack_cnt, sys.smiact_low, sys.inta_cnt, sys.halt_cnt, sys.wb_cnt, sys.flush_cnt);
     printf("CMPXCHG8B #UD lock violations: %u\n", sys.lock_seen_during_ud_cx8);
 
-    if (sys.failed || !sys.done || sys.lock_seen_during_ud_cx8 != 0 ||
+    if (sys.failed || !sys.done || sys.passed_tests.size() != 12 ||
+        sys.lock_seen_during_ud_cx8 != 0 ||
         sys.smiack_cnt < 2 || sys.smiact_low == 0 || sys.inta_cnt < 1 || sys.wb_cnt < 1) {
-        fprintf(stderr, "RESULT: FAIL (done=%d failed=%d)\n", (int)sys.done, (int)sys.failed);
+        fprintf(stderr, "RESULT: FAIL (done=%d failed=%d suites=%zu)\n",
+                (int)sys.done, (int)sys.failed, sys.passed_tests.size());
         return 1;
     }
 
-    printf("RESULT: 100%% PASS (%zu/10 test suites)\n", sys.passed_tests.size() - 1);
+    printf("RESULT: 100%% PASS (%zu/11 test suites)\n", sys.passed_tests.size() - 1);
     return 0;
 }

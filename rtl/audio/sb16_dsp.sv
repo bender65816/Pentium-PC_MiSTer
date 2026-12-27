@@ -20,6 +20,12 @@ module sb16_dsp #(
     input  logic [7:0]         reg_wdata,
     output logic [7:0]         reg_rdata,
 
+    // ISA PnP LDN 0 -> CT1745 Mixer 0x80/0x81 mirror (clk_aud domain)
+    input  logic               pnp_cfg_upd,
+    input  logic [3:0]         pnp_irq_in,
+    input  logic [2:0]         pnp_dma8_in,
+    input  logic [2:0]         pnp_dma16_in,
+
     // 8-bit & 16-bit DMA handshake (clk_aud domain)
     output logic               dma8_req,
     output logic               dma8_is_read,  // 1 = DSP -> RAM (0xE2 DMA ID)
@@ -46,6 +52,8 @@ module sb16_dsp #(
     output logic [4:0]         mix_voice_r,
     output logic [4:0]         mix_midi_l,
     output logic [4:0]         mix_midi_r,
+    output logic [4:0]         mix_cd_l,
+    output logic [4:0]         mix_cd_r,
 
     // Signed 16-bit stereo PCM output
     output logic signed [15:0] pcm_l,
@@ -57,6 +65,8 @@ module sb16_dsp #(
     logic [4:0] mix_m_l_q, mix_m_r_q;
     logic [4:0] mix_v_l_q, mix_v_r_q;
     logic [4:0] mix_f_l_q, mix_f_r_q;
+    logic [4:0] mix_c_l_q, mix_c_r_q;
+    logic [7:0] mix_3c_q;       // 0x3C: output mixer switches (bits [2:1] = CD.L/CD.R)
     logic [7:0] mix_0e_q;       // SB Pro stereo/filter
     logic [7:0] mix_irq_q;      // 0x80: bit0=IRQ2/9, bit1=IRQ5, bit2=IRQ7, bit3=IRQ10
     logic [7:0] mix_dma_q;      // 0x81: bit0=DMA0,1=DMA1,3=DMA3,5=DMA5,6=DMA6,7=DMA7
@@ -166,28 +176,27 @@ module sb16_dsp #(
     // Current stereo PCM output
     logic signed [15:0] pcm_l_q, pcm_r_q;
 
-    // Copyright string M10K ROM (0xE3, 32 x 8 = 1 M10K)
-    (* romstyle = "M10K" *) logic [7:0] copy_rom [0:31];
+    // Copyright string ROM (0xE3, 64 x 8: "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.\0")
     logic [5:0] copy_idx_q, copy_idx_next;
     logic [7:0] copy_rom_q;
     logic       copy_active_q;
 
-    initial begin
-        for (int i = 0; i < 32; i = i + 1) copy_rom[i] = 8'h00;
-        copy_rom[0]  = "C"; copy_rom[1]  = "O"; copy_rom[2]  = "P";
-        copy_rom[3]  = "Y"; copy_rom[4]  = "R"; copy_rom[5]  = "I";
-        copy_rom[6]  = "G"; copy_rom[7]  = "H"; copy_rom[8]  = "T";
-        copy_rom[9]  = " "; copy_rom[10] = "("; copy_rom[11] = "C";
-        copy_rom[12] = ")"; copy_rom[13] = " "; copy_rom[14] = "C";
-        copy_rom[15] = "R"; copy_rom[16] = "E"; copy_rom[17] = "A";
-        copy_rom[18] = "T"; copy_rom[19] = "I"; copy_rom[20] = "V";
-        copy_rom[21] = "E"; copy_rom[22] = " "; copy_rom[23] = "L";
-        copy_rom[24] = "A"; copy_rom[25] = "B"; copy_rom[26] = "S";
-    end
-
-    always_ff @(posedge clk_aud) begin
-        copy_rom_q <= copy_rom[copy_idx_next[4:0]];
-    end
+    function automatic logic [7:0] copy_rom_fn(input logic [5:0] idx);
+        case (idx)
+            6'd0:  return "C"; 6'd1:  return "O"; 6'd2:  return "P"; 6'd3:  return "Y";
+            6'd4:  return "R"; 6'd5:  return "I"; 6'd6:  return "G"; 6'd7:  return "H";
+            6'd8:  return "T"; 6'd9:  return " "; 6'd10: return "("; 6'd11: return "C";
+            6'd12: return ")"; 6'd13: return " "; 6'd14: return "C"; 6'd15: return "R";
+            6'd16: return "E"; 6'd17: return "A"; 6'd18: return "T"; 6'd19: return "I";
+            6'd20: return "V"; 6'd21: return "E"; 6'd22: return " "; 6'd23: return "T";
+            6'd24: return "E"; 6'd25: return "C"; 6'd26: return "H"; 6'd27: return "N";
+            6'd28: return "O"; 6'd29: return "L"; 6'd30: return "O"; 6'd31: return "G";
+            6'd32: return "Y"; 6'd33: return " "; 6'd34: return "L"; 6'd35: return "T";
+            6'd36: return "D"; 6'd37: return ","; 6'd38: return " "; 6'd39: return "1";
+            6'd40: return "9"; 6'd41: return "9"; 6'd42: return "2"; 6'd43: return ".";
+            default: return 8'h00;
+        endcase
+    endfunction
 
     wire [2:0]  dfifo_rd_next   = dfifo_clr_c ? 3'd0 : (dfifo_rd_q + {1'b0, dfifo_pop_n_c});
     wire [1:0]  dfifo_even_ridx = dfifo_rd_next[0] ? (dfifo_rd_next[2:1] + 2'd1) : dfifo_rd_next[2:1];
@@ -205,9 +214,18 @@ module sb16_dsp #(
 
     generate
         if (!USE_MLAB) begin : gen_sb_m10k
+            (* romstyle = "M10K" *) logic [7:0]  copy_rom     [0:63];
             (* ramstyle = "M10K" *) logic [15:0] dfifo_even   [0:3];
             (* ramstyle = "M10K" *) logic [15:0] dfifo_odd    [0:3];
             (* ramstyle = "M10K" *) logic [7:0]  mix_misc_ram [0:31];
+
+            initial begin
+                for (int i = 0; i < 64; i = i + 1) copy_rom[i] = copy_rom_fn(i[5:0]);
+            end
+
+            always_ff @(posedge clk_aud) begin
+                copy_rom_q <= copy_rom[copy_idx_next];
+            end
 
             always_ff @(posedge clk_aud) begin
                 if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
@@ -231,15 +249,21 @@ module sb16_dsp #(
                 mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
             end
         end else begin : gen_sb_mlab
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even   [0:3];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd    [0:3];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [7:0]  mix_misc_ram [0:31];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even [0:3];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd  [0:3];
+            // Pack 32B mixer/ASP scratch (0..31) + 64B 0xE3 copyright ROM (64..127) in 1 TDP M10K
+            (* ramstyle = "M10K, no_rw_check" *) logic [7:0]  sb_aux_ram [0:127];
 
-            logic        ev_wp_q, od_wp_q, misc_wp_q;
+            initial begin
+                for (int i = 0; i < 64; i = i + 1) begin
+                    sb_aux_ram[i]      = 8'h00;
+                    sb_aux_ram[64 + i] = copy_rom_fn(i[5:0]);
+                end
+            end
+
+            logic        ev_wp_q, od_wp_q;
             logic [1:0]  ev_wa_q, od_wa_q;
             logic [15:0] ev_wd_q, od_wd_q;
-            logic [4:0]  misc_wa_q;
-            logic [7:0]  misc_wd_q;
 
             wire df_ev_we_c = dfifo_we && !dfifo_wr_q[0];
             wire df_od_we_c = dfifo_we &&  dfifo_wr_q[0];
@@ -267,9 +291,17 @@ module sb16_dsp #(
                 end
             end
 
+            wire [6:0] aux_a_addr = misc_we_c ? {2'b00, misc_waddr_c} : {2'b00, misc_raddr_c};
+
             assign dfifo_byp0_q     = 1'b0;
             assign dfifo_byp1_q     = 1'b0;
             assign dfifo_byp_data_q = 16'd0;
+
+            always_ff @(posedge clk_aud) begin
+                if (misc_we_c) sb_aux_ram[aux_a_addr] <= misc_wdata_c;
+                mix_misc_rd_q <= sb_aux_ram[aux_a_addr];
+                copy_rom_q    <= sb_aux_ram[{1'b1, copy_idx_next}];
+            end
 
             always_ff @(posedge clk_aud) begin
                 if (ev_wp_q) dfifo_even[ev_wa_q] <= ev_wd_q;
@@ -282,12 +314,6 @@ module sb16_dsp #(
                 dfifo_odd_q  <= (df_od_we_c && (dfifo_wr_q[2:1] == dfifo_odd_ridx))  ? dfifo_wval_c :
                                 (od_wp_q    && (od_wa_q         == dfifo_odd_ridx))  ? od_wd_q      :
                                                                                        dfifo_odd[dfifo_odd_ridx];
-
-                if (misc_wp_q) mix_misc_ram[misc_wa_q] <= misc_wd_q;
-                if (misc_we_c) begin misc_wa_q <= misc_waddr_c; misc_wd_q <= misc_wdata_c; end
-                mix_misc_rd_q <= (misc_we_c && (misc_waddr_c == misc_raddr_c)) ? misc_wdata_c :
-                                 (misc_wp_q && (misc_wa_q    == misc_raddr_c)) ? misc_wd_q    :
-                                                                                 mix_misc_ram[misc_raddr_c];
             end
 
             always_ff @(posedge clk_aud) begin
@@ -298,8 +324,6 @@ module sb16_dsp #(
                     ev_wp_q <= df_ev_we_c;
                     od_wp_q <= df_od_we_c;
                 end
-                if (rst_aud) misc_wp_q <= 1'b0;
-                else         misc_wp_q <= misc_we_c;
             end
         end
     endgenerate
@@ -357,12 +381,12 @@ module sb16_dsp #(
         else if (mix_irq_q[1]) irq_num = 4'd5;
         else if (mix_irq_q[2]) irq_num = 4'd7;
         else if (mix_irq_q[3]) irq_num = 4'd10;
-        else                   irq_num = 4'd5;
+        else                   irq_num = 4'd0;
 
         if (mix_dma_q[0])      dma8_ch = 3'd0;
         else if (mix_dma_q[1]) dma8_ch = 3'd1;
         else if (mix_dma_q[3]) dma8_ch = 3'd3;
-        else                   dma8_ch = 3'd1;
+        else                   dma8_ch = 3'd4;
 
         dma16_folded = (mix_dma_q[7:5] == 3'b000);
         if (mix_dma_q[5])      dma16_ch = 3'd5;
@@ -382,12 +406,16 @@ module sb16_dsp #(
                     8'h0E: reg_rdata = mix_0e_q;
                     8'h22: reg_rdata = {mix_m_l_q[4:1], mix_m_r_q[4:1]};
                     8'h26: reg_rdata = {mix_f_l_q[4:1], mix_f_r_q[4:1]};
+                    8'h28: reg_rdata = {mix_c_l_q[4:1], mix_c_r_q[4:1]};
                     8'h30: reg_rdata = {mix_m_l_q, 3'b000};
                     8'h31: reg_rdata = {mix_m_r_q, 3'b000};
                     8'h32: reg_rdata = {mix_v_l_q, 3'b000};
                     8'h33: reg_rdata = {mix_v_r_q, 3'b000};
                     8'h34: reg_rdata = {mix_f_l_q, 3'b000};
                     8'h35: reg_rdata = {mix_f_r_q, 3'b000};
+                    8'h36: reg_rdata = {mix_c_l_q, 3'b000};
+                    8'h37: reg_rdata = {mix_c_r_q, 3'b000};
+                    8'h3C: reg_rdata = mix_3c_q;
                     8'h80: reg_rdata = mix_irq_q;
                     8'h81: reg_rdata = mix_dma_q;
                     8'h82: reg_rdata = {6'b001000, irq16_q, irq8_q};
@@ -465,7 +493,7 @@ module sb16_dsp #(
             end else if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
                 push_now_q_c  = 1'b1;
                 push_val_q_c  = copy_rom_q;
-                copy_idx_next = (copy_idx_q == 6'd27) ? 6'd0 : (copy_idx_q + 6'd1);
+                copy_idx_next = (copy_idx_q == 6'd44) ? 6'd0 : (copy_idx_q + 6'd1);
             end
 
             if (reg_wr) begin
@@ -504,7 +532,7 @@ module sb16_dsp #(
         dfifo_push_ev_c = 1'b0;
         dfifo_wval_c    = 16'd0;
         if (dma8_ack) begin
-            if (!e2_dma_pend_q) begin
+            if (!e2_dma_pend_q && dma_run_q) begin
                 if (dma_is16_q && dma16_folded) begin
                     if (fold_hi_q) begin
                         dfifo_push_ev_c = 1'b1;
@@ -515,7 +543,7 @@ module sb16_dsp #(
                     dfifo_wval_c    = {8'h00, dma8_wdata};
                 end
             end
-        end else if (dma16_ack) begin
+        end else if (dma16_ack && dma_run_q) begin
             dfifo_push_ev_c = 1'b1;
             dfifo_wval_c    = dma16_wdata;
         end
@@ -553,6 +581,9 @@ module sb16_dsp #(
             mix_v_r_q        <= 5'd24;
             mix_f_l_q        <= 5'd24;
             mix_f_r_q        <= 5'd24;
+            mix_c_l_q        <= 5'd24;
+            mix_c_r_q        <= 5'd24;
+            mix_3c_q         <= 8'h1F;
             mix_0e_q         <= 8'h11;
             mix_irq_q        <= 8'h02; // IRQ5 default
             mix_dma_q        <= 8'h22; // DMA1 + DMA5 default
@@ -561,10 +592,7 @@ module sb16_dsp #(
             misc_rst_sweep_q <= 1'b1;
             misc_rst_idx_q   <= 5'd0;
             asp_rd_pend_q    <= 1'b0;
-            asp_rd_idx_q     <= 3'd0;
             asp_wr_pend_q    <= 1'b0;
-            asp_wr_idx_q     <= 3'd0;
-            asp_wr_val_q     <= 8'h00;
 
             e1_pend_q        <= 1'b0;
             dsp_rst_pin_q    <= 1'b0;
@@ -574,7 +602,6 @@ module sb16_dsp #(
             e2_cnt_q         <= 2'd0;
             e2_dma_pend_q    <= 1'b0;
 
-            cur_cmd_q        <= 8'h00;
             arg_need_q       <= 3'd0;
             arg_idx_q        <= 3'd0;
 
@@ -599,7 +626,6 @@ module sb16_dsp #(
             irq_rearm_cnt_q  <= 4'd0;
 
             fold_hi_q        <= 1'b0;
-            fold_lo_q        <= 8'h00;
             dfifo_wr_q       <= 3'd0;
             dfifo_rd_q       <= 3'd0;
             dfifo_cnt_q      <= 4'd0;
@@ -607,7 +633,6 @@ module sb16_dsp #(
             adpcm_wait_ref_q <= 1'b0;
             adpcm_ref_q      <= 8'h80;
             adpcm_step_q     <= 3'd0;
-            adpcm_byte_q     <= 8'h00;
             adpcm_sub_q      <= 2'd0;
 
             pcm_l_q          <= 16'sd0;
@@ -643,11 +668,26 @@ module sb16_dsp #(
             end else if (asp_rd_pend_q) begin
                 if (rbuf_cnt_q < 5'd16) asp_rd_pend_q <= 1'b0;
             end else if (copy_active_q && (rbuf_cnt_q < 5'd14)) begin
-                if (copy_idx_q == 6'd27) begin
+                if (copy_idx_q == 6'd44) begin
+                    copy_idx_q    <= 6'd0;
                     copy_active_q <= 1'b0;
                 end else begin
                     copy_idx_q <= copy_idx_q + 6'd1;
                 end
+            end
+
+            // Mirror ISA PnP LDN 0 IRQ/DMA writes into CT1745 Mixer 0x80/0x81
+            if (pnp_cfg_upd) begin
+                case (pnp_irq_in)
+                    4'd2, 4'd9: mix_irq_q <= 8'h01;
+                    4'd5:       mix_irq_q <= 8'h02;
+                    4'd7:       mix_irq_q <= 8'h04;
+                    4'd10:      mix_irq_q <= 8'h08;
+                    default:    mix_irq_q <= 8'h00;
+                endcase
+                mix_dma_q <= (((pnp_dma16_in >= 3'd5) ? (8'h01 << pnp_dma16_in) : 8'h00) |
+                              (((pnp_dma8_in == 3'd0) || (pnp_dma8_in == 3'd1) || (pnp_dma8_in == 3'd3)) ?
+                               (8'h01 << pnp_dma8_in) : 8'h00));
             end
 
             // Register reads (acknowledge IRQs)
@@ -675,6 +715,8 @@ module sb16_dsp #(
                                 mix_m_l_q <= 5'd24; mix_m_r_q <= 5'd24;
                                 mix_v_l_q <= 5'd24; mix_v_r_q <= 5'd24;
                                 mix_f_l_q <= 5'd24; mix_f_r_q <= 5'd24;
+                                mix_c_l_q <= 5'd24; mix_c_r_q <= 5'd24;
+                                mix_3c_q  <= 8'h1F;
                                 mix_0e_q  <= 8'h11;
                             end
                             8'h04: begin
@@ -690,12 +732,19 @@ module sb16_dsp #(
                                 mix_f_l_q <= {reg_wdata[7:4], 1'b0};
                                 mix_f_r_q <= {reg_wdata[3:0], 1'b0};
                             end
+                            8'h28: begin
+                                mix_c_l_q <= {reg_wdata[7:4], 1'b0};
+                                mix_c_r_q <= {reg_wdata[3:0], 1'b0};
+                            end
                             8'h30: mix_m_l_q <= reg_wdata[7:3];
                             8'h31: mix_m_r_q <= reg_wdata[7:3];
                             8'h32: mix_v_l_q <= reg_wdata[7:3];
                             8'h33: mix_v_r_q <= reg_wdata[7:3];
                             8'h34: mix_f_l_q <= reg_wdata[7:3];
                             8'h35: mix_f_r_q <= reg_wdata[7:3];
+                            8'h36: mix_c_l_q <= reg_wdata[7:3];
+                            8'h37: mix_c_r_q <= reg_wdata[7:3];
+                            8'h3C: mix_3c_q  <= reg_wdata & 8'h1F;
                             8'h80: mix_irq_q <= reg_wdata & 8'h0F;
                             8'h81: mix_dma_q <= reg_wdata & 8'hEB;
                             8'h83: mix_83_q  <= reg_wdata;
@@ -728,6 +777,8 @@ module sb16_dsp #(
                             e2_dma_pend_q   <= 1'b0;
                             copy_active_q   <= 1'b0;
                             e1_pend_q       <= 1'b0;
+                            pcm_l_q         <= 16'sd0;
+                            pcm_r_q         <= 16'sd0;
                         end else if (dsp_rst_pin_q) begin
                             dsp_rst_pin_q <= 1'b0;
                         end
@@ -855,7 +906,8 @@ module sb16_dsp #(
                     8'hD4, 8'hD6: dma_paused_q    <= 1'b0;
                     8'hD1:        spkr_on_q       <= 1'b1;
                     8'hD3:        spkr_on_q       <= 1'b0;
-                    8'hD9, 8'hDA: dma_exit_auto_q <= 1'b1;
+                    8'hD9:        if (dma_is16_q)  dma_exit_auto_q <= 1'b1;
+                    8'hDA:        if (!dma_is16_q) dma_exit_auto_q <= 1'b1;
                     8'hE1:        e1_pend_q       <= 1'b1;
                     8'hE2: begin
                         e2_val_q      <= e2_calc(e2_val_q, a0, e2_cnt_q);
@@ -877,7 +929,7 @@ module sb16_dsp #(
             if (dma8_ack) begin
                 if (e2_dma_pend_q) begin
                     e2_dma_pend_q <= 1'b0;
-                end else if (dma_is16_q && dma16_folded) begin
+                end else if (dma_run_q && dma_is16_q && dma16_folded) begin
                     if (!fold_hi_q) begin
                         fold_lo_q <= dma8_wdata;
                         fold_hi_q <= 1'b1;
@@ -1039,6 +1091,8 @@ module sb16_dsp #(
     assign mix_voice_r  = mix_v_r_q;
     assign mix_midi_l   = mix_f_l_q;
     assign mix_midi_r   = mix_f_r_q;
+    assign mix_cd_l     = mix_3c_q[2] ? mix_c_l_q : 5'd0;
+    assign mix_cd_r     = mix_3c_q[1] ? mix_c_r_q : 5'd0;
     assign pcm_l        = (en_awe && spkr_on_q) ? pcm_l_q : 16'sd0;
     assign pcm_r        = (en_awe && spkr_on_q) ? pcm_r_q : 16'sd0;
 

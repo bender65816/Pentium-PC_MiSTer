@@ -115,6 +115,8 @@ localparam CONF_STR = {
     "O[3],Chipset ID,440FX (1237),430TX (7100);",
     "O[7],PCI Ratio,2:1 (Auto),Force 3:1;",
     "O[15],Fast VGA A0000 WC,Off,On;",
+    "O[12:10],Ethernet Link,Shared (eth0),Off,Dedicated (eth1),MACVLAN,TAP;",
+    "O[25:24],ISA NE2000 (0x300),Off,IRQ 10,IRQ 9,IRQ 3;",
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
 `else
@@ -129,6 +131,7 @@ localparam CONF_STR = {
     "O[7],PCI Ratio,2:1 (Auto),Force 3:1;",
     "O[15],Fast VGA A0000 WC,Off,On;",
     "O[12:10],Ethernet Link,Shared (eth0),Off,Dedicated (eth1),MACVLAN,TAP;",
+    "O[25:24],ISA NE2000 (0x300),Off,IRQ 10,IRQ 9,IRQ 3;",
     "O[9:8],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
     "O[20:19],Stereo Mix,None,25%,50%,100% (Mono);",
 `endif
@@ -535,8 +538,9 @@ pentium_pc_top #(
     .cfg_pci_div3     (cfg_pci_div3),
     .cfg_vga_a0000_wc (status[15]),
     .cfg_id_440fx     (~status[3]),
-    .cfg_ram_sz    (status[6:4]),
-    .aud_mode      (cfg_aud_mode),
+    .cfg_ram_sz       (status[6:4]),
+    .cfg_isa_ne2k     (status[25:24]),
+    .aud_mode         (cfg_aud_mode),
     .hps_rtc       (hps_rtc),
 
     .ddr3_req      (soc_ddr3_req),

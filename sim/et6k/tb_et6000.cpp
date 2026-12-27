@@ -389,6 +389,29 @@ static bool verify_milestone(Vtb_et6000_wrap* top, uint8_t mid) {
             break;
         }
 
+        case 8: {
+            // Milestone 8: Page-1 (Start=0x8000, CR0C=0x80) 320x400x256 Mode-X (scanned 640x400)
+            // with Host Odd/Even CPU addressing enabled at B8000 (SR04=0x02, GR05=0x50, GR06=0x0F):
+            //   Top 200 lines (y=0..199):    P0=Red, P1=Green, P2=Blue, P3=Yellow
+            //   Bottom 200 lines (y=200..399): P0=Yellow, P1=Blue, P2=Green, P3=Red
+            if (f.width != 640 || f.height != 400) {
+                fprintf(stderr, "  [FAIL] Page-1 Mode-X + Host OE geometry %dx%d != 640x400\n",
+                        f.width, f.height);
+                ok = false;
+            }
+            ok &= expect_rgb("ModeX_P1_OE_Top_P0", f,   0,  50, {255,   0,   0});
+            ok &= expect_rgb("ModeX_P1_OE_Top_P1", f,   2,  50, {  0, 255,   0});
+            ok &= expect_rgb("ModeX_P1_OE_Top_P2", f,   4,  50, {  0,   0, 255});
+            ok &= expect_rgb("ModeX_P1_OE_Top_P3", f,   6,  50, {255, 255,   0});
+            ok &= expect_rgb("ModeX_P1_OE_Mid_P0", f, 320, 199, {255,   0,   0});
+            ok &= expect_rgb("ModeX_P1_OE_Bot_P0", f,   0, 200, {255, 255,   0});
+            ok &= expect_rgb("ModeX_P1_OE_Bot_P1", f,   2, 200, {  0,   0, 255});
+            ok &= expect_rgb("ModeX_P1_OE_Bot_P2", f,   4, 200, {  0, 255,   0});
+            ok &= expect_rgb("ModeX_P1_OE_Bot_P3", f,   6, 200, {255,   0,   0});
+            ok &= expect_rgb("ModeX_P1_OE_End_P3", f, 638, 399, {255,   0,   0});
+            break;
+        }
+
         default:
             fprintf(stderr, "  [FAIL] Unexpected milestone ID %u\n", mid);
             ok = false;
@@ -465,7 +488,7 @@ int main(int argc, char** argv) {
     bool     any_fail   = false;
     bool     frame_fail = false;
 
-    const uint64_t MAX_CPU_CYCLES = 120000000ULL;
+    const uint64_t MAX_CPU_CYCLES = 160000000ULL;
     uint64_t cyc = 0;
 
     for (cyc = 0; cyc < MAX_CPU_CYCLES && !all_done && !any_fail && !Verilated::gotFinish(); ++cyc) {
@@ -550,13 +573,13 @@ int main(int argc, char** argv) {
 
     delete top;
 
-    if (any_fail || frame_fail || passed_cnt != 8) {
-        fprintf(stderr, "[TB] SUITE FAILED (passed=%u/8)\n", passed_cnt);
+    if (any_fail || frame_fail || passed_cnt != 9) {
+        fprintf(stderr, "[TB] SUITE FAILED (passed=%u/9)\n", passed_cnt);
         return 1;
     }
 
     printf("\n[TB] ==================================================================\n");
-    printf("[TB] ALL 8/8 TESTS & 7/7 GOLDEN VGA/SVGA/VBE2/ACL/SPRITE FRAMES PASSED!\n");
+    printf("[TB] ALL 9/9 TESTS & 8/8 GOLDEN VGA/SVGA/VBE2/ACL/SPRITE FRAMES PASSED!\n");
     printf("[TB] Total CPU cycles = %llu\n", (unsigned long long)cyc);
     printf("[TB] ==================================================================\n");
     return 0;

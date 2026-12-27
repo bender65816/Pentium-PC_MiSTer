@@ -47,7 +47,12 @@ module chipset_430tx_piix4
     output logic [7:0]       port80_post,
     input  et6k_fast_cfg_t   et6k_fast_cfg,
     output vram_fast_req_t   vram_fast_req,
-    input  vram_fast_rsp_t   vram_fast_rsp
+    input  vram_fast_rsp_t   vram_fast_rsp,
+    input  ddr3_req_t        nic_ddr_req,
+    output ddr3_rsp_t        nic_ddr_rsp,
+    output cdda_stream_t     cdda_out,
+    input  logic             cdda_need_data,
+    input  logic             cdda_fifo_empty
 );
 
     // -------------------------------------------------------------------------
@@ -243,6 +248,10 @@ module chipset_430tx_piix4
         .ddr_rsp     (flash_ddr_rsp)
     );
 
+    // Award TX97-X maps 00:0B.0 INTB# -> PIRQC# and 00:09.0 INTA# -> PIRQD# with PIRQA# disabled,
+    // whereas SeaBIOS enables PIRQA# for 00:09.0 INTA# and PIRQD# for 00:0B.0 INTB# with PIRQC# disabled.
+    wire tx97_pirq_swizzle = pirqrc_q[0][7] && !pirqrc_q[2][7];
+
     piix4_pic_pit #(
         .DOS_ULTIMATE (DOS_ULTIMATE)
     ) u_pic_pit (
@@ -258,7 +267,7 @@ module chipset_430tx_piix4
         .inta_req    (inta_req),
         .inta_vec    (inta_vec),
         .pirq_route  (pirqrc_q),
-        .pirq_n      (pirq_n),
+        .pirq_n      (tx97_pirq_swizzle ? {pirq_n[0], pirq_n[3], 2'b11} : pirq_n),
         .isa_irq     (isa_rsp.irq),
         .rtc_irq     (rtc_irq),
         .ide_irq     (ide_irq),
@@ -328,7 +337,9 @@ module chipset_430tx_piix4
         .rtc_irq      (rtc_irq)
     );
 
-    piix4_acpi_smb u_acpi_smb (
+    piix4_acpi_smb #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_acpi_smb (
         .clk_cpu         (clk_cpu),
         .rst             (rst),
         .pmtmr_tick      (pmtmr_tick),
@@ -386,7 +397,10 @@ module chipset_430tx_piix4
         .dma_ready     (ide_dma_ready),
         .dma_rvalid    (ide_dma_rvalid),
         .dma_rdata     (ide_dma_rdata),
-        .ide_irq       (ide_irq)
+        .ide_irq       (ide_irq),
+        .cdda_out      (cdda_out),
+        .cdda_need_data(cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty)
     );
 
     always_comb begin
@@ -772,19 +786,23 @@ module chipset_430tx_piix4
     end
 
     // DDR3 Arbiter
-    logic       ddr_rd_busy_q;
-    logic [1:0] ddr_rd_owner_q;
-    logic [1:0] ddr_rd_beats_q;
-    logic       grant_flash_ddr, grant_host_ddr, grant_dma_ddr;
+    logic        ddr_rd_busy_q;
+    logic [1:0]  ddr_rd_owner_q;
+    logic [1:0]  ddr_rd_beats_q;
+    logic        grant_flash_ddr, grant_host_ddr, grant_dma_ddr, grant_nic_ddr;
+    logic        nic_rvalid_q;
+    logic [63:0] nic_rdata_q;
 
     always_comb begin
         grant_flash_ddr = 1'b0;
         grant_host_ddr  = 1'b0;
         grant_dma_ddr   = 1'b0;
+        grant_nic_ddr   = 1'b0;
         if (!ddr_rd_busy_q) begin
-            if (flash_ddr_req.valid)         grant_flash_ddr = 1'b1;
-            else if (h_fsm_q == H_DRAM_REQ)  grant_host_ddr  = 1'b1;
-            else if (dma_fsm_q == DMA_DDR_REQ) grant_dma_ddr = 1'b1;
+            if (flash_ddr_req.valid)                                     grant_flash_ddr = 1'b1;
+            else if (h_fsm_q == H_DRAM_REQ)                              grant_host_ddr  = 1'b1;
+            else if (dma_fsm_q == DMA_DDR_REQ)                           grant_dma_ddr   = 1'b1;
+            else if (DOS_ULTIMATE && !nic_rvalid_q && nic_ddr_req.valid) grant_nic_ddr   = 1'b1;
         end
     end
 
@@ -799,23 +817,41 @@ module chipset_430tx_piix4
     always_comb begin
         ddr3_req      = DDR3_REQ_IDLE;
         flash_ddr_rsp = DDR3_RSP_IDLE;
+        nic_ddr_rsp   = DDR3_RSP_IDLE;
 
-        ddr3_req.valid    = grant_flash_ddr | grant_host_ddr | grant_dma_ddr;
-        ddr3_req.we       = grant_flash_ddr ? flash_ddr_req.we       : (grant_host_ddr ? h_we_q : dma_we_q);
+        ddr3_req.valid    = grant_flash_ddr | grant_host_ddr | grant_dma_ddr | grant_nic_ddr;
+        ddr3_req.we       = grant_flash_ddr ? flash_ddr_req.we :
+                            grant_host_ddr  ? h_we_q           :
+                            grant_dma_ddr   ? dma_we_q         : nic_ddr_req.we;
         ddr3_req.addr     = grant_flash_ddr ? flash_ddr_req.addr :
+                            grant_nic_ddr   ? nic_ddr_req.addr   :
                             {DDR3_DRAM_BASE[28:25], (grant_host_ddr ? host_dram_word : dma_addr_q[27:3])};
-        ddr3_req.wdata    = grant_flash_ddr ? flash_ddr_req.wdata    :
-                            (grant_host_ddr ? h_wdata_q : {dma_wdata_q, dma_wdata_q});
-        ddr3_req.be       = grant_flash_ddr ? flash_ddr_req.be       :
-                            (grant_host_ddr ? h_be_q : (dma_addr_q[2] ? {dma_be_q, 4'h0} : {4'h0, dma_be_q}));
+        ddr3_req.wdata    = grant_flash_ddr ? flash_ddr_req.wdata :
+                            grant_host_ddr  ? h_wdata_q           :
+                            grant_dma_ddr   ? {dma_wdata_q, dma_wdata_q} : nic_ddr_req.wdata;
+        ddr3_req.be       = grant_flash_ddr ? flash_ddr_req.be :
+                            grant_host_ddr  ? h_be_q           :
+                            grant_dma_ddr   ? (dma_addr_q[2] ? {dma_be_q, 4'h0} : {4'h0, dma_be_q}) : nic_ddr_req.be;
         ddr3_req.burstcnt = grant_flash_ddr ? flash_ddr_req.burstcnt :
-                            (grant_host_ddr ? (host_ddr_burst4_lin ? 8'd4 : 8'd1) : 8'd1);
+                            grant_host_ddr  ? (host_ddr_burst4_lin ? 8'd4 : 8'd1) : 8'd1;
 
         if (grant_flash_ddr) flash_ddr_rsp.ready = ddr3_rsp.ready;
 
         if (ddr_rd_busy_q && (ddr_rd_owner_q == 2'd1)) begin
             flash_ddr_rsp.rvalid = ddr3_rsp.rvalid;
             flash_ddr_rsp.rdata  = ddr3_rsp.rdata;
+        end
+
+        if (DOS_ULTIMATE) begin
+            if (grant_nic_ddr) nic_ddr_rsp.ready = ddr3_rsp.ready;
+            nic_ddr_rsp.rvalid = nic_rvalid_q;
+            nic_ddr_rsp.rdata  = nic_rdata_q;
+        end
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (DOS_ULTIMATE && ddr_rd_busy_q && (ddr_rd_owner_q == 2'd3) && ddr3_rsp.rvalid) begin
+            nic_rdata_q <= ddr3_rsp.rdata;
         end
     end
 
@@ -999,40 +1035,25 @@ module chipset_430tx_piix4
             smb_io_en_q       <= 1'b0;
 
             dma_fsm_q       <= DMA_IDLE;
-            dma_src_q       <= 2'd0;
-            dma_we_q        <= 1'b0;
-            dma_addr_q      <= 28'd0;
-            dma_wdata_q     <= 32'd0;
-            dma_be_q        <= 4'h0;
 
             ddr_rd_busy_q   <= 1'b0;
             ddr_rd_owner_q  <= 2'd0;
             ddr_rd_beats_q  <= 2'd0;
+            nic_rvalid_q    <= 1'b0;
 
-            h_fsm_q          <= H_IDLE;
-            h_we_q           <= 1'b0;
-            h_is_io_q        <= 1'b0;
-            h_burst4_q       <= 1'b0;
-            h_ken_n_q        <= 1'b1;
-            h_is_hsmram_q     <= 1'b0;
-            h_pci_mem_burst_q <= 1'b0;
-            h_smiact_n_q      <= 1'b1;
-            h_is_code_q       <= 1'b0;
-            h_dram_4mb_q      <= 6'd0;
-            h_flash_hi2_q     <= 2'b00;
-            h_addr_q          <= 32'd0;
-            h_wdata_q         <= 64'd0;
-            h_be_q            <= 8'h00;
-            h_rdata_q         <= 64'd0;
-            h_dw_hi_q         <= 1'b0;
-            h_split_2nd_q     <= 1'b0;
-            cur_dw_be_q       <= 4'h0;
-            cur_dw_wdata_q    <= 32'd0;
-            cur_io_port_q     <= 16'd0;
-            cur_io_byte_w_q   <= 8'h00;
-            int_io_rd_lat_q      <= 32'hFFFF_FFFF;
-            pci_rd_lat_q         <= 32'hFFFF_FFFF;
-            isa_rd_lat_q         <= 32'hFFFF_FFFF;
+            h_fsm_q              <= H_IDLE;
+            h_we_q               <= 1'b0;
+            h_is_io_q            <= 1'b0;
+            h_burst4_q           <= 1'b0;
+            h_ken_n_q            <= 1'b1;
+            h_is_hsmram_q        <= 1'b0;
+            h_pci_mem_burst_q    <= 1'b0;
+            h_smiact_n_q         <= 1'b1;
+            h_is_code_q          <= 1'b0;
+            h_dram_4mb_q         <= 6'd0;
+            h_flash_hi2_q        <= 2'b00;
+            h_dw_hi_q            <= 1'b0;
+            h_split_2nd_q        <= 1'b0;
             bus_rd_src_q         <= 2'd3;
             bus_rd_from_io_int_q <= 1'b0;
             isa_req_q            <= ISA_REQ_IDLE;
@@ -1047,22 +1068,14 @@ module chipset_430tx_piix4
             io_ide_hit_q         <= 1'b0;
             io_f0_hit_q          <= 1'b0;
             io_any_hit_q         <= 1'b0;
-            h_beat_q         <= 2'd0;
-            pci_to_q         <= 2'd0;
-            h_pci_space_q    <= PCI_MEM;
-            h_isa_fallback_q <= 1'b0;
-            cfg_byte_step_q  <= 3'd0;
-            cfg_rd_acc_q     <= 24'd0;
-            inta_req         <= 1'b0;
-            vf_wr_valid_q      <= 1'b0;
-            vf_wr_skid_v_q     <= 1'b0;
-            vf_wr_qw_q         <= 19'd0;
-            vf_wr_skid_qw_q    <= 19'd0;
-            vf_rd_qw_q         <= 19'd0;
-            vf_wr_wdata_q      <= 64'd0;
-            vf_wr_skid_wdata_q <= 64'd0;
-            vf_wr_be_q         <= 8'h00;
-            vf_wr_skid_be_q    <= 8'h00;
+            h_beat_q             <= 2'd0;
+            pci_to_q             <= 2'd0;
+            h_pci_space_q        <= PCI_MEM;
+            h_isa_fallback_q     <= 1'b0;
+            cfg_byte_step_q      <= 3'd0;
+            inta_req             <= 1'b0;
+            vf_wr_valid_q        <= 1'b0;
+            vf_wr_skid_v_q       <= 1'b0;
         end else begin
             inta_req <= 1'b0;
             if (DOS_ULTIMATE) begin
@@ -1107,8 +1120,10 @@ module chipset_430tx_piix4
                 else cfg_sweep_idx_q <= cfg_sweep_idx_q + 10'd1;
             end
 
+            nic_rvalid_q <= 1'b0;
             if (ddr_rd_busy_q) begin
                 if (ddr3_rsp.rvalid) begin
+                    if (DOS_ULTIMATE && (ddr_rd_owner_q == 2'd3)) nic_rvalid_q <= 1'b1;
                     if (ddr_rd_beats_q == 2'd0) ddr_rd_busy_q <= 1'b0;
                     else ddr_rd_beats_q <= ddr_rd_beats_q - 2'd1;
                 end
@@ -1117,7 +1132,8 @@ module chipset_430tx_piix4
                 ddr_rd_beats_q <= (ddr3_req.burstcnt == 8'd4) ? 2'd3 : 2'd0;
                 if (grant_flash_ddr)      ddr_rd_owner_q <= 2'd1;
                 else if (grant_host_ddr)  ddr_rd_owner_q <= 2'd0;
-                else                      ddr_rd_owner_q <= 2'd2;
+                else if (grant_dma_ddr)   ddr_rd_owner_q <= 2'd2;
+                else                      ddr_rd_owner_q <= 2'd3;
             end
 
             // Coherent DMA Snoop + DDR3 FSM
@@ -1366,12 +1382,14 @@ module chipset_430tx_piix4
                                     endcase
                                 end
                                 3'd3: begin
-                                    case (cfg_cur_off)
-                                        8'h04: usb_io_en_q      <= cfg_masked_wbyte[0];
-                                        8'h20: usb_bar4_q[7:5]  <= cfg_masked_wbyte[7:5];
-                                        8'h21: usb_bar4_q[15:8] <= cfg_masked_wbyte;
-                                        default: ;
-                                    endcase
+                                    if (!DOS_ULTIMATE) begin
+                                        case (cfg_cur_off)
+                                            8'h04: usb_io_en_q      <= cfg_masked_wbyte[0];
+                                            8'h20: usb_bar4_q[7:5]  <= cfg_masked_wbyte[7:5];
+                                            8'h21: usb_bar4_q[15:8] <= cfg_masked_wbyte;
+                                            default: ;
+                                        endcase
+                                    end
                                 end
                                 default: begin
                                     case (cfg_cur_off)
@@ -1379,9 +1397,9 @@ module chipset_430tx_piix4
                                         8'h41: pmba_q[15:8]      <= cfg_masked_wbyte;
                                         8'h5B: devactb_apmc_en_q <= cfg_masked_wbyte[1];
                                         8'h80: pm_io_en_q        <= cfg_masked_wbyte[0];
-                                        8'h90: smbba_q[7:4]      <= cfg_masked_wbyte[7:4];
-                                        8'h91: smbba_q[15:8]     <= cfg_masked_wbyte;
-                                        8'hD2: smb_io_en_q       <= cfg_masked_wbyte[0];
+                                        8'h90: if (!DOS_ULTIMATE) smbba_q[7:4]  <= cfg_masked_wbyte[7:4];
+                                        8'h91: if (!DOS_ULTIMATE) smbba_q[15:8] <= cfg_masked_wbyte;
+                                        8'hD2: if (!DOS_ULTIMATE) smb_io_en_q   <= cfg_masked_wbyte[0];
                                         default: ;
                                     endcase
                                 end
@@ -1491,14 +1509,12 @@ module chipset_430tx_piix4
                     end else begin
                         h_beat_q <= h_beat_q + 2'd1;
                         if (h_pci_mem_burst_q) begin
-                            h_dw_hi_q       <= 1'b0;
-                            h_split_2nd_q   <= 1'b1;
-                            pci_to_q        <= 2'd0;
-                            cur_dw_be_q     <= h_be_q[3:0];
-                            cur_dw_wdata_q  <= h_wdata_q[31:0];
-                            cur_io_port_q   <= {h_addr_q[15:3], 1'b0, first_be4(h_be_q[3:0])};
-                            cur_io_byte_w_q <= first_wbyte(h_be_q[3:0], h_wdata_q[31:0]);
-                            h_fsm_q         <= H_PCI_WAIT;
+                            h_dw_hi_q     <= 1'b0;
+                            h_split_2nd_q <= 1'b1;
+                            pci_to_q      <= 2'd0;
+                            cur_dw_be_q   <= h_be_q[3:0];
+                            cur_io_port_q <= {h_addr_q[15:3], 1'b0, first_be4(h_be_q[3:0])};
+                            h_fsm_q       <= H_PCI_WAIT;
                         end
                     end
                 end

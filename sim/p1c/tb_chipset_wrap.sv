@@ -5,7 +5,9 @@
 
 module tb_chipset_wrap
     import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*, et6000_pkg::*;
-(
+#(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
     input  logic        rst,
@@ -132,12 +134,34 @@ module tb_chipset_wrap
     input  logic        ddr_rvalid,
     input  logic [63:0] ddr_rdata,
 
+    // Direct NIC DDR3 mailbox port (active under DOS_ULTIMATE=1)
+    input  logic        nic_ddr_valid,
+    input  logic        nic_ddr_we,
+    input  logic [28:0] nic_ddr_addr,
+    input  logic [63:0] nic_ddr_wdata,
+    input  logic [7:0]  nic_ddr_be,
+    output logic        nic_ddr_ready,
+    output logic        nic_ddr_rvalid,
+    output logic [63:0] nic_ddr_rdata,
+
     output logic        pc_spkr_out,
     output logic        acpi_soft_off,
-    output logic [7:0]  port80_post
+    output logic [7:0]  port80_post,
+
+    // Red Book CD-DA audio stream & FIFO flow-control (for ATAPI CD-DA tests)
+    output logic        cdda_flush,
+    output logic        cdda_playing,
+    output logic        cdda_push,
+    output logic [15:0] cdda_left,
+    output logic [15:0] cdda_right,
+    output logic [7:0]  cdda_vol_l,
+    output logic [7:0]  cdda_vol_r,
+    input  logic        cdda_need_data,
+    input  logic        cdda_fifo_empty
 );
 
     rom_ioctl_t       bios_ioctl;
+    cdda_stream_t     cdda_out;
     blk_hps_i_t [3:0] ide_blk_i;
     blk_hps_o_t [3:0] ide_blk_o;
     host_req_t        host_req;
@@ -151,8 +175,8 @@ module tb_chipset_wrap
     pci_bm_rsp_t      pci_bm_rsp;
     isa_req_t         isa_req;
     isa_rsp_t         isa_rsp;
-    ddr3_req_t        ddr3_req;
-    ddr3_rsp_t        ddr3_rsp;
+    ddr3_req_t        ddr3_req, nic_ddr_req;
+    ddr3_rsp_t        ddr3_rsp, nic_ddr_rsp;
     vram_fast_req_t   vram_fast_req_unused;
 
     always_comb begin
@@ -217,9 +241,19 @@ module tb_chipset_wrap
         ddr3_rsp.ready  = ddr_ready;
         ddr3_rsp.rvalid = ddr_rvalid;
         ddr3_rsp.rdata  = ddr_rdata;
+
+        nic_ddr_req          = DDR3_REQ_IDLE;
+        nic_ddr_req.valid    = nic_ddr_valid;
+        nic_ddr_req.we       = nic_ddr_we;
+        nic_ddr_req.addr     = nic_ddr_addr;
+        nic_ddr_req.wdata    = nic_ddr_wdata;
+        nic_ddr_req.be       = nic_ddr_be;
+        nic_ddr_req.burstcnt = 8'd1;
     end
 
-    chipset_430tx_piix4 u_dut (
+    chipset_430tx_piix4 #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .rst           (rst),
@@ -255,8 +289,21 @@ module tb_chipset_wrap
         .port80_post   (port80_post),
         .et6k_fast_cfg (ET6K_FAST_CFG_IDLE),
         .vram_fast_req (vram_fast_req_unused),
-        .vram_fast_rsp (VRAM_FAST_RSP_IDLE)
+        .vram_fast_rsp (VRAM_FAST_RSP_IDLE),
+        .nic_ddr_req   (nic_ddr_req),
+        .nic_ddr_rsp   (nic_ddr_rsp),
+        .cdda_out      (cdda_out),
+        .cdda_need_data(cdda_need_data),
+        .cdda_fifo_empty(cdda_fifo_empty)
     );
+
+    assign cdda_flush   = cdda_out.flush;
+    assign cdda_playing = cdda_out.playing;
+    assign cdda_push    = cdda_out.push;
+    assign cdda_left    = cdda_out.left;
+    assign cdda_right   = cdda_out.right;
+    assign cdda_vol_l   = cdda_out.vol_l;
+    assign cdda_vol_r   = cdda_out.vol_r;
 
     assign ide_sd_lba_0      = ide_blk_o[0].sd_lba;
     assign ide_sd_blk_cnt_0  = ide_blk_o[0].sd_blk_cnt;
@@ -315,5 +362,9 @@ module tb_chipset_wrap
     assign ddr_wdata    = ddr3_req.wdata;
     assign ddr_be       = ddr3_req.be;
     assign ddr_burstcnt = ddr3_req.burstcnt;
+
+    assign nic_ddr_ready  = nic_ddr_rsp.ready;
+    assign nic_ddr_rvalid = nic_ddr_rsp.rvalid;
+    assign nic_ddr_rdata  = nic_ddr_rsp.rdata;
 
 endmodule

@@ -1137,7 +1137,7 @@ module mga2064w_vga_dac
 
         scan_cfg.h_chars       = hdisp_c;
         scan_cfg.vga_wrap_mode = (crtcext3_q[3] || (crtcext0_q[3:0] != 4'd0)) ? 2'b00
-                                 : ((vm_is_chain4 || vm_is_text_oe) ? 2'b11 : 2'b01);
+                                 : ((vm_is_chain4 || (vm_is_text_oe && (scan_cfg.scan_fmt == SCAN_VGA_TEXT))) ? 2'b11 : 2'b01);
         scan_cfg.double_horiz  = (!crtcext3_q[3]) && gr06_q[0] && ar10_q[3] && (cr01_q >= 8'd64);
         scan_cfg.double_scan   = (!crtcext3_q[3]) && cr09_q[7];
 

@@ -1085,6 +1085,103 @@ bios_entry:
     CAPTURE_FRAME 0x07
     REPORT_PASS 0x0008
 
+    /* ===================================================================== */
+    /* TEST 9: Page-1 320x400x256 Mode-X (CR0C=0x80) + Host Odd/Even B8000   */
+    /* ===================================================================== */
+    POST  0x90
+    movw  $0x6046, %dx; xorb %al, %al; outb %al, %dx     /* Disable hardware sprite */
+
+    /* Enter Mode 03h (bit 7=1 no-clear) and fill Page 0 B8000..BFFFF with poison text cells (0x1F57) */
+    movw  $0x0083, %ax
+    int   $0x10
+    cli
+    cld
+    call  enable_unreal_ds_es
+
+    movl  $0x000B8000, %edi
+    movl  $8192, %ecx
+    movl  $0x1F571F57, %eax
+    rep   stosl %eax, %es:(%edi)
+
+    /* Enter Mode 13h with bit 7=1 (no-clear, preserving Page 0 text in MDRAM 0x00000..0x0FFFF) */
+    movw  $0x0093, %ax
+    int   $0x10
+    cli
+    cld
+    call  enable_unreal_ds_es
+
+    /* Switch to Unchained 320x400x256 Mode-X in Page 1 (Start Address = 0x8000) */
+    movw  $0x03C4, %dx
+    movw  $0x0F02, %ax; outw %ax, %dx                    /* SR02 = 0x0F */
+    movw  $0x0604, %ax; outw %ax, %dx                    /* SR04 = 0x06 (Chain4=0, OE_Dis=1) */
+
+    movw  $0x03CE, %dx
+    movb  $0x05, %al; outb %al, %dx; incw %dx; inb %dx, %al; andb $0xEF, %al; outb %al, %dx
+    decw  %dx
+    movb  $0x06, %al; outb %al, %dx; incw %dx; inb %dx, %al; andb $0xFD, %al; outb %al, %dx
+
+    movw  $0x03D4, %dx
+    movw  $0x800C, %ax; outw %ax, %dx                    /* CR0C = 0x80 (Start = 0x8000) */
+    movw  $0x000D, %ax; outw %ax, %dx                    /* CR0D = 0x00 */
+    movb  $0x09, %al; outb %al, %dx; incw %dx; inb %dx, %al; andb $0xE0, %al; outb %al, %dx
+    decw  %dx
+    movb  $0x14, %al; outb %al, %dx; incw %dx; inb %dx, %al; andb $0xBF, %al; outb %al, %dx
+    decw  %dx
+    movb  $0x17, %al; outb %al, %dx; incw %dx; inb %dx, %al; orb  $0x40, %al; outb %al, %dx
+
+    /* Program DAC entries 1..4 = Red, Green, Blue, Yellow; poison entries 0x1F & 0x57 = Magenta */
+    movw  $0x03C8, %dx; movb $0x01, %al; outb %al, %dx; incw %dx
+    movb  $63, %al; outb %al, %dx; xorb %al, %al; outb %al, %dx; outb %al, %dx /* 1: Red */
+    xorb  %al, %al; outb %al, %dx; movb $63, %al; outb %al, %dx; xorb %al, %al; outb %al, %dx /* 2: Green */
+    xorb  %al, %al; outb %al, %dx; outb %al, %dx; movb $63, %al; outb %al, %dx /* 3: Blue */
+    movb  $63, %al; outb %al, %dx; outb %al, %dx; xorb %al, %al; outb %al, %dx /* 4: Yellow */
+
+    movw  $0x03C8, %dx; movb $0x1F, %al; outb %al, %dx; incw %dx
+    movb  $63, %al; outb %al, %dx; xorb %al, %al; outb %al, %dx; movb $63, %al; outb %al, %dx
+    movw  $0x03C8, %dx; movb $0x57, %al; outb %al, %dx; incw %dx
+    movb  $63, %al; outb %al, %dx; xorb %al, %al; outb %al, %dx; movb $63, %al; outb %al, %dx
+
+    /* Fill Page 1 (0xA8000..0xAFCFF): top 200 lines P0..P3 = 1,2,3,4; bottom 200 lines = 4,3,2,1 */
+    movw  $0x03C4, %dx
+    movw  $0x0102, %ax; outw %ax, %dx
+    movl  $0x000A8000, %edi
+    movl  $4000, %ecx; movl $0x01010101, %eax; rep stosl %eax, %es:(%edi)
+    movl  $4000, %ecx; movl $0x04040404, %eax; rep stosl %eax, %es:(%edi)
+
+    movw  $0x0202, %ax; outw %ax, %dx
+    movl  $0x000A8000, %edi
+    movl  $4000, %ecx; movl $0x02020202, %eax; rep stosl %eax, %es:(%edi)
+    movl  $4000, %ecx; movl $0x03030303, %eax; rep stosl %eax, %es:(%edi)
+
+    movw  $0x0402, %ax; outw %ax, %dx
+    movl  $0x000A8000, %edi
+    movl  $4000, %ecx; movl $0x03030303, %eax; rep stosl %eax, %es:(%edi)
+    movl  $4000, %ecx; movl $0x02020202, %eax; rep stosl %eax, %es:(%edi)
+
+    movw  $0x0802, %ax; outw %ax, %dx
+    movl  $0x000A8000, %edi
+    movl  $4000, %ecx; movl $0x04040404, %eax; rep stosl %eax, %es:(%edi)
+    movl  $4000, %ecx; movl $0x01010101, %eax; rep stosl %eax, %es:(%edi)
+
+    /* Re-enable Host Odd/Even CPU addressing at B8000 (SR04=0x02, GR05=0x50, GR06=0x0F) */
+    movw  $0x03C4, %dx
+    movw  $0x0302, %ax; outw %ax, %dx
+    movw  $0x0204, %ax; outw %ax, %dx
+
+    movw  $0x03CE, %dx
+    movw  $0x0004, %ax; outw %ax, %dx
+    movw  $0x5005, %ax; outw %ax, %dx
+    movw  $0x0F06, %ax; outw %ax, %dx
+
+    /* Perform background Host Odd/Even writes to B8000 Page 0 while Page 1 Mode-X scans out */
+    movl  $0x000B8000, %edi
+    movl  $500, %ecx
+    movl  $0x1F571F57, %eax
+    rep   stosl %eax, %es:(%edi)
+
+    CAPTURE_FRAME 0x08
+    REPORT_PASS 0x0009
+
     /* Signal full test suite completion! */
     REPORT_PASS 0xFFFF
 99: hlt

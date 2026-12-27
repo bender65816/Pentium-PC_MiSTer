@@ -5,7 +5,9 @@
 
 module tb_superio_wrap
     import isa_pkg::*;
-(
+#(
+    parameter bit USE_MLAB = 1'b0
+) (
     input  logic               clk_cpu,
     input  logic               pci_ce,
     input  logic               rst,
@@ -51,6 +53,9 @@ module tb_superio_wrap
 
     // Sideband / I/O
     input  logic               awe_mfben,
+    input  logic               game_io_en,
+    input  logic [11:3]        game_io_base,
+    input  logic               sb_claims_irq9,
     input  logic [10:0]        ps2_key,
     input  logic [24:0]        ps2_mouse,
     input  logic [15:0]        ps2_mouse_ext,
@@ -106,7 +111,9 @@ module tb_superio_wrap
 
     logic kbc_a20_gate_unused, kbc_a20_we_unused, kbc_rc_pulse_unused;
 
-    superio_w83977tf u_dut (
+    superio_w83977tf #(
+        .USE_MLAB (USE_MLAB)
+    ) u_dut (
         .clk_cpu       (clk_cpu),
         .pci_ce        (pci_ce),
         .cfg_cpu_freq  (3'd0),
@@ -117,10 +124,13 @@ module tb_superio_wrap
         .isa_rsp       (isa_rsp),
         .fdd_blk_i     (fdd_blk_i),
         .fdd_blk_o     (fdd_blk_o),
-        .awe_mfben     (awe_mfben),
-        .mpu_io_en     (1'b1),
-        .mpu_io_base   (11'h198),
-        .ps2_key       (ps2_key),
+        .awe_mfben      (awe_mfben),
+        .mpu_io_en      (1'b1),
+        .mpu_io_base    (11'h198),
+        .game_io_en     (game_io_en),
+        .game_io_base   (game_io_base),
+        .sb_claims_irq9 (sb_claims_irq9),
+        .ps2_key        (ps2_key),
         .ps2_mouse     (ps2_mouse),
         .ps2_mouse_ext (ps2_mouse_ext),
         .uart_speed    (uart_speed),

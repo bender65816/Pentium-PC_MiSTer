@@ -380,6 +380,7 @@ struct FullSystemSim {
         dut.cfg_vga_a0000_wc = 0;
         dut.cfg_id_440fx = 1;
         dut.cfg_ram_sz   = 1; // 128 MB default
+        dut.cfg_isa_ne2k = 0;
         dut.aud_mode     = 0; // AWE32 / SB16+OPL3 active
         dut.dbg_vram_baddr = 0;
         dut.hps_rtc[0]   = 0x19120000u;
@@ -1143,8 +1144,9 @@ int main(int argc, char** argv) {
                   "A1: PCI Bus 0 enumerated Tseng Labs ET6000 (100C:3208, IO_EN|MEM_EN|LFB_EN=1) & executed baked 32 KB retail VBE 2.0 BIOS");
         sim.check(sim.optrom_banner_txt.find("4.00 MB") != std::string::npos,
                   "A1: Baked retail ET6000 PCI BIOS detected 4.00 MB MDRAM display memory with 0 external boot1.rom");
-        sim.check(slog.find("10ec:8029") == std::string::npos,
-                  "A1: RTL8029AS NIC cleanly omitted under PENTIUM_VIDEO_ET6000");
+        sim.check(slog.find("10ec:8029") != std::string::npos &&
+                  sim.ddr.peek64(DDR3_ENET_BASE) == 0x3130485445435050ULL,
+                  "A1: PCI Bus 0 enumerated Realtek RTL8029AS (10EC:8029) & initialized PPCETH01 DDR3 mailbox via u_chipset");
 #else
         sim.check(slog.find("102b:0519") != std::string::npos || sim.saw_vga_optrom,
                   "A1: PCI Bus 0 enumerated Matrox MGA-2064W (102B:0519) & executed SeaVGABIOS");

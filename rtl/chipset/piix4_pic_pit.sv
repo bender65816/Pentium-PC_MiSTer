@@ -113,20 +113,18 @@ module piix4_pic_pit #(
     assign nmi_out     = iochk_lat_q && !nmi_mask_70;
 
     // -------------------------------------------------------------------------
-    // 8254 3-Channel PIT (0x40..0x43): 16x16 M10K (Port A R/W + Port B RO)
+    // 8254 3-Channel PIT (0x40..0x43): 16x16 RAM (Port A R/W + Port B RO)
     //   0..2: cnt[0..2], 4..6: reload[0..2], 8..10: latch[0..2], 12..14: {stat, wr_lsb}
     // -------------------------------------------------------------------------
-    (* ramstyle = "M10K" *) logic [15:0] pit_ram [0:15];
     logic [3:0]  pit_a_addr, pit_b_addr;
     logic        pit_a_we;
     logic [15:0] pit_a_wdata, pit_rdata_a_q, pit_rdata_b_q;
 
+    (* ramstyle = "M10K, no_rw_check" *) logic [15:0] pit_ram [0:15];
+
     always_ff @(posedge clk_cpu) begin
         if (pit_a_we) pit_ram[pit_a_addr] <= pit_a_wdata;
         pit_rdata_a_q <= pit_ram[pit_a_addr];
-    end
-
-    always_ff @(posedge clk_cpu) begin
         pit_rdata_b_q <= pit_ram[pit_b_addr];
     end
 
@@ -293,6 +291,9 @@ module piix4_pic_pit #(
     logic       intr_out_q;
     logic [7:0] inta_vec_comb, inta_vec_q;
     logic [7:0] m_poll_byte_q, s_poll_byte_q;
+    logic [7:0] m_ack_q, s_ack_q;
+    logic [7:0] m_in_edge, m_rise, s_rise;
+    logic [7:0] m_ack_clr, s_ack_clr;
 
     assign m_irq_in = {
         isa_irq[7] | pirq_irq[7],
@@ -316,8 +317,25 @@ module piix4_pic_pit #(
         m_int        = !m_rcand[3] && (m_smm_q || m_risr[3] || (m_rcand[2:0] < m_risr[2:0]));
     end
 
-    assign intr_out = intr_out_q;
-    assign inta_vec = inta_vec_q;
+    assign intr_out  = intr_out_q;
+    assign inta_vec  = inta_vec_q;
+    assign m_in_edge = {m_irq_in[7:3], 1'b0, m_irq_in[1:0]};
+    assign m_rise    = (~elcr1_q & 8'hFB) & m_in_edge & ~m_prev_q;
+    assign s_rise    = ~elcr2_q & s_irq_in & ~s_prev_q;
+
+    // Align INTA acknowledge clear masks with inta_vec_q sampled 1 cycle earlier in H_IDLE
+    always_comb begin
+        m_ack_clr = 8'h00;
+        s_ack_clr = 8'h00;
+        if (inta_req && m_ack_q[7]) begin
+            if ((m_ack_q[2:0] != 3'd2) && !elcr1_q[m_ack_q[2:0]]) begin
+                m_ack_clr[m_ack_q[2:0]] = 1'b1;
+            end
+            if ((m_ack_q[2:0] == 3'd2) && s_ack_q[7] && !elcr2_q[s_ack_q[2:0]]) begin
+                s_ack_clr[s_ack_q[2:0]] = 1'b1;
+            end
+        end
+    end
 
     always_comb begin
         if (m_int && (m_hi_cand == 3'd2)) begin
@@ -492,6 +510,8 @@ module piix4_pic_pit #(
             inta_vec_q    <= 8'h0F;
             m_poll_byte_q <= 8'h00;
             s_poll_byte_q <= 8'h00;
+            m_ack_q       <= 8'h00;
+            s_ack_q       <= 8'h00;
 
             m_irr_q <= 8'h00; m_isr_q <= 8'h00; m_imr_q <= 8'h00; m_prev_q <= 8'h00;
             m_icw2_q <= 5'h01; m_icw4_q <= 5'h01; m_icw_step_q <= 2'd0;
@@ -530,24 +550,24 @@ module piix4_pic_pit #(
             s_int_q       <= !inta_req && s_int;
             s_hi_cand_q   <= s_hi_cand;
             pic_s_wr_d1_q <= io_valid && io_we && (sel_pic_s || sel_elcr2);
-            m_prev_q      <= {m_irq_in[7:3], 1'b0, m_irq_in[1:0]};
+            m_prev_q      <= m_in_edge;
             s_prev_q      <= s_irq_in;
-            m_irr_q       <= m_irr_q | ((~elcr1_q & 8'hFB) & {m_irq_in[7:3], 1'b0, m_irq_in[1:0]} & ~m_prev_q);
-            s_irr_q       <= s_irr_q | (~elcr2_q & s_irq_in & ~s_prev_q);
+            m_irr_q       <= (m_irr_q & ~m_ack_clr) | m_rise;
+            s_irr_q       <= (s_irr_q & ~s_ack_clr) | s_rise;
             intr_out_q    <= (inta_req || pic_s_wr_d1_q ||
                               (io_valid && (sel_pic_m || sel_pic_s || sel_elcr1 || sel_elcr2))) ? 1'b0 : m_int;
             inta_vec_q    <= inta_vec_comb;
             m_poll_byte_q <= m_int ? {1'b1, 4'b0000, m_hi_cand} : 8'h00;
             s_poll_byte_q <= s_int_q ? {1'b1, 4'b0000, s_hi_cand_q} : 8'h00;
+            m_ack_q       <= m_poll_byte_q;
+            s_ack_q       <= s_poll_byte_q;
 
-            if (inta_req && m_poll_byte_q[7]) begin
-                automatic logic [2:0] ack_m = m_poll_byte_q[2:0];
-                automatic logic [2:0] ack_s = s_poll_byte_q[2:0];
+            if (inta_req && m_ack_q[7]) begin
+                automatic logic [2:0] ack_m = m_ack_q[2:0];
+                automatic logic [2:0] ack_s = s_ack_q[2:0];
                 if (!m_icw4_q[1]) m_isr_q[ack_m] <= 1'b1;
-                if ((ack_m != 3'd2) && !elcr1_q[ack_m]) m_irr_q[ack_m] <= 1'b0;
-                if ((ack_m == 3'd2) && s_poll_byte_q[7]) begin
-                    if (!s_icw4_q[1]) s_isr_q[ack_s] <= 1'b1;
-                    if (!elcr2_q[ack_s]) s_irr_q[ack_s] <= 1'b0;
+                if ((ack_m == 3'd2) && s_ack_q[7] && !s_icw4_q[1]) begin
+                    s_isr_q[ack_s] <= 1'b1;
                 end
             end
 

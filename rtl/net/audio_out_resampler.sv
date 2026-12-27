@@ -158,45 +158,57 @@ module audio_out_resampler
                 aux_r_sync_q   <= aux_r_hold_q;
             end
 
-            if (tick48_q[3:0] == 4'd0) begin
-                automatic logic signed [15:0] spkr_tgt = spkr_meta2 ? 16'sd8192 : -16'sd8192;
-                automatic logic signed [16:0] spkr_err = {spkr_tgt[15], spkr_tgt} - {spkr_filt_q[15], spkr_filt_q};
-                spkr_filt_q <= spkr_filt_q + iir_step_div128(spkr_err);
-            end
-            if (tick48_q[7:0] == 8'd0) begin
-                automatic logic signed [16:0] dc_err    = {spkr_filt_q[15], spkr_filt_q} - {spkr_dc_q[15], spkr_dc_q};
-                automatic logic signed [16:0] aux_err_l = {aux_l_sync_q[15], aux_l_sync_q} - {aux_dc_l_q[15], aux_dc_l_q};
-                automatic logic signed [16:0] aux_err_r = {aux_r_sync_q[15], aux_r_sync_q} - {aux_dc_r_q[15], aux_dc_r_q};
-                spkr_dc_q  <= spkr_dc_q  + iir_step_div128(dc_err);
-                aux_dc_l_q <= aux_dc_l_q + iir_step_div128(aux_err_l);
-                aux_dc_r_q <= aux_dc_r_q + iir_step_div128(aux_err_r);
+            begin
+                automatic logic signed [15:0] spkr_tgt  = spkr_meta2 ? 16'sd8192 : -16'sd8192;
+                automatic logic               do_spkr   = (tick48_q[3:0] == 4'd4);
+                automatic logic               do_dc_s   = (tick48_q[7:0] == 8'd5);
+                automatic logic               do_dc_l   = (tick48_q[7:0] == 8'd6);
+                automatic logic               do_dc_r   = (tick48_q[7:0] == 8'd7);
+                automatic logic signed [15:0] iir_in    = do_spkr ? spkr_tgt     :
+                                                          do_dc_s ? spkr_filt_q  :
+                                                          do_dc_l ? aux_l_sync_q : aux_r_sync_q;
+                automatic logic signed [15:0] iir_st    = do_spkr ? spkr_filt_q  :
+                                                          do_dc_s ? spkr_dc_q    :
+                                                          do_dc_l ? aux_dc_l_q   : aux_dc_r_q;
+                automatic logic signed [16:0] iir_err   = {iir_in[15], iir_in} - {iir_st[15], iir_st};
+                automatic logic signed [15:0] iir_next  = iir_st + iir_step_div128(iir_err);
+                if (do_spkr) spkr_filt_q <= iir_next;
+                if (do_dc_s) spkr_dc_q   <= iir_next;
+                if (do_dc_l) aux_dc_l_q  <= iir_next;
+                if (do_dc_r) aux_dc_r_q  <= iir_next;
             end
 
             tick48_q <= tick48_q + 9'd1;
 
-            if (tick48_q == 9'd0) begin
-                interp_busy_q <= 1'b1;
-                interp_ch_q   <= 1'b0;
-                interp_frac_q <= frac_q[15:8];
-                interp_diff_q <= {s_curr_l_q[15], s_curr_l_q} - {s_prev_l_q[15], s_prev_l_q};
-                interp_prev_q <= s_prev_l_q;
-            end else if (interp_busy_q) begin
-                automatic logic signed [16:0] spkr_ac = {spkr_filt_q[15], spkr_filt_q} - {spkr_dc_q[15], spkr_dc_q};
-                if (!interp_ch_q) begin
-                    automatic logic signed [16:0] aux_ac_l = {aux_l_sync_q[15], aux_l_sync_q} - {aux_dc_l_q[15], aux_dc_l_q};
-                    out_l_tmp_q   <= sat16({{2{interp_acc_w[23]}}, interp_acc_w[23:8]} +
-                                           {aux_ac_l[16], aux_ac_l} +
-                                           {spkr_ac[16], spkr_ac});
-                    interp_ch_q   <= 1'b1;
-                    interp_diff_q <= {s_curr_r_q[15], s_curr_r_q} - {s_prev_r_q[15], s_prev_r_q};
-                    interp_prev_q <= s_prev_r_q;
-                end else begin
-                    automatic logic signed [16:0] aux_ac_r = {aux_r_sync_q[15], aux_r_sync_q} - {aux_dc_r_q[15], aux_dc_r_q};
-                    interp_busy_q <= 1'b0;
-                    audio_l       <= out_l_tmp_q;
-                    audio_r       <= sat16({{2{interp_acc_w[23]}}, interp_acc_w[23:8]} +
-                                           {aux_ac_r[16], aux_ac_r} +
-                                           {spkr_ac[16], spkr_ac});
+            begin
+                automatic logic               load_r    = (tick48_q != 9'd0);
+                automatic logic signed [15:0] curr_mux  = load_r ? s_curr_r_q : s_curr_l_q;
+                automatic logic signed [15:0] prev_mux  = load_r ? s_prev_r_q : s_prev_l_q;
+                automatic logic signed [16:0] diff_mux  = {curr_mux[15], curr_mux} - {prev_mux[15], prev_mux};
+                automatic logic signed [15:0] aux_s_mux = interp_ch_q ? aux_r_sync_q : aux_l_sync_q;
+                automatic logic signed [15:0] aux_d_mux = interp_ch_q ? aux_dc_r_q   : aux_dc_l_q;
+                automatic logic signed [16:0] spkr_ac   = {spkr_filt_q[15], spkr_filt_q} - {spkr_dc_q[15], spkr_dc_q};
+                automatic logic signed [16:0] aux_ac    = {aux_s_mux[15], aux_s_mux} - {aux_d_mux[15], aux_d_mux};
+                automatic logic signed [15:0] mix_sat   = sat16({{2{interp_acc_w[23]}}, interp_acc_w[23:8]} +
+                                                                {aux_ac[16], aux_ac} +
+                                                                {spkr_ac[16], spkr_ac});
+                if (tick48_q == 9'd0) begin
+                    interp_busy_q <= 1'b1;
+                    interp_ch_q   <= 1'b0;
+                    interp_frac_q <= frac_q[15:8];
+                    interp_diff_q <= diff_mux;
+                    interp_prev_q <= prev_mux;
+                end else if (interp_busy_q) begin
+                    if (!interp_ch_q) begin
+                        out_l_tmp_q   <= mix_sat;
+                        interp_ch_q   <= 1'b1;
+                        interp_diff_q <= diff_mux;
+                        interp_prev_q <= prev_mux;
+                    end else begin
+                        interp_busy_q <= 1'b0;
+                        audio_l       <= out_l_tmp_q;
+                        audio_r       <= mix_sat;
+                    end
                 end
             end
         end

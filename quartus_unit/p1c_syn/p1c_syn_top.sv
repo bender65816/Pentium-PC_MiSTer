@@ -50,6 +50,8 @@ module p1c_syn_top #(
     logic              acpi_soft_off;
     logic [7:0]        port80_post;
     vram_fast_req_t    vram_fast_req_unused;
+    ddr3_rsp_t         nic_ddr_rsp_unused;
+    cdda_stream_t      cdda_out_unused;
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
@@ -101,7 +103,12 @@ module p1c_syn_top #(
         .port80_post   (port80_post),
         .et6k_fast_cfg (ET6K_FAST_CFG_IDLE),
         .vram_fast_req (vram_fast_req_unused),
-        .vram_fast_rsp (VRAM_FAST_RSP_IDLE)
+        .vram_fast_rsp (VRAM_FAST_RSP_IDLE),
+        .nic_ddr_req   (DDR3_REQ_IDLE),
+        .nic_ddr_rsp   (nic_ddr_rsp_unused),
+        .cdda_out      (cdda_out_unused),
+        .cdda_need_data(1'b0),
+        .cdda_fifo_empty(1'b1)
     );
 
     logic [OUT_W-1:0] out_bus;

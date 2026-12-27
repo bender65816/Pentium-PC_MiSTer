@@ -212,6 +212,10 @@ struct AudioHarness {
     uint8_t               dma1_last_rd = 0;
     bool                  dma1_saw_rd = false;
 
+    std::vector<uint8_t>  dma3_buf;
+    size_t                dma3_pos = 0;
+    bool                  dma3_enable = false;
+
     std::vector<uint16_t> dma5_buf;
     size_t                dma5_pos = 0;
     bool                  dma5_auto = false;
@@ -220,6 +224,16 @@ struct AudioHarness {
     std::vector<uint16_t> dma7_buf;
     size_t                dma7_pos = 0;
     bool                  dma7_enable = false;
+
+    // Optional Red Book CD-DA clk_cpu stream feeder
+    bool     cdda_feed_en    = false;
+    bool     cdda_playing    = false;
+    bool     cdda_flush_req  = false;
+    uint8_t  cdda_vol_l      = 0xFF;
+    uint8_t  cdda_vol_r      = 0xFF;
+    uint64_t cdda_sample_idx = 0;
+    double   cdda_freq_l     = 1000.0;
+    double   cdda_freq_r     = 2000.0;
 
     AudioHarness() {
         dut = new Vaudio_subsys();
@@ -232,6 +246,7 @@ struct AudioHarness {
         dut->aud_mode  = 2; // AUD_BOTH
         set_isa_req(dut->isa_req, false, false, false, 0, 0, 0);
         dut->ioctl_rom = 0;
+        dut->cdda_in   = 0;
         dut->sdram_dq_i = 0;
         dut->eval();
     }
@@ -250,6 +265,23 @@ struct AudioHarness {
         if (cpu_edge) cpu_acc -= 9;
 
         // Rising edge(s)
+        if (cpu_edge) {
+            bool push_now = cdda_feed_en && (dut->cdda_need_data != 0) && !cdda_flush_req;
+            int16_t sl = 0, sr = 0;
+            if (push_now) {
+                sl = static_cast<int16_t>(std::lrint(24000.0 * std::sin(2.0 * PI * cdda_freq_l * double(cdda_sample_idx) / 44100.0)));
+                sr = static_cast<int16_t>(std::lrint(24000.0 * std::sin(2.0 * PI * cdda_freq_r * double(cdda_sample_idx) / 44100.0)));
+                cdda_sample_idx++;
+            }
+            dut->cdda_in = (uint64_t(cdda_flush_req ? 1 : 0) << 50) |
+                           (uint64_t(cdda_playing   ? 1 : 0) << 49) |
+                           (uint64_t(push_now       ? 1 : 0) << 48) |
+                           (uint64_t(uint16_t(sl))           << 32) |
+                           (uint64_t(uint16_t(sr))           << 16) |
+                           (uint64_t(cdda_vol_l)             <<  8) |
+                           uint64_t(cdda_vol_r);
+            cdda_flush_req = false;
+        }
         dut->clk_sdram = 1;
         if (aud_edge) dut->clk_aud = 1;
         if (cpu_edge) {
@@ -298,6 +330,13 @@ struct AudioHarness {
                     dma1_last_rd = (uint8_t)(dma_transfer_read(1) & 0xFF);
                     dma1_saw_rd  = true;
                     dma1_enable  = false;
+                }
+            } else if (dma3_enable && (rsp.drq & (1 << 3))) {
+                if (dma3_pos < dma3_buf.size()) {
+                    uint8_t b = dma3_buf[dma3_pos++];
+                    bool tc = (dma3_pos == dma3_buf.size());
+                    dma_transfer_write(3, b, tc);
+                    if (tc) dma3_enable = false;
                 }
             } else if (dma5_enable && (rsp.drq & (1 << 5))) {
                 if (!dma5_buf.empty() && dma5_pos < dma5_buf.size()) {
@@ -401,9 +440,9 @@ struct AudioHarness {
     }
 
     void io_write16(uint16_t port, uint16_t val) {
-        bool hi = (port & 2) != 0;
-        uint32_t wd = hi ? ((uint32_t)val << 16) : (uint32_t)val;
-        uint8_t  be = hi ? 0xC : 0x3;
+        uint8_t lane = port & 3;
+        uint32_t wd  = (uint32_t)val << (lane * 8);
+        uint8_t  be  = (uint8_t)(0x3U << lane);
         set_isa_req(dut->isa_req, false, true, false, port, wd, be);
         int guard = 0;
         IsaRsp rsp;
@@ -679,18 +718,44 @@ int main(int argc, char** argv) {
             break;
         }
     }
-    CHECK(res_bytes.size() == 109 && res_bytes[0] == 0x0A && res_bytes[107] == 0x79,
+    CHECK(res_bytes.size() == 117 && res_bytes[0] == 0x0A && res_bytes[115] == 0x79 && res_bytes[116] == 0xC8,
           "PnP Resource Data stream length/end-tag mismatch (len=%zu)", res_bytes.size());
     CHECK(res_sum == 0x00, "PnP Resource Data End-Tag checksum sum != 0x00 (got 0x%02X)", res_sum);
+    CHECK(res_bytes[19] == 0x0E && res_bytes[20] == 0x8C && res_bytes[21] == 0x00 && res_bytes[22] == 0x01,
+          "PnP LDN 0 Logical Device ID must be CTL0001 (got %02X %02X %02X %02X)",
+          res_bytes[19], res_bytes[20], res_bytes[21], res_bytes[22]);
+    CHECK(res_bytes[34] == 0x00 && res_bytes[38] == 0x30,
+          "PnP LDN 0 MPU-401 descriptor must allow 0x0300..0x0330 align 0x30 (got min_lo=0x%02X align=0x%02X)",
+          res_bytes[34], res_bytes[38]);
+    CHECK(res_bytes[65] == 0x0B,
+          "PnP LDN 0 DF1 8-bit DMA mask expected 0x0B ({0,1,3}), got 0x%02X", res_bytes[65]);
+    CHECK(res_bytes[77] == 0x47 && res_bytes[78] == 0x01 && res_bytes[79] == 0x00 && res_bytes[80] == 0x02 &&
+          res_bytes[81] == 0x00 && res_bytes[82] == 0x02 && res_bytes[83] == 0x01 && res_bytes[84] == 0x08,
+          "PnP LDN 1 CTL7001 Gameport 0x0200..0x0207 descriptor mismatch");
     CHECK(tb.dut->mpu_io_en == 1 && tb.dut->mpu_io_base == 0x198,
           "PnP default MPU-401 decode expected en=1 base=0x198 (0x330)");
+    CHECK(tb.dut->game_io_en == 1 && tb.dut->game_io_base == 0x40 && tb.dut->sb_claims_irq9 == 0,
+          "PnP default Gameport/IRQ9 export expected game_en=1 base=0x40 sb_claims_irq9=0");
 
-    // Verify LDN 1 (CTL7001, 0 I/O descriptors) returns 0x00 on 0x60..0x65 and LDN 0/2 return defaults
+    // Verify LDN 1 (CTL7001 Gameport) resets active at 0x0200, relocates, and gates game_io_en
     tb.io_write8(0x279, 0x07); tb.io_write8(0xA79, 0x01);
-    for (uint8_t r = 0x60; r <= 0x65; ++r) {
+    tb.io_write8(0x279, 0x30);
+    CHECK(tb.io_read8(0x20B) == 0x01, "LDN 1 must reset active (0x30 == 0x01)");
+    tb.io_write8(0x279, 0x60);
+    CHECK(tb.io_read8(0x20B) == 0x02, "LDN 1 0x60 expected 0x02");
+    tb.io_write8(0x279, 0x61);
+    CHECK(tb.io_read8(0x20B) == 0x00, "LDN 1 0x61 expected 0x00");
+    for (uint8_t r = 0x62; r <= 0x65; ++r) {
         tb.io_write8(0x279, r);
         CHECK(tb.io_read8(0x20B) == 0x00, "LDN 1 reg 0x%02X leaked non-zero value", r);
     }
+    tb.io_write8(0x279, 0x61); tb.io_write8(0xA79, 0x08); // Relocate to 0x0208
+    CHECK(tb.dut->game_io_base == 0x41, "LDN 1 game_io_base expected 0x41 (0x0208)");
+    tb.io_write8(0x279, 0x30); tb.io_write8(0xA79, 0x00); // Deactivate LDN 1
+    CHECK(tb.dut->game_io_en == 0, "LDN 1 deactivate must clear game_io_en");
+    tb.io_write8(0x279, 0x61); tb.io_write8(0xA79, 0x00); // Restore 0x0200
+    tb.io_write8(0x279, 0x30); tb.io_write8(0xA79, 0x01); // Re-activate LDN 1
+    CHECK(tb.dut->game_io_en == 1 && tb.dut->game_io_base == 0x40, "LDN 1 restore failed");
     tb.io_write8(0x279, 0x07); tb.io_write8(0xA79, 0x00);
     tb.io_write8(0x279, 0x71);
     CHECK(tb.io_read8(0x20B) == 0x02, "LDN 0 IRQ Type (0x71) expected 0x02 (+Edge)");
@@ -1240,6 +1305,452 @@ int main(int argc, char** argv) {
           "soft_rst corrupted boot2.rom in external SDRAM!");
     std::printf("  PASS: Round-15 regressions (DCYSUSV release RMS %.4f->%.6f, HWCF=0x%04X/0x%04X, 0x24A, 0x0E22, soft_rst)\n",
                 rel_on_rms, rel_off_rms, hwcf1_rb, hwcf2_rb);
+
+    // ------------------------------------------------------------------------
+    // TEST 8: Win95 SB16 PnP/Mixer Mirror + 0xE3 45B + IRQ9/Folded-DMA +
+    //         16-Bit ISA Writes + YMF262 OPL3 Fidelity & Mute Regressions
+    // ------------------------------------------------------------------------
+    std::printf("[TEST 8] Win95 SB16 PnP/Mixer mirror + 0xE3 45B + 16-bit ISA writes + YMF262 OPL3 fidelity...\n");
+
+    // 8A: SB16 0xE3 45-byte copyright string & DSP reset clearing held 0x10 DAC DC offset
+    tb.io_write8(0x226, 0x01);
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    tb.io_write8(0x226, 0x00);
+    CHECK(tb.io_read8(0x22A) == 0xAA, "TEST 8A: SB16 reset 0xAA missing");
+    tb.io_write8(0x22C, 0xE3);
+    std::string e3_str;
+    bool e3_saw_nul = false;
+    for (int i = 0; i < 48; ++i) {
+        int rg = 0;
+        while ((tb.io_read8(0x22E) & 0x80) == 0) {
+            tb.step_cpu_pci();
+            CHECK(++rg < 400, "TEST 8A: 0xE3 read timeout at byte %d", i);
+        }
+        uint8_t ch = tb.io_read8(0x22A);
+        if (ch == 0x00) { e3_saw_nul = true; break; }
+        e3_str.push_back((char)ch);
+    }
+    CHECK(e3_saw_nul && e3_str == "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.",
+          "TEST 8A: 0xE3 copyright mismatch (len=%zu): '%s'", e3_str.size(), e3_str.c_str());
+
+    // Drive max positive 0x10 Direct DAC sample, confirm non-zero DC, then verify 0x226 DSP reset clears pcm_l/r
+    tb.io_write8(0x22C, 0x10);
+    tb.io_write8(0x22C, 0xFF);
+    tb.clear_cap();
+    tb.run_frames(8);
+    CHECK(tb.cap_l.back() > 100000 && tb.cap_r.back() > 100000,
+          "TEST 8A: 0x10 Direct DAC did not drive positive DC offset (L=%d)", tb.cap_l.back());
+    tb.io_write8(0x226, 0x01);
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    tb.io_write8(0x226, 0x00);
+    CHECK(tb.io_read8(0x22A) == 0xAA, "TEST 8A: SB16 second reset 0xAA missing");
+    tb.clear_cap();
+    tb.run_frames(8);
+    CHECK(tb.cap_l.back() == 0 && tb.cap_r.back() == 0,
+          "TEST 8A: SB16 DSP reset failed to clear held DAC DC offset (L=%d R=%d)",
+          tb.cap_l.back(), tb.cap_r.back());
+
+    // 8B: PnP -> CT1745 Mixer 0x80/0x81 mirror + IRQ 9 + folded 16-bit PCM over 8-bit DMA3 + IRQ=0/DMA=4 disable
+    auto send_pnp_key = [&]() {
+        tb.io_write8(0x279, 0x00);
+        tb.io_write8(0x279, 0x00);
+        uint8_t k = 0x6A;
+        for (int i = 0; i < 32; ++i) {
+            tb.io_write8(0x279, k);
+            k = (uint8_t)((k >> 1) | (((k ^ (k >> 1)) & 1) << 7));
+        }
+    };
+    send_pnp_key();
+    tb.io_write8(0x279, 0x00); tb.io_write8(0xA79, 0x82); // RD_DATA = 0x20B
+    tb.io_write8(0x279, 0x03); tb.io_write8(0xA79, 0x00);
+    tb.io_write8(0x279, 0x01);
+    for (int bit = 0; bit < 72; ++bit) { (void)tb.io_read8(0x20B); (void)tb.io_read8(0x20B); }
+    tb.io_write8(0x279, 0x06); tb.io_write8(0xA79, 0x01); // CSN = 1
+    tb.io_write8(0x279, 0x07); tb.io_write8(0xA79, 0x00); // LDN 0
+    tb.io_write8(0x279, 0x70); tb.io_write8(0xA79, 0x09); // IRQ = 9
+    tb.io_write8(0x279, 0x74); tb.io_write8(0xA79, 0x03); // DMA8 = 3
+    tb.io_write8(0x279, 0x75); tb.io_write8(0xA79, 0x04); // DMA16 = 4 (disabled -> fold 16-bit onto DMA3!)
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+
+    CHECK(tb.dut->sb_claims_irq9 == 1, "TEST 8B: sb_claims_irq9 must assert when PnP selects IRQ 9");
+    tb.io_write8(0x224, 0x80);
+    uint8_t mix80_irq9 = tb.io_read8(0x225);
+    tb.io_write8(0x224, 0x81);
+    uint8_t mix81_dma3 = tb.io_read8(0x225);
+    CHECK(mix80_irq9 == 0x01 && mix81_dma3 == 0x08,
+          "TEST 8B: PnP->Mixer mirror mismatch for IRQ9/DMA3/no-DMA16: 0x80=0x%02X 0x81=0x%02X",
+          mix80_irq9, mix81_dma3);
+
+    // Run 16-bit single-cycle mono PCM (8 samples = 16 bytes) folded over 8-bit DMA3 & firing IRQ 9!
+    tb.dma3_buf.clear();
+    for (int i = 0; i < 8; ++i) {
+        int16_t s = (int16_t)(4000 * ((i & 1) ? -1 : 1));
+        tb.dma3_buf.push_back((uint8_t)(s & 0xFF));
+        tb.dma3_buf.push_back((uint8_t)((uint16_t)s >> 8));
+    }
+    tb.dma3_pos    = 0;
+    tb.dma3_enable = true;
+    tb.io_write8(0x22C, 0x41); tb.io_write8(0x22C, 0xAC); tb.io_write8(0x22C, 0x44); // 44.1 kHz
+    tb.io_write8(0x22C, 0xB0); tb.io_write8(0x22C, 0x10); // 16-bit single-cycle mono signed
+    tb.io_write8(0x22C, 0x07); tb.io_write8(0x22C, 0x00); // 8 samples
+    tb.run_frames(24);
+    IsaRsp fold_rsp = get_isa_rsp(tb.dut->isa_rsp);
+    CHECK(!tb.dma3_enable && tb.dma3_pos == 16,
+          "TEST 8B: Folded 16-bit PCM did not drain 16 bytes via 8-bit DMA3 (pos=%zu)", tb.dma3_pos);
+    CHECK((fold_rsp.irq & (1 << 9)) != 0,
+          "TEST 8B: Folded 16-bit PCM on PnP IRQ 9 did not assert ISA IRQ 9 (irq=0x%04X)", fold_rsp.irq);
+    (void)tb.io_read8(0x22F); // Acknowledge 16-bit IRQ
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    CHECK((get_isa_rsp(tb.dut->isa_rsp).irq & (1 << 9)) == 0, "TEST 8B: 0x22F ack did not clear IRQ 9");
+
+    // Disable IRQ=0 and DMA8=4, DMA16=4 via PnP -> verify Mixer 0x80==0, 0x81==0, sb_claims_irq9==0, 0xF2 silent
+    tb.io_write8(0x279, 0x70); tb.io_write8(0xA79, 0x00);
+    tb.io_write8(0x279, 0x74); tb.io_write8(0xA79, 0x04);
+    tb.io_write8(0x279, 0x75); tb.io_write8(0xA79, 0x04);
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    tb.io_write8(0x224, 0x80); uint8_t mix80_dis = tb.io_read8(0x225);
+    tb.io_write8(0x224, 0x81); uint8_t mix81_dis = tb.io_read8(0x225);
+    CHECK(tb.dut->sb_claims_irq9 == 0 && mix80_dis == 0x00 && mix81_dis == 0x00,
+          "TEST 8B: PnP IRQ=0/DMA=4 disable mismatch: claim9=%d 0x80=0x%02X 0x81=0x%02X",
+          tb.dut->sb_claims_irq9, mix80_dis, mix81_dis);
+    tb.io_write8(0x22C, 0xF2);
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    CHECK(get_isa_rsp(tb.dut->isa_rsp).irq == 0,
+          "TEST 8B: Disabled IRQ=0 leaked ISA IRQ mask 0x%04X", get_isa_rsp(tb.dut->isa_rsp).irq);
+    (void)tb.io_read8(0x22E);
+
+    // PnP Config Reset (0x02 = 0x01) restores IRQ5 / DMA1 / DMA5 in Mixer, and legacy Mixer 0x80 write still drives IRQ!
+    tb.io_write8(0x279, 0x02); tb.io_write8(0xA79, 0x03); // Reset config + Wait-for-Key
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    tb.io_write8(0x224, 0x80); uint8_t mix80_rst = tb.io_read8(0x225);
+    tb.io_write8(0x224, 0x81); uint8_t mix81_rst = tb.io_read8(0x225);
+    CHECK(mix80_rst == 0x02 && mix81_rst == 0x22,
+          "TEST 8B: PnP 0x02 reset did not restore Mixer 0x80=0x02 / 0x81=0x22 (got %02X / %02X)",
+          mix80_rst, mix81_rst);
+    tb.io_write8(0x224, 0x80); tb.io_write8(0x225, 0x08); // Legacy DOS Mixer selects IRQ 10
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    tb.io_write8(0x22C, 0xF2);
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    CHECK((get_isa_rsp(tb.dut->isa_rsp).irq & (1 << 10)) != 0,
+          "TEST 8B: Legacy Mixer 0x80=0x08 did not route 0xF2 to IRQ 10");
+    (void)tb.io_read8(0x22E);
+
+    // 8C: 16-bit atomic ISA word writes (OUT DX, AX across be=0x3, 0xC, and odd 0x6!)
+    tb.io_write16(0x224, 0x0280); // Mixer 0x80 <- 0x02 (IRQ 5) in single 16-bit OUT 0x224, AX (be=0x3)
+    CHECK(tb.io_read8(0x225) == 0x02, "TEST 8C: 16-bit OUT 0x224, 0x0280 failed");
+    tb.io_write16(0x388, 0xFF02); // Timer 1 = 0xFF via 16-bit OUT 0x388, AX (be=0x3)
+    tb.io_write16(0x388, 0x2104); // Start Timer 1 via 16-bit OUT 0x388, AX
+    tb.run_frames(8);
+    CHECK((tb.io_read8(0x388) & 0xC0) == 0xC0, "TEST 8C: 16-bit OUT 0x388, AX did not start OPL3 Timer 1");
+    // Odd-lane be=0x6 (port 0x221: writes 0x221 <- 0x80 reset IRQ, then 0x222 <- 0x05 Bank 1 addr!)
+    tb.io_write8(0x220, 0x04);
+    tb.io_write16(0x221, 0x0580);
+    CHECK((tb.io_read8(0x388) & 0xC0) == 0x00, "TEST 8C: Odd-lane 16-bit OUT 0x221 (be=0x6) low byte failed");
+    tb.io_write8(0x223, 0x01); // Complete Bank 1 reg 0x05 <- 0x01 latched by high byte of 0x221 write!
+    // Also verify 16-bit Bank 1 OUT 0x38A, AX (be=0xC)
+    tb.io_write16(0x38A, 0x0005); // NEW <- 0 via 16-bit OUT 0x38A, 0x0005
+
+    // Reset SB16 DSP output to silence so OPL3 tests measure pure FM output
+    tb.io_write8(0x226, 0x01);
+    for (int i = 0; i < 40; ++i) tb.step_sdram(false);
+    tb.io_write8(0x226, 0x00);
+    (void)tb.io_read8(0x22A);
+
+    // 8D-1: OPL2 WSE (0x01[5]) gating when NEW=0
+    tb.opl_w(true,  0x05, 0x00); // NEW = 0 (OPL2 compatibility)
+    tb.opl_w(false, 0x01, 0x00); // WSE = 0 -> wave select forced to pure sine (ws=0)
+    tb.opl_w(false, 0x20, 0x21); tb.opl_w(false, 0x40, 0x3F); // Mute modulator
+    tb.opl_w(false, 0x23, 0x21); tb.opl_w(false, 0x43, 0x00); // Full carrier, MULT=1, EGT=1
+    tb.opl_w(false, 0x63, 0xF0); tb.opl_w(false, 0x83, 0x0F);
+    tb.opl_w(false, 0xE3, 0x01); // Half-sine requested (rich 2nd harmonic at 880 Hz ONLY when WSE=1!)
+    tb.opl_w(false, 0xC0, 0x01); // Additive (CNT=1); NEW=0 forces CHA=CHB=1 at write time!
+    tb.opl_w(false, 0xA0, 580 & 0xFF);
+    tb.opl_w(false, 0xB0, 0x20 | (4 << 2) | ((580 >> 8) & 3)); // 440 Hz
+    tb.clear_cap();
+    tb.run_frames(1200);
+    double wse0_f1 = dft_mag_at(tb.cap_l, 150, 900, 440.0);
+    double wse0_f2 = dft_mag_at(tb.cap_l, 150, 900, 880.0);
+    tb.opl_w(false, 0x01, 0x20); // Enable WSE = 1 -> half-sine ws=1 activates immediately!
+    tb.clear_cap();
+    tb.run_frames(1200);
+    double wse1_f1 = dft_mag_at(tb.cap_l, 150, 900, 440.0);
+    double wse1_f2 = dft_mag_at(tb.cap_l, 150, 900, 880.0);
+    CHECK(wse0_f1 > 0.02 && wse0_f2 < wse0_f1 * 0.03 && wse1_f2 > wse1_f1 * 0.30,
+          "TEST 8D-1: OPL2 WSE (0x01[5]) gating failed: wse0(440=%.4f,880=%.4f) wse1(440=%.4f,880=%.4f)",
+          wse0_f1, wse0_f2, wse1_f1, wse1_f2);
+    tb.opl_w(false, 0xE3, 0x00);
+
+    // 8D-2: NEW 1 -> 0 mute preservation (clearing 0x105=0 on game exit must NOT un-mute CHA=CHB=0 channels!)
+    tb.opl_w(true,  0x05, 0x01); // NEW = 1
+    // Also exercise unified address latch (address on 0x38A, data on 0x389!)
+    tb.opl_w(true,  0x20, 0x21); tb.opl_w(true, 0x40, 0x3F);
+    tb.opl_w(true,  0x23, 0x21); tb.opl_w(true, 0x43, 0x00);
+    tb.opl_w(true,  0x63, 0xF0); tb.opl_w(true, 0x83, 0x0F);
+    tb.opl_w(true,  0xC0, 0x31); // Bank 1 Ch 9 L+R
+    tb.opl_w(true,  0xA0, 580 & 0xFF);
+    tb.io_write8(0x38A, 0xB0);
+    tb.io_write8(0x389, (uint8_t)(0x20 | (4 << 2) | ((580 >> 8) & 3))); // Unified latch writes Bank 1 0x1B0!
+    tb.opl_w(false, 0xC0, 0x01); // Mute Bank 0 Ch 0 (CHA=CHB=0 while KON=1)
+    tb.clear_cap();
+    tb.run_frames(120);
+    CHECK(calc_rms(tb.cap_l, 20, 80) > 0.02, "TEST 8D-2: Unified Bank 1 latch 0x38A->0x389 did not key-on Ch 9");
+    tb.opl_w(true,  0xC0, 0x01); // Mute Bank 1 Ch 9 (CHA=CHB=0 while KON=1!)
+    tb.run_frames(20);
+    tb.clear_cap();
+    tb.run_frames(80);
+    for (size_t i = 0; i < tb.cap_l.size(); ++i) {
+        CHECK(tb.cap_l[i] == 0 && tb.cap_r[i] == 0,
+              "TEST 8D-2: Muted CHA=CHB=0 channel leaked audio in NEW=1 at frame %zu", i);
+    }
+    // Exit OPL3 mode: write 0x105 = 0x00 WITHOUT touching 0xC0/0x1C0 or KON!
+    tb.opl_w(true, 0x05, 0x00);
+    tb.clear_cap();
+    tb.run_frames(160);
+    for (size_t i = 0; i < tb.cap_l.size(); ++i) {
+        CHECK(tb.cap_l[i] == 0 && tb.cap_r[i] == 0,
+              "TEST 8D-2: Clearing 0x105=0 un-muted previously muted channel at frame %zu (L=%d R=%d)!",
+              i, tb.cap_l[i], tb.cap_r[i]);
+    }
+    // Clean up Ch 0 & Ch 9
+    tb.opl_w(true,  0x05, 0x01);
+    tb.opl_w(false, 0xB0, 0x00);
+    tb.opl_w(true,  0xB0, 0x00);
+    tb.run_frames(80);
+
+    // 8D-3: 4-Op master channel panning (Op 4 on Slave Ch 3 uses Master Ch 0 CHA/CHB even when 0xC3 has CHA=CHB=0)
+    tb.opl_w(true, 0x05, 0x01);
+    tb.opl_w(true, 0x04, 0x01); // 4-op pair Ch 0+3
+    const uint8_t op4_offs[4] = {0x00, 0x03, 0x08, 0x0B};
+    for (int k = 0; k < 4; ++k) {
+        tb.opl_w(false, 0x20 + op4_offs[k], 0x21);
+        tb.opl_w(false, 0x40 + op4_offs[k], (k == 3) ? 0x02 : 0x3F);
+        tb.opl_w(false, 0x60 + op4_offs[k], 0xF0);
+        tb.opl_w(false, 0x80 + op4_offs[k], 0x0F);
+        tb.opl_w(false, 0xE0 + op4_offs[k], 0x00);
+    }
+    tb.opl_w(false, 0xC0, 0x10); // Master Ch 0: Left ONLY (CHA=1, CHB=0), CNT0=0
+    tb.opl_w(false, 0xC3, 0x00); // Slave  Ch 3: CHA=0, CHB=0, CNT1=0 (FM-FM, Op 4 is sole carrier!)
+    tb.opl_w(false, 0xA0, 580 & 0xFF);
+    tb.opl_w(false, 0xB0, 0x20 | (4 << 2) | ((580 >> 8) & 3));
+    tb.clear_cap();
+    tb.run_frames(400);
+    double pan4_l = calc_rms(tb.cap_l, 50, 300);
+    double pan4_r = calc_rms(tb.cap_r, 50, 300);
+    CHECK(pan4_l > 0.02 && pan4_r == 0.0,
+          "TEST 8D-3: 4-Op master panning failed (expected L>0.02, R==0.0; got L=%.5f R=%.5f)",
+          pan4_l, pan4_r);
+    tb.opl_w(false, 0xB0, 0x00);
+    tb.opl_w(true,  0x04, 0x00);
+    tb.run_frames(120);
+
+    // 8E-1: Non-sustaining EGT=0, AR=15, DR=0, SL=0, RR=13 auto-decay + 0x1FF mute clamp (no 0 dB hang!)
+    tb.opl_w(false, 0x20, 0x01); tb.opl_w(false, 0x40, 0x3F);
+    tb.opl_w(false, 0x23, 0x01); // EGT=0, MULT=1
+    tb.opl_w(false, 0x43, 0x00);
+    tb.opl_w(false, 0x63, 0xF0); // AR=15, DR=0!
+    tb.opl_w(false, 0x83, 0x0D); // SL=0,  RR=13!
+    tb.opl_w(false, 0xC0, 0x31);
+    tb.opl_w(false, 0xA0, 580 & 0xFF);
+    tb.opl_w(false, 0xB0, 0x00);
+    tb.run_frames(20);
+    tb.clear_cap();
+    tb.opl_w(false, 0xB0, 0x20 | (4 << 2) | ((580 >> 8) & 3));
+    tb.run_frames(800);
+    int32_t egt0_early_pk = 0, egt0_tail_pk = 0;
+    for (size_t i = 0; i < 120 && i < tb.cap_l.size(); ++i)
+        egt0_early_pk = std::max(egt0_early_pk, std::abs(tb.cap_l[i]));
+    for (size_t i = 650; i < tb.cap_l.size(); ++i)
+        egt0_tail_pk = std::max(egt0_tail_pk, std::abs(tb.cap_l[i]));
+    CHECK(egt0_early_pk > 100000 && egt0_tail_pk == 0,
+          "TEST 8E-1: EGT=0 DR=0 SL=0 voice hung or failed 0x1FF clamp (early_pk=%d tail_pk=%d)",
+          egt0_early_pk, egt0_tail_pk);
+    tb.opl_w(false, 0xB0, 0x00);
+    tb.run_frames(40);
+
+    // 8E-2: SL 3.0 dB/step (SL=4 -> -12 dB = 0.25x amplitude vs SL=0) & KSL 1.5/3.0/6.0 dB/oct ordering
+    auto measure_carrier_rms = [&](uint8_t ksl_tl, uint8_t sl_rr, uint8_t blk, uint16_t fnum) -> double {
+        tb.opl_w(false, 0xB0, 0x00);
+        tb.run_frames(40);
+        tb.opl_w(false, 0x23, 0x21); // EGT=1
+        tb.opl_w(false, 0x43, ksl_tl);
+        tb.opl_w(false, 0x63, 0xFF); // AR=15, DR=15
+        tb.opl_w(false, 0x83, sl_rr);
+        tb.opl_w(false, 0xA0, (uint8_t)(fnum & 0xFF));
+        tb.opl_w(false, 0xB0, (uint8_t)(0x20 | ((blk & 7) << 2) | ((fnum >> 8) & 3)));
+        tb.run_frames(60);
+        tb.clear_cap();
+        tb.run_frames(400);
+        return calc_rms(tb.cap_l, 20, 350);
+    };
+    double rms_sl0 = measure_carrier_rms(0x00, 0x0F, 4, 580);
+    double rms_sl4 = measure_carrier_rms(0x00, 0x4F, 4, 580);
+    double sl_ratio = (rms_sl0 > 0.0) ? (rms_sl4 / rms_sl0) : 0.0;
+    CHECK(sl_ratio > 0.20 && sl_ratio < 0.30,
+          "TEST 8E-2: SL=4/SL=0 ratio expected ~0.25 (-12 dB @ 3 dB/step), got %.4f", sl_ratio);
+
+    double rms_ksl0   = measure_carrier_rms(0x00, 0x0F, 6, 0x380); // 0 dB/oct
+    double rms_ksl1p5 = measure_carrier_rms(0x40, 0x0F, 6, 0x380); // 1.5 dB/oct (-8.8 dB @ 5.875 oct)
+    double rms_ksl3p0 = measure_carrier_rms(0x80, 0x0F, 6, 0x380); // 3.0 dB/oct (-17.6 dB @ 5.875 oct)
+    double rms_ksl6p0 = measure_carrier_rms(0xC0, 0x0F, 6, 0x380); // 6.0 dB/oct (-35.3 dB @ 5.875 oct)
+    CHECK(rms_ksl0 > rms_ksl1p5 && rms_ksl1p5 > rms_ksl3p0 && rms_ksl3p0 > rms_ksl6p0 && rms_ksl6p0 > 0.0005,
+          "TEST 8E-2: KSL ordering expected 0(%.4f) > 1.5(%.4f) > 3.0(%.4f) > 6.0(%.4f)",
+          rms_ksl0, rms_ksl1p5, rms_ksl3p0, rms_ksl6p0);
+
+    // Verify 8*pi FM modulation sideband energy (880 Hz / 1320 Hz sidebands on 440 Hz FM pair)
+    tb.opl_w(false, 0xB0, 0x00);
+    tb.run_frames(40);
+    tb.opl_w(false, 0x20, 0x21); tb.opl_w(false, 0x40, 0x10); // Active modulator (-12 dB -> beta ~ pi)
+    tb.opl_w(false, 0x60, 0xF0); tb.opl_w(false, 0x80, 0x0F);
+    tb.opl_w(false, 0x23, 0xE1); tb.opl_w(false, 0x43, 0x00); // Carrier w/ AM=1, VIB=1, EGT=1, MULT=1
+    tb.opl_w(false, 0x63, 0xF0); tb.opl_w(false, 0x83, 0x0F);
+    tb.opl_w(false, 0xC0, 0x30); // 2-op FM (CNT=0)
+    tb.opl_w(false, 0xBD, 0xC0); // Deep AM (4.8 dB) + Deep VIB (14 cents)
+    tb.opl_w(false, 0xA0, 580 & 0xFF);
+    tb.opl_w(false, 0xB0, 0x20 | (4 << 2) | ((580 >> 8) & 3));
+    tb.clear_cap();
+    tb.run_frames(1200);
+    double fm8pi_sb2 = dft_mag_at(tb.cap_l, 100, 1000, 880.0);
+    double fm8pi_sb3 = dft_mag_at(tb.cap_l, 100, 1000, 1320.0);
+    CHECK(fm8pi_sb2 > 0.004 || fm8pi_sb3 > 0.004,
+          "TEST 8E-2: 8*pi FM modulation sidebands too weak (sb2=%.5f sb3=%.5f)", fm8pi_sb2, fm8pi_sb3);
+    tb.opl_w(false, 0xBD, 0x00);
+    tb.opl_w(false, 0xB0, 0x00);
+    tb.run_frames(60);
+
+    // 8E-3: Authentic YMF262 Rhythm Mode (forced EGT=0 auto-decay + deterministic Top Cymbal rm_xor)
+    const uint8_t rhy_offs[6] = {0x10, 0x13, 0x11, 0x14, 0x12, 0x15};
+    for (uint8_t ro : rhy_offs) {
+        tb.opl_w(false, 0x20 + ro, 0x21); // EGT=1 deliberately set -> hardware must force EGT=0 in Rhythm Mode!
+        tb.opl_w(false, 0x40 + ro, 0x04);
+        tb.opl_w(false, 0x60 + ro, 0xF0); // AR=15, DR=0
+        tb.opl_w(false, 0x80 + ro, 0x0D); // SL=0,  RR=13
+        tb.opl_w(false, 0xE0 + ro, 0x00);
+    }
+    for (uint8_t ch = 6; ch <= 8; ++ch) {
+        tb.opl_w(false, 0xC0 + ch, 0x30);
+        tb.opl_w(false, 0xA0 + ch, 0x40 + ch * 0x35);
+        tb.opl_w(false, 0xB0 + ch, 0x0D); // KON=0 in 0xB6..0xB8, Block=3
+    }
+    tb.opl_w(false, 0xBD, 0x20);
+    tb.run_frames(20);
+    tb.clear_cap();
+    tb.opl_w(false, 0xBD, 0x3F); // Trigger all 5 rhythm drums simultaneously via 0xBD[4:0]!
+    tb.run_frames(800);
+    int32_t rhy_early_pk = 0, rhy_tail_pk = 0;
+    for (size_t i = 0; i < 150 && i < tb.cap_l.size(); ++i)
+        rhy_early_pk = std::max(rhy_early_pk, std::abs(tb.cap_l[i]));
+    for (size_t i = 650; i < tb.cap_l.size(); ++i)
+        rhy_tail_pk = std::max(rhy_tail_pk, std::abs(tb.cap_l[i]));
+    CHECK(rhy_early_pk > 200000 && rhy_tail_pk == 0,
+          "TEST 8E-3: Rhythm Mode drums failed forced EGT=0 auto-decay (early=%d tail=%d)",
+          rhy_early_pk, rhy_tail_pk);
+
+    // Top Cymbal (Op 17, 0x15) uses pure rm_xor (ZERO LFSR random flips when FNUM=0 on Ch 7 & Ch 8!)
+    tb.opl_w(false, 0xBD, 0x20);
+    for (uint8_t ro : rhy_offs) tb.opl_w(false, 0x40 + ro, 0x3F); // Mute other drums
+    tb.opl_w(false, 0x40 + 0x15, 0x00); // Unmute Top Cymbal (Op 17)
+    tb.opl_w(false, 0x60 + 0x15, 0xF0);
+    tb.opl_w(false, 0x80 + 0x15, 0x00); // RR=0 -> hold constant envelope level after attack
+    tb.opl_w(false, 0xA7, 0x00); tb.opl_w(false, 0xB7, 0x00); // HH FNUM=0
+    tb.opl_w(false, 0xA8, 0x00); tb.opl_w(false, 0xB8, 0x00); // TC FNUM=0
+    tb.run_frames(20);
+    tb.opl_w(false, 0xBD, 0x22); // Key-on Top Cymbal only
+    tb.run_frames(30);           // Settle AR=15 attack
+    tb.clear_cap();
+    tb.run_frames(120);
+    bool tc_stationary = !tb.cap_l.empty() && (std::abs(tb.cap_l[0]) > 50000);
+    for (size_t i = 1; i < tb.cap_l.size(); ++i) {
+        if (tb.cap_l[i] != tb.cap_l[0]) tc_stationary = false;
+    }
+    CHECK(tc_stationary,
+          "TEST 8E-3: Top Cymbal at FNUM=0 had random LFSR noise flips instead of pure rm_xor (s0=%d)",
+          tb.cap_l.empty() ? 0 : tb.cap_l[0]);
+    tb.opl_w(false, 0xBD, 0x00);
+    tb.opl_w(false, 0x80 + 0x15, 0x0F);
+    tb.run_frames(60);
+
+    std::printf("  PASS: Win95 SB16 PnP CTL0001/Mixer mirror/IRQ9/folded-DMA3, 0xE3 45B, 16-bit ISA writes, & YMF262 OPL3 fidelity!\n");
+
+    // ------------------------------------------------------------------------
+    // TEST 9: Red Book CD-DA Dual-Clock M10K FIFO + ATAPI/CT1745 CD Mixer
+    // ------------------------------------------------------------------------
+    std::printf("[TEST 9] Red Book CD-DA 256x32 Dual-Clock FIFO + ATAPI/CT1745 CD Mixer...\n");
+    {
+        auto sb_mix_w = [&](uint8_t idx, uint8_t val) {
+            tb.io_write8(0x224, idx);
+            tb.io_write8(0x225, val);
+        };
+        auto sb_mix_r = [&](uint8_t idx) -> uint8_t {
+            tb.io_write8(0x224, idx);
+            return tb.io_read8(0x225);
+        };
+
+        // Verify CT1745 CD mixer defaults after soft_rst (0x36=0xC0, 0x37=0xC0, 0x28=0xCC, 0x3C=0x1F)
+        uint8_t def_36 = sb_mix_r(0x36);
+        uint8_t def_37 = sb_mix_r(0x37);
+        uint8_t def_28 = sb_mix_r(0x28);
+        uint8_t def_3c = sb_mix_r(0x3C);
+        CHECK(def_36 == 0xC0 && def_37 == 0xC0 && def_28 == 0xCC && def_3c == 0x1F,
+              "Unexpected CT1745 CD mixer reset defaults: 36=%02X 37=%02X 28=%02X 3C=%02X",
+              def_36, def_37, def_28, def_3c);
+
+        // Stream 1000 Hz on Left and 2000 Hz on Right through the async clk_cpu -> clk_aud M10K FIFO
+        tb.cdda_vol_l      = 0xFF;
+        tb.cdda_vol_r      = 0xFF;
+        tb.cdda_freq_l     = 1000.0;
+        tb.cdda_freq_r     = 2000.0;
+        tb.cdda_sample_idx = 0;
+        tb.cdda_flush_req  = true;
+        tb.cdda_playing    = true;
+        tb.cdda_feed_en    = true;
+        tb.run_frames(80);
+        tb.clear_cap();
+        tb.run_frames(1024);
+
+        double mag_l_full = 0.0, mag_r_full = 0.0;
+        double pk_l = find_peak_freq(tb.cap_l, 0, 1024, 44100.0, 200.0, 5000.0, &mag_l_full);
+        double pk_r = find_peak_freq(tb.cap_r, 0, 1024, 44100.0, 200.0, 5000.0, &mag_r_full);
+        double xtalk_l = dft_mag_at(tb.cap_l, 0, 1024, 2000.0);
+        double xtalk_r = dft_mag_at(tb.cap_r, 0, 1024, 1000.0);
+        CHECK(std::fabs(pk_l - 1000.0) < 50.0 && std::fabs(pk_r - 2000.0) < 50.0 &&
+              mag_l_full > 0.045 && mag_r_full > 0.045 && xtalk_l < 0.005 && xtalk_r < 0.005,
+              "CD-DA stereo tone mismatch: L=%.1fHz(%.4f) R=%.1fHz(%.4f)",
+              pk_l, mag_l_full, pk_r, mag_r_full);
+
+        // Halve ATAPI Left volume (0x80 -> 16/32 = 0.5x) & cut CT1745 Right CD volume to 1/3 (0x37=0x40 -> 8/24)
+        tb.cdda_vol_l = 0x80;
+        sb_mix_w(0x37, 0x40);
+        CHECK(sb_mix_r(0x37) == 0x40 && (sb_mix_r(0x28) & 0x0F) == 0x04,
+              "CT1745 0x37/0x28 readback mismatch after CD.R update");
+        tb.run_frames(64);
+        tb.clear_cap();
+        tb.run_frames(1024);
+        double mag_l_half  = dft_mag_at(tb.cap_l, 0, 1024, 1000.0);
+        double mag_r_third = dft_mag_at(tb.cap_r, 0, 1024, 2000.0);
+        double ratio_l = mag_l_half / mag_l_full;
+        double ratio_r = mag_r_third / mag_r_full;
+        CHECK(ratio_l > 0.45 && ratio_l < 0.55 && ratio_r > 0.28 && ratio_r < 0.38,
+              "CD-DA volume scaling ratio out of bounds: ratio_l=%.3f ratio_r=%.3f", ratio_l, ratio_r);
+
+        // Mute CD.L/CD.R via CT1745 Output Mixer Switches (0x3C bits [2:1] = 0)
+        sb_mix_w(0x3C, 0x19);
+        tb.run_frames(32);
+        tb.clear_cap();
+        tb.run_frames(256);
+        double mute_rms_l = calc_rms(tb.cap_l, 16, 200);
+        double mute_rms_r = calc_rms(tb.cap_r, 16, 200);
+        CHECK(mute_rms_l == 0.0 && mute_rms_r == 0.0,
+              "CT1745 0x3C CD switch mute leaked signal: L=%.6f R=%.6f", mute_rms_l, mute_rms_r);
+
+        // Flush FIFO & stop feeding -> verify cdda_fifo_empty asserts cleanly
+        tb.cdda_feed_en   = false;
+        tb.cdda_playing   = false;
+        tb.cdda_flush_req = true;
+        tb.run_frames(16);
+        CHECK(tb.dut->cdda_fifo_empty == 1, "cdda_fifo_empty did not assert after FIFO flush");
+        std::printf("  PASS: Red Book CD-DA async FIFO & mixer (L=%.1fHz mag=%.3f->%.3f, R=%.1fHz mag=%.3f->%.3f, 0x3C mute=0.0)\n",
+                    pk_l, mag_l_full, mag_l_half, pk_r, mag_r_full, mag_r_third);
+    }
 
     std::printf("  SDRAM stats: reads=%d writes=%d refreshes=%d\n",
                 tb.sdram.read_count, tb.sdram.write_count, tb.sdram.ref_count);

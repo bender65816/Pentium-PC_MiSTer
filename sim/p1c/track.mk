@@ -3,8 +3,10 @@
 #
 # Track P1C (Intel 430TX + PIIX4) Verilator simulation rules.
 
-P1C_BUILD := build/p1c
-P1C_BIN   := $(P1C_BUILD)/Vtb_chipset_wrap
+P1C_BUILD     := build/p1c
+P1C_BIN       := $(P1C_BUILD)/Vtb_chipset_wrap
+P1C_DOS_BUILD := build/p1c_dos
+P1C_DOS_BIN   := $(P1C_DOS_BUILD)/Vtb_chipset_wrap
 
 P1C_SV := \
 	$(ROOT)/rtl/pkg/ddr3_map_pkg.sv \
@@ -21,7 +23,7 @@ P1C_SV := \
 	$(ROOT)/rtl/chipset/chipset_430tx_piix4.sv \
 	p1c/tb_chipset_wrap.sv
 
-.PHONY: test-p1c
+.PHONY: test-p1c test-p1c-dos
 
 $(P1C_BIN): $(P1C_SV) p1c/tb_chipset.cpp
 	@mkdir -p $(P1C_BUILD)
@@ -30,5 +32,17 @@ $(P1C_BIN): $(P1C_SV) p1c/tb_chipset.cpp
 		-Mdir $(P1C_BUILD) --top-module tb_chipset_wrap \
 		$(P1C_SV) p1c/tb_chipset.cpp
 
-test-p1c: $(P1C_BIN)
+$(P1C_DOS_BIN): $(P1C_SV) p1c/tb_chipset.cpp
+	@mkdir -p $(P1C_DOS_BUILD)
+	$(VERILATOR) --cc --exe --build -j 0 \
+		-GDOS_ULTIMATE=1 -CFLAGS "-DDOS_ULTIMATE=1" \
+		-Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+		-Mdir $(P1C_DOS_BUILD) --top-module tb_chipset_wrap \
+		$(P1C_SV) p1c/tb_chipset.cpp
+
+test-p1c-dos: $(P1C_DOS_BIN)
+	./$(P1C_DOS_BIN)
+
+test-p1c: $(P1C_BIN) $(P1C_DOS_BIN)
 	./$(P1C_BIN)
+	./$(P1C_DOS_BIN)

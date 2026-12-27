@@ -371,6 +371,7 @@ module fdc_82077aa
     wire       sds_wp_w  = !sds_ds_w[1] && drv_ro_q[sds_ds_w[0]];
     wire [7:0] sds_cyl_w = sds_ds_w[1] ? 8'd0 : cur_cyl_q[sds_ds_w[0]];
     wire       sds_t0_w  = (sds_cyl_w == 8'd0);
+    wire [8:0] byte_idx_inc_w = byte_idx_q + 9'd1;
 
     // Geometry mount latching (ungated clk_cpu): persists across warm resets and PLL switches.
     always_ff @(posedge clk_cpu) begin
@@ -439,15 +440,8 @@ module fdc_82077aa
             irq_q          <= 1'b0;
             state_q        <= ST_IDLE;
             res_mode_q     <= 2'd0;
-            res_b0_q       <= 8'h00;
-            res_b1_q       <= 8'h00;
             phase_idx_q    <= 4'd0;
             phase_last_q   <= 4'd0;
-            cmd_op_q       <= 8'h00;
-            cmd_mt_q       <= 1'b0;
-            cmd_ds_q       <= 2'd0;
-            cmd_hd_q       <= 1'b0;
-            active_drv_q   <= 1'b0;
             xfer_c_q       <= 8'd0;
             xfer_h_q       <= 8'd0;
             xfer_r_q       <= 8'd1;
@@ -455,14 +449,9 @@ module fdc_82077aa
             xfer_eot_q     <= 8'd18;
             fmt_sc_q       <= 8'd18;
             fmt_fill_q     <= 8'hF6;
-            fmt_sec_idx_q  <= 8'd0;
-            fmt_id_idx_q   <= 2'd0;
-            byte_idx_q     <= 9'd0;
-            sec_len_m1_q   <= 9'd511;
             tc_seen_q      <= 1'b0;
             is_write_op_q  <= 1'b0;
             is_format_op_q <= 1'b0;
-            active_lba_q   <= 13'd0;
             sd_rd_q[0]     <= 1'b0;
             sd_rd_q[1]     <= 1'b0;
             sd_wr_q[0]     <= 1'b0;
@@ -735,7 +724,7 @@ module fdc_82077aa
                                 tc_seen_q <= (!non_dma_q && dma_tc);
                                 state_q   <= ST_SEC_DONE;
                             end else begin
-                                byte_idx_q <= byte_idx_q + 9'd1;
+                                byte_idx_q <= byte_idx_inc_w;
                                 state_q    <= ST_RD_PREFETCH;
                             end
                         end
@@ -747,18 +736,18 @@ module fdc_82077aa
                                 if (!non_dma_q && dma_tc) tc_seen_q <= 1'b1;
                                 if (byte_idx_q == 9'd511) state_q <= ST_HPS_WR_REQ;
                                 else begin
-                                    byte_idx_q <= byte_idx_q + 9'd1;
+                                    byte_idx_q <= byte_idx_inc_w;
                                     state_q    <= ST_WR_PAD;
                                 end
                             end else begin
-                                byte_idx_q <= byte_idx_q + 9'd1;
+                                byte_idx_q <= byte_idx_inc_w;
                             end
                         end
                     end
 
                     ST_WR_PAD: begin
                         if (byte_idx_q == 9'd511) state_q <= ST_HPS_WR_REQ;
-                        else                      byte_idx_q <= byte_idx_q + 9'd1;
+                        else                      byte_idx_q <= byte_idx_inc_w;
                     end
 
                     ST_FMT_ID: begin
@@ -784,7 +773,7 @@ module fdc_82077aa
                             active_lba_q <= cur_lba_w;
                             state_q      <= ST_HPS_WR_REQ;
                         end else begin
-                            byte_idx_q <= byte_idx_q + 9'd1;
+                            byte_idx_q <= byte_idx_inc_w;
                         end
                     end
 

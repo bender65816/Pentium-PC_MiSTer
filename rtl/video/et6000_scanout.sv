@@ -398,31 +398,8 @@ module et6000_scanout
         if (rst_vram) begin
             fetch_req_q        <= 1'b0;
             fetch_is_spr_q     <= 1'b0;
-            fetch_addr_q       <= 19'd0;
-            fetch_burst_q      <= 4'd0;
-            fetch_y_q          <= 12'd0;
-            fetch_sub_y_q      <= 5'd0;
-            fetch_dbl_q        <= 1'b0;
-            fetch_post_lc_q    <= 1'b0;
-            fetch_row_qw_q     <= 19'd0;
-            fetch_line_rem_q   <= 11'd0;
             spr_pend_vram_q    <= 1'b0;
-            spr_row_vram_q     <= 6'd0;
-            vram_svga_q        <= 1'b0;
             vram_screen_off_q  <= 1'b1;
-            vram_dbl_scan_q    <= 1'b0;
-            vram_cga_ma13_q    <= 1'b0;
-            vram_herc_ma14_q   <= 1'b0;
-            vram_byte_mode_q   <= 1'b0;
-            vram_wrap_mode_q   <= 2'd0;
-            vram_char_max_q    <= 5'd0;
-            vram_v_disp_q      <= 12'd480;
-            vram_lc_q          <= 12'h7FF;
-            vram_top_line_qw_q <= 11'd40;
-            vram_split_qw_q    <= 9'd40;
-            vram_split_qw0_q   <= 1'b0;
-            vram_stride_qw_q   <= 10'd40;
-            vram_spr_base_q    <= 12'd0;
         end else begin
             if (spr_tog_vram_meta2 ^ spr_tog_vram_prev_q) begin
                 spr_pend_vram_q <= 1'b1;
@@ -841,35 +818,21 @@ module et6000_scanout
             rd_inflight_q      <= 1'b0;
 
             spr_tog_vga_q      <= 1'b0;
-            spr_req_row_vga_q  <= 6'd0;
             spr_line_hit_vga_q <= 1'b0;
             spr_eval_pend_q    <= 1'b0;
-            spr_eval_y_q       <= 12'd0;
-            spr_eff_x0_q       <= 13'd0;
-            spr_min_x_q        <= 12'd0;
 
             s0_de_q            <= 1'b0;
             s0_blank_q         <= 1'b1;
             s0_hs_q            <= 1'b1;
             s0_vs_q            <= 1'b1;
             s0_use_lut_q       <= 1'b1;
-            s0_lut_r_q         <= 8'd0;
-            s0_lut_g_q         <= 8'd0;
-            s0_lut_b_q         <= 8'd0;
-            s0_spr_x_ge_q      <= 1'b0;
-            s0_spr_dx_hi_q     <= 7'd0;
-            s0_spr_px_q        <= 6'd0;
 
             s1_de_q            <= 1'b0;
             s1_blank_q         <= 1'b1;
             s1_hs_q            <= 1'b1;
             s1_vs_q            <= 1'b1;
             s1_use_lut_q       <= 1'b1;
-            s1_tc_r_q          <= 8'd0;
-            s1_tc_g_q          <= 8'd0;
-            s1_tc_b_q          <= 8'd0;
             s1_spr_hit_q       <= 1'b0;
-            s1_spr_code_q      <= 2'b10;
 
             vga_hs             <= 1'b1;
             vga_vs             <= 1'b1;

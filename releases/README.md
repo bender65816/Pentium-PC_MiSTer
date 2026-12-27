@@ -4,10 +4,10 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 
 ---
 
-## 2026-12-26 Beta Release (ET6000 DOS Performance Edition, Deep IPC/Fmax Uplift & Second Reality VGA Fix)
+## 2026-12-26 Beta Release (ET6000 Unified NIC, Red Book CD-DA, Win95/OPL3/SB16 Fixes & Deep IPC/Fmax Uplift)
 
 - **Release Date**: `2026-12-26`
-- **Source Commit**: `e2cfecc1306812acf3477e243166bec5cc9407ae`
+- **Source Commit**: `424f1bf8402d6f63a3fde00feba10536a1d3feab` (`Pentium-PC_ET6000`); `e2cfecc1306812acf3477e243166bec5cc9407ae` (`Pentium-PC`, `Pentium-PC_GUS`)
 - **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
 
 ### Release Files & Checksums
@@ -16,7 +16,7 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 |---|---|---:|---:|---|---|
 | `Pentium-PC-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `40` | `4,605,304` B | `7090ec121cbb27959c35d170050e24c8` | `24a1b3794d39befa1176abd1e95145906bb7ff588ab73ce9578d38a7bf55a5e3` |
 | `Pentium-PC_GUS-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `60` | `4,581,856` B | `95029b25c0db07c6f8201fd32b9c454a` | `eff938a38d15b64a6253aa7b2a6bfe8e049d76ee2c74197dfc1545b2da67a129` |
-| `Pentium-PC_ET6000-bender-beta_20261226.rbf` | **DOS Performance Edition**: Tseng Labs `ET6000` (`4 MB` `108 MHz` SDRAM MDRAM + built-in `32 KB` VBE 2.0 ROM) + `SB16` + `OPL3` + `32 KB`/`32 KB` L1 + `1024`-BTB | `9` | `4,607,028` B | `28f503382491cec68e378ba8907d65a5` | `926c4f2dfc6f580c1a8722ebd10654c2a59763f02c3c46584db0e472065bdacc` |
+| `Pentium-PC_ET6000-bender-beta_20261226.rbf` | **DOS Performance Edition**: Tseng Labs `ET6000` (`4 MB` `108 MHz` SDRAM MDRAM + built-in `32 KB` VBE 2.0 ROM) + `RTL8029AS` / ISA `NE2000` + Multi-Track CD-DA + `SB16` + `OPL3` PnP (`CTL0028`/`CTL0001`) + `32 KB`/`32 KB` L1 + `1024`-BTB | `8` | `4,622,604` B | `a7461317f42e9cd8108b4a03efb94386` | `1bb23edfacbcfdca532a7087ddb02fe5dd7a55382aa8bb12b2151cd35c5c3763` |
 
 ### Cyclone V Fit & 4-Corner TimeQuest STA Summary (`80.0 MHz` Default `clk_cpu`)
 
@@ -24,13 +24,20 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `Pentium-PC` (AWE32, Seed 40) | `40,779` (`97%`) | `38,128` | `539` (`97%`, `0` drops) | `3,865,711` (`68%`) | `51` (`46%`) | `5` (`83%`) | `+0.135 ns` *(Slow 100C; `+0.139 ns` Slow -40C)* | `+0.124 ns` *(Slow 100C; `+0.029 ns` Slow -40C)* | `+0.109 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
 | `Pentium-PC_GUS` (GUS, Seed 60) | `39,984` (`95%`) | `37,408` | `533` (`96%`, `0` drops) | `3,831,799` (`68%`) | `43` (`38%`) | `5` (`83%`) | `+0.053 ns` *(Slow 100C; `+0.125 ns` Slow -40C)* | `+0.368 ns` *(Slow 100C; `+0.055 ns` Slow -40C)* | `+0.117 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
-| `Pentium-PC_ET6000` (ET6000, Seed 9) | `41,053` (`98%`) | `40,267` | `539` (`97%`, `0` drops) | `4,179,687` (`74%`) | `39` (`35%`) | `5` (`83%`) | `+0.375 ns` *(Slow 100C; `+0.568 ns` Slow -40C)* | `+0.212 ns` *(Slow 100C; `+0.273 ns` Slow -40C)* | `+0.059 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_ET6000` (ET6000, Seed 8) | `41,347` (`99%`) | `39,810` | `552` (`99.8%`, `0` drops) | `4,317,847` (`76%`) | `39` (`35%`) | `5` (`83%`) | `+0.054 ns` *(Slow 100C; `+0.152 ns` Slow -40C)* | `+0.469 ns` *(Slow 100C; `+0.268 ns` Slow -40C; `108.0 MHz` `pll_vram` `+0.266 ns`)* | `+0.106 ns` *(Fast -40C, `h2f_user0_clk`; `clk_cpu +0.118 ns`)* | `172/172 PASS` (`0.000 TNS`) |
 
 ### Highlights & Changelog
 
-- **New `Pentium-PC_ET6000` DOS Performance Edition**:
+- **New `Pentium-PC_ET6000` DOS Performance Edition (`424f1bf`)**:
   - Clean-sheet Tseng Labs `ET6000` PCI (`100C:3208`) graphics accelerator with `4 MB` MDRAM backed by dedicated `108.0 MHz` 4-bank interleaved external GPIO SDRAM (`100%` IOE pad registers) and a `12`-M10K on-chip MoSys MDRAM cache / 64-bit write-combining ring / dual-clock scanout engine, `ACL` 2D blitter, `135 MHz` integrated CLKDAC (`8/15/16/24/32 bpp`, `64x64x2` sprite), and a built-in `32 KB` retail VBE 2.0 Option ROM unpacked into SDRAM before CPU reset release (`boot1.rom` and `boot2.rom` are ignored automatically).
-  - Expanded `32 KB` L1I + `32 KB` VIPT L1D caches, `1024`-entry BTB, `256 KB` L2 hardware next-line stream prefetcher, extra `M2A -> M2B` pipeline stage + 5-DSP x87/MMX pipeline, `80..120 MHz` OSD Turbo presets, OSD `CPU Throttle` (`Full Speed` down to `XT 4.77 MHz`), boot-active `SB16 + OPL3` PnP (`CTL0028`), and a direct zero-arbiter `L2 -> DDR3` memory path (`RTL8029AS` omitted).
+  - Expanded `32 KB` L1I + `32 KB` VIPT L1D caches, `1024`-entry BTB, `256 KB` L2 hardware next-line stream prefetcher, extra `M2A -> M2B` pipeline stage + 5-DSP x87/MMX pipeline, `80..120 MHz` OSD Turbo presets (`15.0 FPS` in `120 MHz` Quake v1.06 `timedemo demo1` with 16-bit stereo `SB16`), OSD `CPU Throttle` (`Full Speed` down to `XT 4.77 MHz`), and Intelligent-mode `MPU-401` (`0x330`).
+  - Zero-performance-loss `RTL8029AS` PCI Ethernet (`00:0B.0`, `10EC:8029`, `0x1FF0_0000` HPS DDR3 mailbox with stopped-NIC polling backoff) plus an OSD-selectable legacy ISA `0x300` `NE2000` (`Off / IRQ 10 / IRQ 9 / IRQ 3`) and automatic `PIIX4` `PIRQ[A:D]#` routing across SeaBIOS and retail Award BIOSes.
+  - Multi-track `SFF-8020i` ATAPI CD-ROM (`READ TOC` `0x43`, `READ SUB-CHANNEL` `0x42`, `PLAY AUDIO` `0x45`/`0x47`, `PAUSE/RESUME` `0x4B`, `STOP` `0x4E`, `MODE SENSE/SELECT (10)` `0x5A`/`0x55` page `0x0E`) with 44.1 kHz stereo Red Book CD-DA streaming (requires updated `Main_MiSTer` with multi-track CD-DA & `PPCETH01` network support).
+- **Audio, Windows 95 & CPU Paging Fixes (`Pentium-PC_ET6000` `424f1bf`, unified RTL)**:
+  - **`8259A` `INTA` & `SB16` Stability**: Aligned `8259A` `INTA` vector/acknowledge timing and registered cross-domain audio controls, eliminating `SB16` auto-init DMA sample-looping under sustained DOS interrupt load.
+  - **Windows 95 Inbox `SB16` Plug and Play**: Added `*CTL0001` (`SB16`) and `*CTL7001` (`0x200..0x207` Gameport) ISA PnP compatible IDs on `CTL0028`, full 45-byte `SB16` DSP `0xE3` copyright string required by `SB16.VXD`, PnP `0x70`/`0x74`/`0x75` to Mixer `0x80`/`0x81` IRQ/DMA mirroring, and `MPU-401` `IRQ 9` gating when `SB16` claims `IRQ 9`.
+  - **Authentic `YMF262` OPL3 FM Synthesis**: Replaced rhythm-mode (`0xBD[5]`) phase overwrite with hardware `rm_xor` phase generation, slot-rate (`36x`/sample) 23-bit LFSR clocking, and forced `EGT=0` on rhythm channels `6..8`; fixed `NEW` (`0x105[0]`) `1 -> 0` teardown stereo muting (`0xC0[5:4]=00`), `DR=0`/`SL=0` envelope decay, `6.07 Hz` triangle tremolo, `3 dB/step` `SL`, full-scale phase modulation, `KSL` ordering, 4-op panning, and 16-bit I/O data writes.
+  - **Windows 95 `LOGO.SYS` & Demand-Paged CPU Stability**: Restricted `64 KB` Odd/Even scanout wrap (`GR06=0x0F`) to text scanout so Page-1 Mode-X (`320x400x256` at `CR0C=0x80`) renders cleanly without Page-0 text corruption; gated speculative `P55C` ITLB page walks on `f2_pkt_free` and added full-set `1024`-BTB SMC/DMA invalidation, preventing false `#PF` / `0D` faults and `VXDLDR` protection errors during Windows 95 boot and operation.
 - **Deep P55C / x87 / Chipset / VESA Performance Optimization (All 3 Variants)**:
   - `1`-M10K SMC physical-page filter, `CMP`/`TEST + Jcc` macro-fusion, `1`-cycle overlapped x87/MMX launch + fast `FDIV`/`FDIVP`, `512`-entry EIP-offset M10K BTB (`1024`-entry on ET6000), fast posted PCI MMIO writes (`>2x` faster Matrox VESA LFB; `3.88x` faster ET6000 VESA LFB), optional `Fast VGA A0000 WC` OSD toggle, and Cyclone V DSP offloads reclaiming `>2,500` ALMs.
 - **Hardware-Accurate VGA Scanout & *Second Reality* Fixes (All 3 Variants)**:

@@ -101,8 +101,9 @@ module et6000_acl
     logic        w_fg_need_src_q, w_bg_need_src_q;
     logic        w_fg_need_pat_q, w_bg_need_pat_q;
     logic        w_fg_need_dst_q, w_bg_need_dst_q;
-    logic [19:0] w_div3_s4_q;
     logic [11:0] w_delta_min_q, w_delta_maj_q;
+    wire [12:0] acl_div3_n_w = {1'b0, w_x_cnt_q} + 13'd2;
+    (* multstyle = "dsp" *) wire [28:0] acl_div3_prod_w = acl_div3_n_w * 16'd21845;
 
     assign mmu_mbp0_o = mbp0_q;
     assign mmu_mbp1_o = mbp1_q;
@@ -589,13 +590,6 @@ module et6000_acl
                         w_bg_need_dst_q   <= et6k_rop3_uses_dst(q_bg_rop_q);
                         w_delta_min_q     <= q_delta_min_q;
                         w_delta_maj_q     <= q_delta_maj_q;
-                        begin
-                            logic [12:0] n_b;
-                            logic [15:0] s2;
-                            n_b = {1'b0, q_x_cnt_q} + 13'd1;
-                            s2  = {3'd0, n_b} + {1'b0, n_b, 2'b00};
-                            w_div3_s4_q <= {4'd0, s2} + {s2, 4'b0000};
-                        end
 
                         cur_pat_row_q     <= q_pat_addr_q;
                         cur_src_row_q     <= q_src_addr_q;
@@ -637,13 +631,10 @@ module et6000_acl
 
                 ACL_WAIT_WC: begin
                     if (w_xydir_q[7] && w_xydir_q[2]) begin
-                        logic [28:0] s8;
-                        s8 = {9'd0, w_div3_s4_q} + {1'b0, w_div3_s4_q, 8'h00} + 29'd21845;
-                        if (s8[28] || (|s8[15:0])) begin end
                         case (w_bpp_m1_q)
                             2'd0:    line_steps_rem_q <= w_x_cnt_q;
                             2'd1:    line_steps_rem_q <= {1'b0, w_x_cnt_q[11:1]};
-                            2'd2:    line_steps_rem_q <= s8[27:16] - 12'd1;
+                            2'd2:    line_steps_rem_q <= acl_div3_prod_w[27:16] - 12'd1;
                             default: line_steps_rem_q <= {2'b00, w_x_cnt_q[11:2]};
                         endcase
                     end

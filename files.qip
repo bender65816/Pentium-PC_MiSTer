@@ -38,6 +38,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mmx_alu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/p55c_fpu_mmx.sv
 
 # Track P1C: Intel 430TX Northbridge & PIIX4 Southbridge
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/seabios_bios_rom.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/chipset_bios_flash.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_pic_pit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/piix4_dma_8237.sv

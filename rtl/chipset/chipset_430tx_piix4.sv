@@ -232,6 +232,7 @@ module chipset_430tx_piix4
     chipset_bios_flash u_flash (
         .clk_cpu     (clk_cpu),
         .rst         (rst),
+        .por_rst     (por_rst),
         .bios_ioctl  (bios_ioctl),
         .bios_wait   (bios_wait),
         .flash_we_en (xbcs_bioswe_q),
@@ -440,6 +441,8 @@ module chipset_430tx_piix4
     host_fsm_e   h_fsm_q;
     logic        h_we_q, h_is_io_q, h_burst4_q, h_ken_n_q, h_is_hsmram_q, h_pci_mem_burst_q;
     logic        h_smiact_n_q, h_is_code_q;
+    logic        h_drb_hit_q, h_drb_unpop_q;
+    logic [5:0]  h_dec_dram_4mb_q;
     logic [5:0]  h_dram_4mb_q;
     logic [1:0]  h_flash_hi2_q;
     logic [31:0] h_addr_q;
@@ -497,18 +500,18 @@ module chipset_430tx_piix4
         tseg_base_128k = (eff_dram_128k > tseg_sz_128k) ? (eff_dram_128k - tseg_sz_128k) : 12'd0;
     end
 
-    // 82439TX per-row DRB0..DRB5 decode (up to 64 MB per row across 4 populated rows = 256 MB)
+    // 82439TX per-row DRB0..DRB5 decode (precomputed in H_IDLE from host_req.addr[31:22])
     logic        drb_hit;
     logic [2:0]  drb_row_idx;
     logic [3:0]  drb_prev_lo4, drb_row_off4;
     logic [7:0]  drb_row_cap;
     logic [5:0]  dec_dram_4mb;
     always_comb begin
-        automatic logic [7:0] a4m = h_addr_q[29:22];
+        automatic logic [7:0] a4m = host_req.addr[29:22];
         drb_hit      = 1'b0;
         drb_row_idx  = 3'd0;
         drb_prev_lo4 = 4'd0;
-        if (h_addr_q[31:30] == 2'b00) begin
+        if (host_req.addr[31:30] == 2'b00) begin
             if      (a4m < drb0_q) begin drb_hit = 1'b1; drb_row_idx = 3'd0; drb_prev_lo4 = 4'd0;        end
             else if (a4m < drb1_q) begin drb_hit = 1'b1; drb_row_idx = 3'd1; drb_prev_lo4 = drb0_q[3:0]; end
             else if (a4m < drb2_q) begin drb_hit = 1'b1; drb_row_idx = 3'd2; drb_prev_lo4 = drb1_q[3:0]; end
@@ -562,12 +565,12 @@ module chipset_430tx_piix4
             end else begin
                 dec_mem_tgt = TGT_PCI;
             end
-        end else if (drb_hit) begin
-            if (drb_row_cap == 8'd0) begin
+        end else if (h_drb_hit_q) begin
+            if (h_drb_unpop_q) begin
                 dec_mem_tgt = TGT_FLOAT;
             end else if (smram_q[3] && esmramc_q[0] &&
-                         ({1'b0, dec_dram_4mb, h_addr_q[21:17]} >= tseg_base_128k) &&
-                         ({1'b0, dec_dram_4mb, h_addr_q[21:17]} <  eff_dram_128k) &&
+                         ({1'b0, h_dec_dram_4mb_q, h_addr_q[21:17]} >= tseg_base_128k) &&
+                         ({1'b0, h_dec_dram_4mb_q, h_addr_q[21:17]} <  eff_dram_128k) &&
                          h_smiact_n_q && !(smram_q[6] && !smram_q[4])) begin
                 dec_mem_tgt = TGT_FLOAT;
             end else begin
@@ -1050,6 +1053,9 @@ module chipset_430tx_piix4
             h_pci_mem_burst_q    <= 1'b0;
             h_smiact_n_q         <= 1'b1;
             h_is_code_q          <= 1'b0;
+            h_drb_hit_q          <= 1'b0;
+            h_drb_unpop_q        <= 1'b0;
+            h_dec_dram_4mb_q     <= 6'd0;
             h_dram_4mb_q         <= 6'd0;
             h_flash_hi2_q        <= 2'b00;
             h_dw_hi_q            <= 1'b0;
@@ -1230,6 +1236,9 @@ module chipset_430tx_piix4
                         h_is_io_q         <= host_req.is_io;
                         h_burst4_q        <= host_req.burst4;
                         h_addr_q          <= host_req.addr;
+                        h_drb_hit_q       <= drb_hit;
+                        h_drb_unpop_q     <= (drb_row_cap == 8'd0);
+                        h_dec_dram_4mb_q  <= dec_dram_4mb;
                         h_smiact_n_q      <= host_req.smiact_n;
                         h_is_code_q       <= host_req.is_code;
                         h_pci_mem_burst_q <= 1'b0;
@@ -1288,7 +1297,7 @@ module chipset_430tx_piix4
                 end
 
                 H_MEM_DEC: begin
-                    h_dram_4mb_q  <= (h_addr_q[31:19] == 13'h0001) ? 6'd0 : dec_dram_4mb;
+                    h_dram_4mb_q  <= (h_addr_q[31:19] == 13'h0001) ? 6'd0 : h_dec_dram_4mb_q;
                     h_is_hsmram_q <= dec_is_hsmram;
                     h_flash_hi2_q <= dec_flash_hi2;
                     h_ken_n_q     <= dec_ken_n;

@@ -29,23 +29,18 @@ module fdc_82077aa
     output blk_hps_o_t [1:0] fdd_blk_o
 );
 
-    // 1 KB (2 x 512B) reset-free M10K sector buffer split by byte lane (avoid 276020).
-    (* ramstyle = "M10K" *) logic [7:0] sec_lo [0:511];
-    (* ramstyle = "M10K" *) logic [7:0] sec_hi [0:511];
+    // 512B (256 x 16) reset-free Single-Port M10K sector buffer (1 M10K, 0 byte-enables).
+    (* ramstyle = "M10K" *) logic [15:0] sec_ram [0:255];
 
-    logic [8:0] ram_addr;
-    logic       ram_we_lo, ram_we_hi;
-    logic [7:0] ram_wdata_lo, ram_wdata_hi;
-    logic [7:0] ram_q_lo, ram_q_hi;
-
-    always_ff @(posedge clk_cpu) begin
-        if (ram_we_lo) sec_lo[ram_addr] <= ram_wdata_lo;
-        ram_q_lo <= sec_lo[ram_addr];
-    end
+    logic [7:0]  ram_word_addr;
+    logic        ram_we;
+    logic [15:0] ram_wdata;
+    logic [7:0]  ram_q_lo, ram_q_hi;
+    logic [7:0]  wr_even_q;
 
     always_ff @(posedge clk_cpu) begin
-        if (ram_we_hi) sec_hi[ram_addr] <= ram_wdata_hi;
-        ram_q_hi <= sec_hi[ram_addr];
+        if (ram_we) sec_ram[ram_word_addr] <= ram_wdata;
+        {ram_q_hi, ram_q_lo} <= sec_ram[ram_word_addr];
     end
 
     // Drive geometry latched from img_mounted / img_size (3-bit code: 0=360K..7=2.88M).
@@ -75,6 +70,7 @@ module fdc_82077aa
     logic [3:0] pend_hd_q;
     logic       irq_q;
 
+    (* syn_encoding = "user" *)
     typedef enum logic [3:0] {
         ST_IDLE        = 4'd0,
         ST_CMD_PARAMS  = 4'd1,
@@ -153,21 +149,10 @@ module fdc_82077aa
         endcase
     end
 
-    // 0-DSP shift-add CHS -> 13-bit LBA translator (0..5759 for 2.88M).
+    // DSP-backed CHS -> 13-bit LBA translator (0..5759 for 2.88M).
     wire [7:0]  lba_r_safe = (xfer_r_q == 8'd0) ? 8'd1 : xfer_r_q;
     wire [7:0]  lba_trk_w  = act_2head_w ? {xfer_c_q[6:0], xfer_h_q[0]} : xfer_c_q;
-    wire [13:0] trk_x9_w   = {3'd0, lba_trk_w, 3'b000} + {6'd0, lba_trk_w};
-    logic [13:0] lba_trk_mul_w;
-    always_comb begin
-        case (act_geom_w)
-            3'd1:    lba_trk_mul_w = {3'd0, lba_trk_w, 3'b000};                                            // *8
-            3'd4:    lba_trk_mul_w = {2'd0, lba_trk_w, 4'b0000} - {6'd0, lba_trk_w};                       // *15
-            3'd5:    lba_trk_mul_w = {trk_x9_w[12:0], 1'b0};                                               // *18
-            3'd6:    lba_trk_mul_w = {2'd0, lba_trk_w, 4'b0000} + {4'd0, lba_trk_w, 2'b00} + {6'd0, lba_trk_w}; // *21
-            3'd7:    lba_trk_mul_w = {trk_x9_w[11:0], 2'b00};                                              // *36
-            default: lba_trk_mul_w = trk_x9_w;                                                             // *9
-        endcase
-    end
+    (* multstyle = "dsp" *) wire [13:0] lba_trk_mul_w = lba_trk_w * act_spt_w;
     wire [12:0] cur_lba_w = lba_trk_mul_w[12:0] + {5'd0, (lba_r_safe - 8'd1)};
 
     function automatic logic [3:0] cmd_last_idx(input logic [7:0] op);
@@ -207,25 +192,25 @@ module fdc_82077aa
     wire       fdc_ram_we    = ((state_q == ST_WR_XFER) && xfer_wr_ev) || (state_q == ST_WR_PAD);
     wire [7:0] fdc_ram_wdata = (state_q == ST_WR_PAD) ? 8'h00 : xfer_wbyte;
 
+    always_ff @(posedge clk_cpu) begin
+        if (fdc_ram_we && !byte_idx_q[0]) begin
+            wr_even_q <= fdc_ram_wdata;
+        end
+    end
+
     always_comb begin
         if (hps_active) begin
-            ram_addr     = {active_drv_q, hps_word_addr};
-            ram_we_lo    = hps_wr_pulse;
-            ram_we_hi    = hps_wr_pulse;
-            ram_wdata_lo = hps_dout[7:0];
-            ram_wdata_hi = hps_dout[15:8];
+            ram_word_addr = hps_word_addr;
+            ram_we        = hps_wr_pulse;
+            ram_wdata     = hps_dout;
         end else if (state_q == ST_FMT_FILL) begin
-            ram_addr     = {active_drv_q, byte_idx_q[7:0]};
-            ram_we_lo    = 1'b1;
-            ram_we_hi    = 1'b1;
-            ram_wdata_lo = fmt_fill_q;
-            ram_wdata_hi = fmt_fill_q;
+            ram_word_addr = byte_idx_q[7:0];
+            ram_we        = 1'b1;
+            ram_wdata     = {fmt_fill_q, fmt_fill_q};
         end else begin
-            ram_addr     = {active_drv_q, byte_idx_q[8:1]};
-            ram_we_lo    = fdc_ram_we && !byte_idx_q[0];
-            ram_we_hi    = fdc_ram_we &&  byte_idx_q[0];
-            ram_wdata_lo = fdc_ram_wdata;
-            ram_wdata_hi = fdc_ram_wdata;
+            ram_word_addr = byte_idx_q[8:1];
+            ram_we        = fdc_ram_we && byte_idx_q[0];
+            ram_wdata     = {fdc_ram_wdata, wr_even_q};
         end
     end
 

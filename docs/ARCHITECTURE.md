@@ -12,7 +12,7 @@
 - **CPU (`P1A` + `P1B`)**: Intel Pentium MMX (`P55C`, Family 5 Model 4 Stepping 3, `CPUID = 0x0000_0543`, `EDX = 0x0080_01BF`), in-order single-issue pipeline (`F1 -> F2 -> D1 -> D2 -> A1 -> M1 -> EX -> WB`, plus `M2A -> M2B` split memory/execute retiming stage and Bresenham `CPU Throttle` NCO when `DOS_ULTIMATE=1`), `16 KB` 4-way L1I + `16 KB` 4-way VIPT WB L1D + `512`-entry BTB (`32 KB` L1I + `32 KB` PIPT-tracked WB L1D + `1024`-entry BTB when `DOS_ULTIMATE=1`), `16`-entry MLAB RAS, `32`-entry ITLB + `64`-entry 4-way DTLB (`4 KB` & `4 MB` `CR4.PSE`), full `SMM` (`Rev 0x0002_0000`, `SMBASE`, `RSM`), true 80-bit x87 FPU (`0-cycle FXCH`), and 64-bit MMX SIMD (`57` opcodes; 5-DSP pipelined x87/MMX datapath when `DOS_ULTIMATE=1`).
 - **L2 Cache (`P1A`)**: `256 KB` (`parameter int L2_SIZE_KB = 256`) 4-way set-associative 64-bit unified write-back on-chip M10K cache (`32-byte` lines, 4-beat 64-bit DDR3 bursts, coherent hierarchical L1D -> L2 DMA snoop sequencer, plus hardware next-line stream prefetcher when `DOS_ULTIMATE=1`).
 - **Chipset (`P1C`)**: Intel `82439TX` ("430TX", `00:00.0`, `8086:7100` with default `8086:1237` strap) + Intel `82371AB` (`PIIX4`, `00:01.0..3`: PCI-ISA bridge, `PIRQ[A:D]#`, dual `8259A`+`ELCR`, `8254` PIT, dual `8237A` DMA, `MC146818A` 256B RTC/CMOS, `APMC` `0xB2`->`SMI#`, dual UDMA/33 `SFF-8038i` Bus-Master IDE/ATAPI, UHCI stub, ACPI `3.579545 MHz` `PMTMR` + SMBus SPD ROM, plus `1.0 cyc/beat` 64-bit host-bus -> `ET6000` BAR0 LFB / `0xA0000` fastpath when `DOS_ULTIMATE=1`).
-- **Super I/O & Legacy ISA (`P1D`)**: Winbond `W83977TF` (`0x3F0/0x3F1` PnP `LDN`, `82077AA` dual FDC, IEEE-1284 `LPT1`, dual `16550A` UARTs, `8042` KBC + ImPS/2 4-byte wheel), Intelligent-mode `MPU-401` (`0x330`, `MFBEN` `IOCHK#->NMI`), dual gameport (`0x201`), `LM78` stub (`0x295/0x296`), CD-DA FIFO.
+- **Super I/O & Legacy ISA (`P1D`)**: Winbond `W83977TF` (`0x3F0/0x3F1` PnP `LDN`, `82077AA` dual FDC, IEEE-1284 `LPT1`, dual `16550A` UARTs, `8042` KBC + ImPS/2 4-byte wheel), bidirectional 31,250-baud Intelligent-mode + UART-mode `MPU-401` (`0x330`, `MFBEN` `IOCHK#->NMI`, routed to `hps_io` `MidiLink` when `uart_mode == 3` and to `sys/mt32pi.sv` on `USER_IO`), dual gameport (`0x201`), `LM78` stub (`0x295/0x296`), CD-DA FIFO.
 - **PCI Graphics (`P1E` / `ET6000`)**:
   - Matrox builds (`ENABLE_ET6000=0`): Matrox Millennium `MGA-2064W` (`00:09.0`, `102B:0519`, `8 MB` WRAM in HPS DDR3) + TI `TVP3026` 220 MHz RAMDAC (`8/15/16/packed-24/32bpp`, `64x64x2` HW cursor, `STORM` 64-bit 2D + untextured 3D Gouraud/Z-buffer engine).
   - `PentiumPC_ET6000` (`ENABLE_ET6000=1`): Tseng Labs `ET6000` (`00:09.0`, `100C:3208`, `4 MB` MDRAM in dedicated `108.0 MHz` 4-bank 64-byte interleaved GPIO SDRAM fronted by `et6000_mdram_ctrl`'s `12`-M10K MoSys MD908-style multi-bank cache/WC/scanout engine, `ACL` 2D ROP3/BitBLT/color-expansion/line accelerator, integrated `135 MHz` TrueColor CLKDAC, `64x64x2` HW sprite, and baked `16`-M10K LZSS-packed `32 KB` VBE 2.0 Option ROM unpacked at POR into SDRAM `0x40_0000..0x40_FFFF`).
@@ -53,7 +53,7 @@
 | `0x1FF0_0000..0x1FF0_FFFF` | `29'h03FE_0000` | `64 KB` | All 3 revisions | `RTL8029AS` / ISA `NE2000` Ethernet ring mailbox (`"PPCETH01"`) |
 | `0x2000_0000..0x207F_FFFF` | `29'h0400_0000` | `8 MB` | Reserved | **FORBIDDEN** (`ascal` HDMI framebuffer) |
 | `0x2400_0000..0x247F_FFFF` | `29'h0480_0000` | `8 MB` | Matrox builds | Matrox `MGA-2064W` unified WRAM (VGA + LFB) |
-| `0x2480_0000..0x2483_FFFF` | `29'h0490_0000` | `256 KB` | All 3 revisions | System BIOS JEDEC Flash (`boot0.rom`, `ioctl_index 0x00`) |
+| `0x2480_0000..0x2483_FFFF` | `29'h0490_0000` | `256 KB` | All 3 revisions | System BIOS JEDEC Flash (baked-in `32`-M10K Socket 7 SeaBIOS POR unpacker, automatically overridden when `boot0.rom` downloads on `ioctl_index 0x00`) |
 | `0x2484_0000..0x2484_FFFF` | `29'h0490_8000` | `64 KB` | Matrox builds | Matrox VBE 2.0 Option ROM (`boot1.rom`, `ioctl_index 0x40`) |
 | `0x3000_0000..0x3FFF_FFFF` | `29'h0600_0000` | `256 MB` | All 3 revisions | Socket 7 Main DRAM (`0x0000_0000..0x0FFF_FFFF`, `PAM`, `SMRAM`; direct zero-arbiter `L2 -> DDR3` path on `PentiumPC_ET6000`) |
 
@@ -124,7 +124,7 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `PentiumPC` | `40` | `40,779` (`97%`) | `38,128` | `539` (`0` drops) | `51` (`46%`) | `5` | `+0.135 ns` | `+0.029 ns` / `+0.109 ns` (`172/172`, `TNS 0.000`) |
 | `PentiumPC_GUS` | `60` | `39,984` (`95%`) | `37,408` | `533` (`0` drops) | `43` (`38%`) | `5` | `+0.053 ns` | `+0.053 ns` / `+0.117 ns` (`172/172`, `TNS 0.000`) |
-| `PentiumPC_ET6000` | `8` | `41,347` (`99%`) | `39,810` | `552` (`0` drops) | `39` (`35%`) | `5` | `+0.054 ns` | `+0.054 ns` / `+0.106 ns` (`172/172`, `TNS 0.000`) |
+| `PentiumPC_ET6000` | `2` | `41,417` (`99%`) | `40,251` | `553` (`0` drops) | `44` (`39%`) | `5` | `+0.068 ns` (`+0.243 ns` 100C) | `+0.068 ns` / `+0.060 ns` (`172/172`, `TNS 0.000`) |
 
 ---
 

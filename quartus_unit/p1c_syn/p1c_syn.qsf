@@ -20,6 +20,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/host_bus_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/pci_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/et6000_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/pkg/isa_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/seabios_bios_rom.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/chipset_bios_flash.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_pic_pit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/chipset/piix4_dma_8237.sv

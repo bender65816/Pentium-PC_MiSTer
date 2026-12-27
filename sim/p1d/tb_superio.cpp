@@ -113,6 +113,7 @@ struct TestBench {
         dut.uart_rxd = 1;
         dut.uart_cts = 0;
         dut.uart_dsr = 0;
+        dut.midi_rxd = 1;
         dut.joy0 = 0;
         dut.joy1 = 0;
         dut.joy_a0 = 0;
@@ -1155,6 +1156,44 @@ void test_mpu401_game_lm78(TestBench& sim) {
     }
     sim.isa_outb(0x331, 0xFF);
     check_eq("MPU exit UART ACK", mpu_read_irq9("MPU exit UART IRQ9"), 0xFE);
+
+    // 3b. Bidirectional 31,250-baud MIDI RX (UART mode & Intelligent-mode MT-32 SysEx).
+    auto send_midi_rx_byte = [&](uint8_t b) {
+        // 80 MHz clk_cpu / 40 MHz pci_ce -> 1280 pci_ce ticks per 31,250-baud bit.
+        sim.dut.midi_rxd = 0; // Start bit
+        sim.tick_pci(1280);
+        for (int bit = 0; bit < 8; bit++) {
+            sim.dut.midi_rxd = (b >> bit) & 1;
+            sim.tick_pci(1280);
+        }
+        sim.dut.midi_rxd = 1; // Stop bit
+        sim.tick_pci(1280);
+    };
+
+    // In Intelligent mode: unsolicited Active Sensing (0xFE) must NOT pollute 0x330 RX FIFO,
+    // while Roland MT-32 SysEx (0xF0 0x41 0x10 0x16 0x12 0x7F 0xF7) MUST pass straight through!
+    send_midi_rx_byte(0xFE);
+    sim.tick_pci(200);
+    check_eq("Intelligent mode filters unsolicited 0xFE Active Sensing", (sim.isa_inb(0x331) & 0x80) ? 1 : 0, 1);
+
+    const uint8_t mt32_sysex[] = {0xF0, 0x41, 0x10, 0x16, 0x12, 0x7F, 0xF7};
+    for (uint8_t b : mt32_sysex) send_midi_rx_byte(b);
+    for (size_t i = 0; i < sizeof(mt32_sysex); i++) {
+        check_eq("Intelligent mode MT-32 SysEx RX byte", mpu_read_irq9("MPU SYSEX RX IRQ9"), mt32_sysex[i]);
+    }
+    check_eq("MPU RX FIFO empty after SysEx drain", (sim.isa_inb(0x331) & 0x80) ? 1 : 0, 1);
+
+    // In UART mode (0x3F): arbitrary incoming MIDI channel bytes arrive on 0x330 + IRQ9.
+    sim.isa_outb(0x331, 0x3F);
+    check_eq("MPU UART mode re-enter ACK", mpu_read_irq9("MPU UART RE-ACK IRQ9"), 0xFE);
+    send_midi_rx_byte(0x90);
+    send_midi_rx_byte(0x40);
+    send_midi_rx_byte(0x64);
+    check_eq("UART mode MIDI RX[0] == 0x90", mpu_read_irq9("MPU UART RX0"), 0x90);
+    check_eq("UART mode MIDI RX[1] == 0x40", mpu_read_irq9("MPU UART RX1"), 0x40);
+    check_eq("UART mode MIDI RX[2] == 0x64", mpu_read_irq9("MPU UART RX2"), 0x64);
+    sim.isa_outb(0x331, 0xFF);
+    check_eq("MPU exit UART after RX ACK", mpu_read_irq9("MPU exit UART2 IRQ9"), 0xFE);
 
     // 4. AWE32 MFBEN Hardware Loopback & IOCHK# (NMI) assertion.
     sim.dut.awe_mfben = 1;

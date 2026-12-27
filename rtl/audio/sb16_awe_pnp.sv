@@ -130,11 +130,11 @@ module sb16_awe_pnp #(
             7'd40:  return 8'h10;
             7'd41:  return 8'h47;
             7'd42:  return 8'h01;
-            7'd43:  return 8'h00;
+            7'd43:  return 8'h30;
             7'd44:  return 8'h03;
             7'd45:  return 8'h30;
             7'd46:  return 8'h03;
-            7'd47:  return 8'h30;
+            7'd47:  return 8'h02;
             7'd48:  return 8'h02;
             7'd49:  return 8'h47;
             7'd50:  return 8'h01;
@@ -182,7 +182,7 @@ module sb16_awe_pnp #(
             7'd92:  return 8'h01;
             7'd93:  return 8'h08;
             7'd94:  return ENABLE_EMU8000 ? 8'h15 : 8'h79;
-            7'd95:  return ENABLE_EMU8000 ? 8'h0E : 8'h73;
+            7'd95:  return ENABLE_EMU8000 ? 8'h0E : 8'h71;
             7'd96:  return ENABLE_EMU8000 ? 8'h8C : 8'hFF;
             7'd97:  return ENABLE_EMU8000 ? 8'h00 : 8'hFF;
             7'd98:  return ENABLE_EMU8000 ? 8'h21 : 8'hFF;
@@ -197,7 +197,7 @@ module sb16_awe_pnp #(
             7'd111, 7'd113:         return ENABLE_EMU8000 ? 8'h0A : 8'hFF;
             7'd119, 7'd121:         return ENABLE_EMU8000 ? 8'h0E : 8'hFF;
             7'd124: return ENABLE_EMU8000 ? 8'h79 : 8'hFF;
-            7'd125: return ENABLE_EMU8000 ? 8'hC8 : 8'hFF;
+            7'd125: return ENABLE_EMU8000 ? 8'hC6 : 8'hFF;
             default: return 8'hFF;
         endcase
     endfunction
@@ -282,21 +282,13 @@ module sb16_awe_pnp #(
         end
     end
 
-    generate
-        if (!USE_MLAB) begin : gen_res_m10k
-            (* romstyle = "M10K" *) logic [7:0] res_rom_mem [0:127];
-            initial begin
-                for (int i = 0; i < 128; i = i + 1) res_rom_mem[i] = res_rom_fn(i[6:0]);
-            end
-            always_ff @(posedge clk_cpu) begin
-                res_rom_q <= res_rom_mem[res_idx_next];
-            end
-        end else begin : gen_res_lut
-            always_ff @(posedge clk_cpu) begin
-                res_rom_q <= res_rom_fn(res_idx_next);
-            end
-        end
-    endgenerate
+    (* romstyle = "M10K" *) logic [7:0] res_rom_mem [0:127];
+    initial begin
+        for (int i = 0; i < 128; i = i + 1) res_rom_mem[i] = res_rom_fn(i[6:0]);
+    end
+    always_ff @(posedge clk_cpu) begin
+        res_rom_q <= res_rom_mem[res_idx_next];
+    end
 
     logic pnp_cfg_rst, pnp_cfg_wr;
     assign pnp_cfg_rst = pci_ce && !is_pnp_addr_wr && is_pnp_data_wr &&

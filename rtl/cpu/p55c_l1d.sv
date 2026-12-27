@@ -90,11 +90,9 @@ module p55c_l1d
     (* ramstyle = "M10K" *) logic [1:0][7:0] w2_l0 [0:D_DEPTH-1], w2_l1 [0:D_DEPTH-1], w2_l2 [0:D_DEPTH-1], w2_l3 [0:D_DEPTH-1];
     (* ramstyle = "M10K" *) logic [1:0][7:0] w3_l0 [0:D_DEPTH-1], w3_l1 [0:D_DEPTH-1], w3_l2 [0:D_DEPTH-1], w3_l3 [0:D_DEPTH-1];
 
-    // 4 ways x (SETS x 20-bit) single-read-port tag M10Ks = 4 M10Ks.
-    (* ramstyle = "M10K" *) logic [19:0] tag_w0 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w1 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w2 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w3 [0:SETS-1];
+    // 4 ways packed as 2 x (SETS x 40-bit) single-read-port tag M10Ks = 2 M10Ks.
+    (* ramstyle = "M10K" *) logic [39:0] tag_01 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [39:0] tag_23 [0:SETS-1];
 
     // Packed metadata M10K (SETS x 11): {plru[2:0], dirty[3:0], valid[3:0]} = 1 M10K.
     (* ramstyle = "M10K" *) logic [10:0] meta_ram [0:SETS-1];
@@ -386,8 +384,8 @@ module p55c_l1d
                 d_we    = cur_way_mask;
                 d_be    = 8'hFF;
                 d_wdata = lfb_rdata_q;
+                t_addr  = cur_pa_q[5 +: SET_BITS];
                 if (beat_q == 2'd3) begin
-                    t_addr  = cur_pa_q[5 +: SET_BITS];
                     t_we    = cur_way_mask;
                     m_we    = 1'b1;
                     m_wdata = {plru_upd(cur_meta_q[10:8], cur_way_q),
@@ -528,14 +526,14 @@ module p55c_l1d
     end
 
     always_ff @(posedge clk_cpu) begin
-        if (t_we[0]) tag_w0[t_addr] <= t_wdata;
-        if (t_we[1]) tag_w1[t_addr] <= t_wdata;
-        if (t_we[2]) tag_w2[t_addr] <= t_wdata;
-        if (t_we[3]) tag_w3[t_addr] <= t_wdata;
-        t0_q <= tag_w0[t_addr];
-        t1_q <= tag_w1[t_addr];
-        t2_q <= tag_w2[t_addr];
-        t3_q <= tag_w3[t_addr];
+        if (t_we[0] | t_we[1]) begin
+            tag_01[t_addr] <= {t_we[1] ? t_wdata : t1_q, t_we[0] ? t_wdata : t0_q};
+        end
+        if (t_we[2] | t_we[3]) begin
+            tag_23[t_addr] <= {t_we[3] ? t_wdata : t3_q, t_we[2] ? t_wdata : t2_q};
+        end
+        {t1_q, t0_q} <= tag_01[t_addr];
+        {t3_q, t2_q} <= tag_23[t_addr];
 
         if (m_we) meta_ram[t_addr] <= m_wdata;
         meta_q <= meta_ram[t_addr];

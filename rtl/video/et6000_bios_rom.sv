@@ -1064,48 +1064,40 @@ module et6000_bios_rom
     end
 
     logic [13:0] rom_addr_q;
-    logic [1:0]  rom_bank_s1_q, rom_bank_dly_q;
-    logic [1:0]  rom_sub_s1_q,  rom_sub_dly_q;
+    logic [1:0]  rom_bank_s1_q;
+    logic [1:0]  rom_sub_s1_q, rom_sub_dly_q;
     logic [1:0]  rom_wait_cnt_q;
     logic [39:0] rom_b0_raw_q, rom_b1_raw_q, rom_b2_raw_q, rom_b3_raw_q;
-    logic [39:0] rom_b0_q, rom_b1_q, rom_b2_q, rom_b3_q;
-    logic [39:0] rom_bank_word;
+    logic [39:0] rom_bank_word_c, rom_bank_word_q;
     logic [9:0]  rom_word10_c, rom_word10_q;
 
     always_ff @(posedge clk_cpu) begin
-        rom_b0_raw_q <= rom_b0[rom_addr_q[11:2]];
-        rom_b1_raw_q <= rom_b1[rom_addr_q[11:2]];
-        rom_b2_raw_q <= rom_b2[rom_addr_q[11:2]];
-        rom_b3_raw_q <= rom_b3[rom_addr_q[11:2]];
+        rom_b0_raw_q    <= rom_b0[rom_addr_q[11:2]];
+        rom_b1_raw_q    <= rom_b1[rom_addr_q[11:2]];
+        rom_b2_raw_q    <= rom_b2[rom_addr_q[11:2]];
+        rom_b3_raw_q    <= rom_b3[rom_addr_q[11:2]];
 
-        rom_b0_q     <= rom_b0_raw_q;
-        rom_b1_q     <= rom_b1_raw_q;
-        rom_b2_q     <= rom_b2_raw_q;
-        rom_b3_q     <= rom_b3_raw_q;
-
-        rom_word10_q <= rom_word10_c;
+        rom_bank_word_q <= rom_bank_word_c;
+        rom_word10_q    <= rom_word10_c;
     end
 
     always_comb begin
-        case (rom_bank_dly_q)
-            2'd0:    rom_bank_word = rom_b0_q;
-            2'd1:    rom_bank_word = rom_b1_q;
-            2'd2:    rom_bank_word = rom_b2_q;
-            default: rom_bank_word = rom_b3_q;
+        case (rom_bank_s1_q)
+            2'd0:    rom_bank_word_c = rom_b0_raw_q;
+            2'd1:    rom_bank_word_c = rom_b1_raw_q;
+            2'd2:    rom_bank_word_c = rom_b2_raw_q;
+            default: rom_bank_word_c = rom_b3_raw_q;
         endcase
         case (rom_sub_dly_q)
-            2'd0:    rom_word10_c = rom_bank_word[9:0];
-            2'd1:    rom_word10_c = rom_bank_word[19:10];
-            2'd2:    rom_word10_c = rom_bank_word[29:20];
-            default: rom_word10_c = rom_bank_word[39:30];
+            2'd0:    rom_word10_c = rom_bank_word_q[9:0];
+            2'd1:    rom_word10_c = rom_bank_word_q[19:10];
+            2'd2:    rom_word10_c = rom_bank_word_q[29:20];
+            default: rom_word10_c = rom_bank_word_q[39:30];
         endcase
     end
 
-    // -------------------------------------------------------------------------
-    // Zero-Dictionary-M10K POR LZSS-12 Unpacker + Upper-32 KB 0xFF Pad Engine
-    // Lookbacks hit either stage_qw_q (current unwritten qword) or
-    // 0x40_0000..0x40_7FFF directly via rom_mem_rdata.
-    // -------------------------------------------------------------------------
+    // Zero-dictionary-M10K POR LZSS-12 unpacker and upper-32 KB 0xFF pad engine.
+    (* syn_encoding = "user" *)
     typedef enum logic [3:0] {
         UP_WAIT_INIT = 4'd0,
         UP_TAG       = 4'd1,
@@ -1136,8 +1128,9 @@ module et6000_bios_rom
 
     wire [14:0] match_src_addr = out_cnt_q[14:0] - {3'b000, match_dist_q};
     wire        match_in_stage = (match_src_addr[14:3] == out_cnt_q[14:3]);
+    wire [2:0]  match_lane     = (st_q == UP_MATCH) ? (3'd0 - match_dist_q[2:0]) : match_src_addr[2:0];
     wire [63:0] match_qw_mux   = (st_q == UP_MATCH) ? stage_qw_q : rom_mem_rdata;
-    wire [7:0]  match_src_byte = match_qw_mux[{match_src_addr[2:0], 3'b000} +: 8];
+    wire [7:0]  match_src_byte = match_qw_mux[{match_lane, 3'b000} +: 8];
 
     wire        cur_bit    = bit_sr_q[9];
     wire        lit_emit   = (st_q == UP_LIT) && (bit_cnt_q != 4'd0) && (rem_bits_q == 4'd0);
@@ -1161,13 +1154,10 @@ module et6000_bios_rom
     always_ff @(posedge clk_cpu) begin
         rom_bank_s1_q  <= rom_addr_q[13:12];
         rom_sub_s1_q   <= rom_addr_q[1:0];
-        rom_bank_dly_q <= rom_bank_s1_q;
         rom_sub_dly_q  <= rom_sub_s1_q;
 
         if (emit_en) begin
-            for (int b = 0; b < 8; b++) begin
-                if (out_cnt_q[2:0] == b[2:0]) stage_qw_q[b * 8 +: 8] <= emit_byte;
-            end
+            stage_qw_q <= {emit_byte, stage_qw_q[63:8]};
         end
 
         if (rst) begin

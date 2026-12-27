@@ -718,14 +718,14 @@ int main(int argc, char** argv) {
             break;
         }
     }
-    CHECK(res_bytes.size() == 117 && res_bytes[0] == 0x0A && res_bytes[115] == 0x79 && res_bytes[116] == 0xC8,
+    CHECK(res_bytes.size() == 117 && res_bytes[0] == 0x0A && res_bytes[115] == 0x79 && res_bytes[116] == 0xC6,
           "PnP Resource Data stream length/end-tag mismatch (len=%zu)", res_bytes.size());
     CHECK(res_sum == 0x00, "PnP Resource Data End-Tag checksum sum != 0x00 (got 0x%02X)", res_sum);
     CHECK(res_bytes[19] == 0x0E && res_bytes[20] == 0x8C && res_bytes[21] == 0x00 && res_bytes[22] == 0x01,
           "PnP LDN 0 Logical Device ID must be CTL0001 (got %02X %02X %02X %02X)",
           res_bytes[19], res_bytes[20], res_bytes[21], res_bytes[22]);
-    CHECK(res_bytes[34] == 0x00 && res_bytes[38] == 0x30,
-          "PnP LDN 0 MPU-401 descriptor must allow 0x0300..0x0330 align 0x30 (got min_lo=0x%02X align=0x%02X)",
+    CHECK(res_bytes[34] == 0x30 && res_bytes[38] == 0x02,
+          "PnP LDN 0 MPU-401 descriptor must default to 0x0330 align 0x02 (got min_lo=0x%02X align=0x%02X)",
           res_bytes[34], res_bytes[38]);
     CHECK(res_bytes[65] == 0x0B,
           "PnP LDN 0 DF1 8-bit DMA mask expected 0x0B ({0,1,3}), got 0x%02X", res_bytes[65]);

@@ -73,6 +73,7 @@ module p1d_syn_top
         .uart_dsr      (uart_dsr),
         .uart_rts      (uart_rts),
         .uart_dtr      (uart_dtr),
+        .midi_rxd      (in_sr_q[23]),
         .midi_txd      (midi_txd),
         .joy0          (joy0),
         .joy1          (joy1),

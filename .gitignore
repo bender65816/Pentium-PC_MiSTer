@@ -19,6 +19,7 @@ qmegawiz_errors_log.txt
 *.sld
 
 # Simulation artifacts
+__pycache__/
 sim/build/
 sim/**/build/
 sim/**/*.vcd
@@ -37,5 +38,6 @@ fw/build/
 fw/roms/*.rom
 fw/seabios-src/
 
-# Local git worktrees
+# Local git worktrees & qnext lock/state
 .worktrees/
+.qnext/

@@ -25,6 +25,7 @@ module mpu401_game_lm78 #(
     output logic        irq9_o,
     output logic        iochk_n_o,
     input  logic        awe_mfben,
+    input  logic        midi_rxd,
     output logic        midi_txd,
     input  logic [31:0] joy0,
     input  logic [31:0] joy1,
@@ -129,11 +130,8 @@ module mpu401_game_lm78 #(
     logic        tempo_pend_q;
     logic [10:0] tempo_x_k_q;
 
-    // 0-DSP 4-bit shift-add for tempo_q * timebase_k_q (registered into tempo_x_k_q).
-    wire [11:0] tempo_mul_w = (timebase_k_q[0] ? {4'd0, tempo_q}         : 12'd0) +
-                              (timebase_k_q[1] ? {3'd0, tempo_q, 1'b0}   : 12'd0) +
-                              (timebase_k_q[2] ? {2'd0, tempo_q, 2'b00}  : 12'd0) +
-                              (timebase_k_q[3] ? {1'b0, tempo_q, 3'b000} : 12'd0);
+    // DSP-backed tempo_q * timebase_k_q (registered into tempo_x_k_q).
+    (* multstyle = "dsp" *) wire [11:0] tempo_mul_w = tempo_q * timebase_k_q;
     wire [10:0] tempo_x_k = tempo_x_k_q;
 
     wire        dds_pre_hit    = (dds_pre_q >= dds_pre_max);
@@ -164,11 +162,19 @@ module mpu401_game_lm78 #(
     logic [7:0] resp_stg_q [0:1];
     logic [1:0] resp_stg_cnt_q;
 
-    // 31,250-baud 8N1 MIDI TX shift register.
+    // 31,250-baud 8N1 MIDI TX shift register & RX deserializer.
     logic [9:0]  midi_shreg_q;
     logic [3:0]  midi_bits_q;
     logic [10:0] midi_div_q;
     logic        midi_busy_q;
+
+    logic        midi_rx_meta1_q, midi_rx_meta2_q;
+    logic [7:0]  mrx_shreg_q;
+    logic [7:0]  mrx_byte_q;
+    logic [3:0]  mrx_bits_q;
+    logic [10:0] mrx_div_q;
+    logic        mrx_pend_q;
+    logic        mrx_sysex_q;
 
     assign midi_txd = midi_busy_q ? midi_shreg_q[0] : 1'b1;
 
@@ -281,7 +287,15 @@ module mpu401_game_lm78 #(
                     rx_push_ev   = 1'b1;
                     rx_push_byte = {4'hF, 1'b0, first_trk_req};
                     rx_src       = 3'd6;
+                end else if (mrx_pend_q) begin
+                    rx_push_ev   = 1'b1;
+                    rx_push_byte = mrx_byte_q;
+                    rx_src       = 3'd7;
                 end
+            end else if (uart_mode_q && mrx_pend_q) begin
+                rx_push_ev   = 1'b1;
+                rx_push_byte = mrx_byte_q;
+                rx_src       = 3'd7;
             end
         end
     end
@@ -408,9 +422,13 @@ module mpu401_game_lm78 #(
                 mpu_cmd_dec_q <= mpu_lm78_rom[{1'b1, io_wdata}];
             end
         end else begin : gen_mpu_only_rom
+            (* romstyle = "M10K" *) logic [7:0] mpu_only_rom [0:255];
+            initial begin
+                for (int i = 0; i < 256; i = i + 1) mpu_only_rom[i] = mpu_cmd_rom_fn(i[7:0]);
+            end
             assign lm78_rom_q = 8'hFF;
             always_ff @(posedge clk_cpu) begin
-                mpu_cmd_dec_q <= mpu_cmd_rom_fn(io_wdata);
+                mpu_cmd_dec_q <= mpu_only_rom[io_wdata];
             end
         end
     endgenerate
@@ -568,6 +586,14 @@ module mpu401_game_lm78 #(
             midi_bits_q     <= 4'd0;
             midi_div_q      <= 11'd0;
             midi_busy_q     <= 1'b0;
+            midi_rx_meta1_q <= 1'b1;
+            midi_rx_meta2_q <= 1'b1;
+            mrx_shreg_q     <= 8'h00;
+            mrx_byte_q      <= 8'h00;
+            mrx_bits_q      <= 4'd0;
+            mrx_div_q       <= 11'd0;
+            mrx_pend_q      <= 1'b0;
+            mrx_sysex_q     <= 1'b0;
             usec_div_q      <= 7'd0;
             lm78_idx_q      <= 8'h00;
             lm78_cfg_q      <= 8'h01;
@@ -613,6 +639,47 @@ module mpu401_game_lm78 #(
                     else                     midi_bits_q <= midi_bits_q - 4'd1;
                 end else begin
                     midi_div_q <= midi_div_q + 11'd1;
+                end
+            end
+
+            // ---- 31,250-baud MIDI RX Deserializer ----
+            midi_rx_meta1_q <= midi_rxd;
+            midi_rx_meta2_q <= midi_rx_meta1_q;
+            if (mpu_reset_cmd) begin
+                mrx_pend_q  <= 1'b0;
+                mrx_sysex_q <= 1'b0;
+            end else if (rx_push_ev && (rx_src == 3'd7)) begin
+                mrx_pend_q <= 1'b0;
+            end
+            if (mrx_bits_q == 4'd0) begin
+                if (!midi_rx_meta2_q) begin
+                    mrx_bits_q <= 4'd1;
+                    mrx_div_q  <= {1'b0, midi_bit_max[10:1]};
+                end
+            end else if (pci_ce) begin
+                if (mrx_div_q != 11'd0) begin
+                    mrx_div_q <= mrx_div_q - 11'd1;
+                end else begin
+                    mrx_div_q <= midi_bit_max;
+                    if (mrx_bits_q == 4'd1) begin
+                        mrx_bits_q <= midi_rx_meta2_q ? 4'd0 : 4'd2;
+                    end else if (mrx_bits_q <= 4'd9) begin
+                        mrx_shreg_q <= {midi_rx_meta2_q, mrx_shreg_q[7:1]};
+                        mrx_bits_q  <= mrx_bits_q + 4'd1;
+                    end else begin
+                        mrx_bits_q <= 4'd0;
+                        if (midi_rx_meta2_q && !mpu_reset_cmd) begin
+                            if (mrx_shreg_q == 8'hF0) begin
+                                mrx_sysex_q <= 1'b1;
+                            end else if (mrx_shreg_q[7] && (mrx_shreg_q < 8'hF8)) begin
+                                mrx_sysex_q <= 1'b0;
+                            end
+                            if (uart_mode_q || rec_active_q || mrx_sysex_q || (mrx_shreg_q == 8'hF0)) begin
+                                mrx_byte_q <= mrx_shreg_q;
+                                mrx_pend_q <= 1'b1;
+                            end
+                        end
+                    end
                 end
             end
 

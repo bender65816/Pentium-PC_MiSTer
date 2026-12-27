@@ -374,12 +374,12 @@ int main(int argc, char** argv) {
         }
     }
     CHECK(pnp_res.size() == 87u && pnp_res[0] == 0x0Au && pnp_res[85] == 0x79u &&
-          pnp_res[86] == 0x73u && pnp_rsum == 0x00u,
+          pnp_res[86] == 0x71u && pnp_rsum == 0x00u,
           "CTL0028 PnP resource ROM mismatch: len=%zu sum=0x%02X", pnp_res.size(), pnp_rsum);
     CHECK(pnp_res[19] == 0x0Eu && pnp_res[20] == 0x8Cu && pnp_res[21] == 0x00u && pnp_res[22] == 0x01u &&
-          pnp_res[34] == 0x00u && pnp_res[38] == 0x30u && pnp_res[65] == 0x0Bu &&
+          pnp_res[34] == 0x30u && pnp_res[38] == 0x02u && pnp_res[65] == 0x0Bu &&
           pnp_res[77] == 0x47u && pnp_res[79] == 0x00u && pnp_res[80] == 0x02u && pnp_res[84] == 0x08u,
-          "CTL0028 PnP descriptors (CTL0001 / MPU align 0x30 / DF1 DMA 0x0B / Gameport 0x200..0x207) mismatch");
+          "CTL0028 PnP descriptors (CTL0001 / MPU 0x0330 / DF1 DMA 0x0B / Gameport 0x200..0x207) mismatch");
     env.io_outb(0x0279, 0x02u); env.io_outb(0x0A79, 0x02u); // Return to Wait-for-Key
 
     // 1c. Verify DOS_ULTIMATE=1 dual-read MLAB pit_ram (Ch2 count/latch/readback)

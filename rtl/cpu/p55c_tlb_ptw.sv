@@ -6,7 +6,9 @@
 // (CR0.PG, CR0.WP, CR3, CR4.PSE, A/D updates, INVLPG).
 // Reference: Intel Pentium Processor Family Developer's Manual (243192 Ch. 3-4).
 
-module p55c_tlb_ptw (
+module p55c_tlb_ptw #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
 

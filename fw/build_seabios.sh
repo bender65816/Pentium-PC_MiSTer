@@ -22,43 +22,77 @@ fi
 
 cat > "${SRC_DIR}/.config" <<'EOF'
 CONFIG_ROM_SIZE=256
-CONFIG_MALLOC_UPPERMEMORY=n
+# CONFIG_XEN is not set
+# CONFIG_THREADS is not set
+# CONFIG_BOOTSPLASH is not set
+# CONFIG_BOOTORDER is not set
+# CONFIG_FW_ROMFILE_LOAD is not set
+# CONFIG_ACPI is not set
+# CONFIG_ACPI_DSDT is not set
+# CONFIG_ACPI_PARSE is not set
+# CONFIG_MPTABLE is not set
+# CONFIG_USE_SMM is not set
+# CONFIG_CALL32_SMM is not set
+# CONFIG_S3_RESUME is not set
+# CONFIG_FLASH_FLOPPY is not set
+# CONFIG_SERCON is not set
+# CONFIG_VGAHOOKS is not set
+# CONFIG_MTRR_INIT is not set
+# CONFIG_MALLOC_UPPERMEMORY is not set
+# CONFIG_USB is not set
+# CONFIG_TCGBIOS is not set
+# CONFIG_MPT_SCSI is not set
+# CONFIG_LSI_SCSI is not set
+# CONFIG_ESP_SCSI is not set
+# CONFIG_MEGASAS is not set
+# CONFIG_PVSCSI is not set
+# CONFIG_NVME is not set
+# CONFIG_SDCARD is not set
+# CONFIG_VIRTIO_BLK is not set
+# CONFIG_VIRTIO_SCSI is not set
+# CONFIG_AHCI is not set
+# CONFIG_DEBUG_IO is not set
 CONFIG_ATA=y
 CONFIG_ATA_DMA=y
 CONFIG_ATA_PIO32=y
+CONFIG_CDROM_BOOT=y
+CONFIG_CDROM_EMU=y
 CONFIG_FLOPPY=y
 CONFIG_PS2PORT=y
 CONFIG_KEYBOARD=y
+CONFIG_KBD_CALL_INT15_4F=y
 CONFIG_MOUSE=y
 CONFIG_SERIAL=y
 CONFIG_LPT=y
-CONFIG_USB=n
-CONFIG_TCGBIOS=n
-CONFIG_MPT_SCSI=n
-CONFIG_LSI_SCSI=n
-CONFIG_ESP_SCSI=n
-CONFIG_MEGASAS=n
-CONFIG_PVSCSI=n
-CONFIG_NVME=n
-CONFIG_SDCARD=n
-CONFIG_VIRTIO_BLK=n
-CONFIG_VIRTIO_SCSI=n
-CONFIG_AHCI=n
-CONFIG_DEBUG_LEVEL=1
-CONFIG_DEBUG_SERIAL=y
-CONFIG_DEBUG_SERIAL_PORT=0x3f8
+CONFIG_RTC_TIMER=y
+CONFIG_TSC_TIMER=y
+CONFIG_PMTIMER=y
+CONFIG_BOOT=y
+CONFIG_BOOTMENU=y
+CONFIG_PCIBIOS=y
+CONFIG_APMBIOS=y
+CONFIG_PNPBIOS=y
+CONFIG_OPTIONROMS=y
+CONFIG_PMM=y
+CONFIG_PIRTABLE=y
+CONFIG_SMBIOS=y
+CONFIG_DEBUG_LEVEL=0
 CONFIG_BUILD_VGABIOS=y
 CONFIG_VGA_STANDARD_VGA=y
 CONFIG_VGA_PCI=y
 CONFIG_VGA_VID=0x102b
 CONFIG_VGA_DID=0x0519
-CONFIG_VBE=y
+CONFIG_VGA_VBE=y
 EOF
 
-# Patch SeaBIOS ATA BM-DMA to fall back to PIO when invoked in Virtual-8086 /
-# protected mode (CR0.PE == 1 via unprivileged SMSW), where ES:BX is a paged
-# V86 linear address rather than a physical PRDT address, and honor VERSION
-# override in scripts/buildversion.py so local patches never embed hostnames.
+# Patch SeaBIOS for Socket 7 hardware:
+#   1. ATA BM-DMA falls back to PIO when invoked in Virtual-8086 / protected mode
+#      (CR0.PE == 1 via unprivileged SMSW), where ES:BX is a paged V86 linear
+#      address rather than a physical PRDT address.
+#   2. Recognize Intel 82439TX (0x7100) alongside Intel 82441FX (0x1237) for PAM
+#      BIOS shadow unlock/lock and PIIX PCI IRQ routing.
+#   3. Honor VERSION override in scripts/buildversion.py so builds are reproducible
+#      and never embed hostnames.
 python3 - "${SRC_DIR}" <<'PY'
 import pathlib
 import sys
@@ -78,6 +112,30 @@ if "cr0_vm86_read() & CR0_PE" not in ata_txt:
     if needle not in ata_txt:
         raise SystemExit("ERROR: ata_try_dma anchor not found in src/hw/ata.c")
     ata_p.write_text(ata_txt.replace(needle, patch, 1))
+
+sh_p = src / "src" / "fw" / "shadow.c"
+sh_txt = sh_p.read_text()
+if "PCI_DEVICE_ID_INTEL_82439TX" not in sh_txt:
+    n1 = "        if (vendor == PCI_VENDOR_ID_INTEL\n            && device == PCI_DEVICE_ID_INTEL_82441) {"
+    p1 = "        if (vendor == PCI_VENDOR_ID_INTEL\n            && (device == PCI_DEVICE_ID_INTEL_82441 || device == PCI_DEVICE_ID_INTEL_82439TX)) {"
+    n2 = "    if (device == PCI_DEVICE_ID_INTEL_82441)\n        make_bios_readonly_intel(ShadowBDF, I440FX_PAM0);"
+    p2 = "    if (device == PCI_DEVICE_ID_INTEL_82441 || device == PCI_DEVICE_ID_INTEL_82439TX)\n        make_bios_readonly_intel(ShadowBDF, I440FX_PAM0);"
+    if n1 not in sh_txt or n2 not in sh_txt:
+        raise SystemExit("ERROR: 82441 PAM anchor not found in src/fw/shadow.c")
+    sh_p.write_text(sh_txt.replace(n1, p1, 1).replace(n2, p2, 1))
+
+pci_p = src / "src" / "fw" / "pciinit.c"
+pci_txt = pci_p.read_text()
+if "PCI_DEVICE_ID_INTEL_82439TX" not in pci_txt:
+    n1 = "    PCI_DEVICE(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82441,\n               i440fx_mem_addr_setup),"
+    p1 = (
+        n1
+        + "\n    PCI_DEVICE(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82439TX,\n"
+        + "               i440fx_mem_addr_setup),"
+    )
+    if n1 not in pci_txt:
+        raise SystemExit("ERROR: pci_platform_tbl anchor not found in src/fw/pciinit.c")
+    pci_p.write_text(pci_txt.replace(n1, p1, 1))
 
 bv_p = src / "scripts" / "buildversion.py"
 bv_txt = bv_p.read_text()

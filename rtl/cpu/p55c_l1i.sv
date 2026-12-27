@@ -51,11 +51,9 @@ module p55c_l1i #(
     (* ramstyle = "M10K" *) logic [31:0] d_w2_0 [0:D_DEPTH-1], d_w2_1 [0:D_DEPTH-1], d_w2_2 [0:D_DEPTH-1], d_w2_3 [0:D_DEPTH-1];
     (* ramstyle = "M10K" *) logic [31:0] d_w3_0 [0:D_DEPTH-1], d_w3_1 [0:D_DEPTH-1], d_w3_2 [0:D_DEPTH-1], d_w3_3 [0:D_DEPTH-1];
 
-    // Tags: 4 ways x (SETS x 20-bit) M10Ks (Port A: F1/fill, Port B: SMC/DMA snoop).
-    (* ramstyle = "M10K" *) logic [19:0] tag_w0 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w1 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w2 [0:SETS-1];
-    (* ramstyle = "M10K" *) logic [19:0] tag_w3 [0:SETS-1];
+    // Tags: 4 ways packed as 2 x (SETS x 40-bit) M10Ks (Port A: F1/fill, Port B: SMC/DMA snoop).
+    (* ramstyle = "M10K" *) logic [39:0] tag_01 [0:SETS-1];
+    (* ramstyle = "M10K" *) logic [39:0] tag_23 [0:SETS-1];
 
     // Metadata M10K (SETS x 7): {plru[2:0], valid[3:0]}, reset-swept in SETS cycles.
     (* ramstyle = "M10K" *) logic [6:0]  meta_ram [0:SETS-1];
@@ -195,8 +193,9 @@ module p55c_l1i #(
         meta_wdata = 7'd0;
 
         if (fill_st_q == IF_WR0) begin
-            d_addr = {fill_pa_q[5 +: SET_BITS], fill_pa_q[4]};
-            d_we   = 4'b0001 << fill_way_q;
+            d_addr  = {fill_pa_q[5 +: SET_BITS], fill_pa_q[4]};
+            d_we    = 4'b0001 << fill_way_q;
+            ta_addr = fill_pa_q[5 +: SET_BITS];
         end else if (DOS_ULTIMATE && (fill_st_q == IF_WR1)) begin
             d_addr  = {fill_pa_q[5 +: SET_BITS], ~fill_pa_q[4]};
             ta_addr = fill_pa_q[5 +: SET_BITS];
@@ -204,11 +203,13 @@ module p55c_l1i #(
                 d_we  = 4'b0001 << fill_way_q;
                 ta_we = 4'b0001 << fill_way_q;
             end
-        end else if (!DOS_ULTIMATE && (fill_st_q == IF_WR1) && !snp_wr_hit && !snp_fill_hit && !fill_inv_q && !inv_all && !inv_pend_q) begin
+        end else if (!DOS_ULTIMATE && (fill_st_q == IF_WR1)) begin
             d_addr  = {fill_pa_q[5 +: SET_BITS], ~fill_pa_q[4]};
-            d_we    = 4'b0001 << fill_way_q;
             ta_addr = fill_pa_q[5 +: SET_BITS];
-            ta_we   = 4'b0001 << fill_way_q;
+            if (!snp_wr_hit && !snp_fill_hit && !fill_inv_q && !inv_all && !inv_pend_q) begin
+                d_we  = 4'b0001 << fill_way_q;
+                ta_we = 4'b0001 << fill_way_q;
+            end
         end
 
         if (fill_st_q == IF_RST_SWEEP) begin
@@ -263,21 +264,19 @@ module p55c_l1i #(
     end
 
     always_ff @(posedge clk_cpu) begin
-        if (ta_we[0]) tag_w0[ta_addr] <= ta_wdata;
-        if (ta_we[1]) tag_w1[ta_addr] <= ta_wdata;
-        if (ta_we[2]) tag_w2[ta_addr] <= ta_wdata;
-        if (ta_we[3]) tag_w3[ta_addr] <= ta_wdata;
-        t_a0_q <= tag_w0[ta_addr];
-        t_a1_q <= tag_w1[ta_addr];
-        t_a2_q <= tag_w2[ta_addr];
-        t_a3_q <= tag_w3[ta_addr];
+        if (ta_we[0] | ta_we[1]) begin
+            tag_01[ta_addr] <= {ta_we[1] ? ta_wdata : t_a1_q, ta_we[0] ? ta_wdata : t_a0_q};
+        end
+        if (ta_we[2] | ta_we[3]) begin
+            tag_23[ta_addr] <= {ta_we[3] ? ta_wdata : t_a3_q, ta_we[2] ? ta_wdata : t_a2_q};
+        end
+        {t_a1_q, t_a0_q} <= tag_01[ta_addr];
+        {t_a3_q, t_a2_q} <= tag_23[ta_addr];
     end
 
     always_ff @(posedge clk_cpu) begin
-        t_b0_raw_q <= tag_w0[tb_addr];
-        t_b1_raw_q <= tag_w1[tb_addr];
-        t_b2_raw_q <= tag_w2[tb_addr];
-        t_b3_raw_q <= tag_w3[tb_addr];
+        {t_b1_raw_q, t_b0_raw_q} <= tag_01[tb_addr];
+        {t_b3_raw_q, t_b2_raw_q} <= tag_23[tb_addr];
     end
 
     always_ff @(posedge clk_cpu) begin

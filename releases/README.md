@@ -4,6 +4,41 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 
 ---
 
+## 2026-12-27 Beta Release (ET6000 Baked-In 256 KB SeaBIOS with Award Override & Roland MT-32 / MidiLink + MT32-pi Support)
+
+- **Release Date**: `2026-12-27`
+- **Source Commit**: `50d984f54c313e5f35971ad31ce4195b2ee1e726` (`Pentium-PC_ET6000`); `e2cfecc1306812acf3477e243166bec5cc9407ae` (`Pentium-PC`, `Pentium-PC_GUS`)
+- **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
+
+### Release Files & Checksums
+
+| File | Video & Audio Configuration | Seed | Size | MD5 | SHA-256 |
+|---|---|---:|---:|---|---|
+| `Pentium-PC_ET6000-bender-beta_20261227.rbf` | **DOS Performance Edition**: Tseng Labs `ET6000` (`4 MB` `108 MHz` SDRAM MDRAM + built-in `32 KB` VBE 2.0 ROM) + Baked-In `256 KB` SeaBIOS (`boot0.rom` override) + Roland MT-32 (`MidiLink` + `MT32-pi` + OOB `0x330` `MPU-401`) + `RTL8029AS` / ISA `NE2000` + Multi-Track CD-DA + `SB16` + `OPL3` PnP (`CTL0028`/`CTL0001`) | `2` | `4,605,036` B | `c18d4e631a244c2b7074a6c99649f2fd` | `c91c2eb5aecbd8d32c6d19a5caad5840aa9f60ac4af3cfa3e94099e7ec2fdf66` |
+| `Pentium-PC-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `40` | `4,605,304` B | `7090ec121cbb27959c35d170050e24c8` | `24a1b3794d39befa1176abd1e95145906bb7ff588ab73ce9578d38a7bf55a5e3` |
+| `Pentium-PC_GUS-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `60` | `4,581,856` B | `95029b25c0db07c6f8201fd32b9c454a` | `eff938a38d15b64a6253aa7b2a6bfe8e049d76ee2c74197dfc1545b2da67a129` |
+
+### Cyclone V Fit & 4-Corner TimeQuest STA Summary (`80.0 MHz` Default `clk_cpu`)
+
+| Variant | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | Block Mem Bits (`/ 5,662,720`) | DSPs (`/ 112`) | PLLs (`/ 6`) | `clk_cpu` Setup WNS | `pll_hdmi` Setup WNS | Worst Hold WNS | 4-Corner STA |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Pentium-PC_ET6000` (ET6000, Seed 2) | `41,417` (`99%`) | `40,251` | `553` (`100%`, `0` drops) | `4,442,255` (`78%`) | `44` (`39%`) | `5` (`83%`) | `+0.068 ns` *(Slow -40C; `+0.243 ns` Slow 100C)* | `+0.297 ns` *(Slow 100C; `+0.313 ns` Slow -40C; `108.0 MHz` `pll_vram` `+0.427 ns`)* | `+0.060 ns` *(Fast -40C, `clk_cpu`; `clk_aud +0.234 ns`)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC` (AWE32, Seed 40) | `40,779` (`97%`) | `38,128` | `539` (`97%`, `0` drops) | `3,865,711` (`68%`) | `51` (`46%`) | `5` (`83%`) | `+0.135 ns` *(Slow 100C; `+0.139 ns` Slow -40C)* | `+0.124 ns` *(Slow 100C; `+0.029 ns` Slow -40C)* | `+0.109 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_GUS` (GUS, Seed 60) | `39,984` (`95%`) | `37,408` | `533` (`96%`, `0` drops) | `3,831,799` (`68%`) | `43` (`38%`) | `5` (`83%`) | `+0.053 ns` *(Slow 100C; `+0.125 ns` Slow -40C)* | `+0.368 ns` *(Slow 100C; `+0.055 ns` Slow -40C)* | `+0.117 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+
+### Highlights & Changelog
+
+- **Baked-In `256 KB` Socket-7 SeaBIOS with Automatic `boot0.rom` Override (`50d984f`)**:
+  - Added `rtl/chipset/seabios_bios_rom.sv` (`32` M10Ks, `8 x 1024x40` 100% parity-bit density) streaming a baked-in `256 KB` Socket-7 SeaBIOS (`rel-1.16.3`) into `DDR3_BIOS_BASE` (`0x2480_0000..0x2483_FFFF`) during power-on reset so `Pentium-PC_ET6000` boots out of the box with zero external ROM files.
+  - Whenever `/media/fat/games/Pentium-PC/boot0.rom` (such as retail 256 KB Socket-7 Intel 430TX Award Modular BIOS v4.51PG) is present, MiSTer's `ioctl_index 0x00` download automatically aborts/overrides the baked-in SeaBIOS and boots `boot0.rom` instead.
+- **Full Roland MT-32 / General MIDI Support (`MidiLink`, `MT32-pi` & Out-of-the-Box `0x330` `MPU-401`)**:
+  - Bidirectional 31,250-baud Intelligent-mode and UART-mode `MPU-401` (`0x330`, `IRQ 9`) MIDI TX and RX with full SysEx pass-through.
+  - MiSTer `MidiLink` routing when `UART mode -> Connection: MIDI` (`31250` baud) is selected in the MiSTer system OSD (supporting built-in ARM `MUNT` MT-32/CM-32L, `FluidSynth`, USB `mt32-pi`, USB-MIDI interfaces, and UDP/TCP `MidiLink`), keeping `COM1` active on the HPS UART when `UART mode` is not `MIDI`.
+  - External `USER_IO` `mt32-pi` HAT and passive serial MIDI integration via `sys/mt32pi.sv`, mixing 16-bit stereo I2S audio returned by `mt32-pi` directly into `AUDIO_L/R` with saturation and exposing dynamic `MT32-pi` synth/ROM/SoundFont OSD controls over I2C.
+  - Fixed `0x0330` (`min=0x0330, max=0x0330`) ISA PnP descriptor assignment on `CTL0044`/`CTL0028` LDN 0 (`CTL0001`) so retail Award Plug-and-Play BIOS and Windows 95 activate `MPU-401` at standard `0x330` automatically with zero manual PnP configuration.
+
+---
+
 ## 2026-12-26 Beta Release (ET6000 Unified NIC, Red Book CD-DA, Win95/OPL3/SB16 Fixes & Deep IPC/Fmax Uplift)
 
 - **Release Date**: `2026-12-26`

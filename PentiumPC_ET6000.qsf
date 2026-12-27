@@ -57,7 +57,7 @@ set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0
 set_global_assignment -name ALLOW_ANY_RAM_SIZE_FOR_RECOGNITION OFF
 set_global_assignment -name AUTO_RESOURCE_SHARING ON
 set_global_assignment -name DSP_BLOCK_BALANCING "DSP BLOCKS"
-set_global_assignment -name SEED 1
+set_global_assignment -name SEED 8
 
 set_global_assignment -name VERILOG_MACRO "PENTIUM_VIDEO_ET6000=1"
 set_global_assignment -name VERILOG_MACRO "PENTIUM_ET6K_DEF_MHZ=80"
@@ -283,4 +283,14 @@ set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "osd:hdmi_
 set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "osd:hdmi_osd"
 set_instance_assignment -name MUX_RESTRUCTURE OFF -to "osd:hdmi_osd"
 set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "osd:hdmi_osd"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_core:u_p55c_core"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|p55c_fpu_mmx:u_p55c_fpu_mmx"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "ascal:ascal"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|l2_cache:u_l2_cache"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS AUTO -to "emu:emu|pentium_pc_top:u_pentium_pc|et6000_top:gen_et6000.u_et6000|et6000_vga_dac:u_vga_dac"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "ascal:ascal"
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.5
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
+set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

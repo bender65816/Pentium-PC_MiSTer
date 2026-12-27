@@ -408,13 +408,9 @@ module mpu401_game_lm78 #(
                 mpu_cmd_dec_q <= mpu_lm78_rom[{1'b1, io_wdata}];
             end
         end else begin : gen_mpu_only_rom
-            (* romstyle = "M10K" *) logic [7:0] mpu_lm78_rom [0:255];
-            initial begin
-                for (int i = 0; i < 256; i = i + 1) mpu_lm78_rom[i] = mpu_cmd_rom_fn(i[7:0]);
-            end
             assign lm78_rom_q = 8'hFF;
             always_ff @(posedge clk_cpu) begin
-                mpu_cmd_dec_q <= mpu_lm78_rom[io_wdata];
+                mpu_cmd_dec_q <= mpu_cmd_rom_fn(io_wdata);
             end
         end
     endgenerate
@@ -565,12 +561,8 @@ module mpu401_game_lm78 #(
             tempo_x_k_q     <= 11'd500;
             hexp_q          <= HEXP_NONE;
             send_only_q     <= 1'b0;
-            pending_cmd_q   <= 8'h00;
             cur_trk_q       <= 3'd0;
-            cur_next_time_q <= 8'd0;
             midi_rem_q      <= 2'd0;
-            resp_stg_q[0]   <= 8'h00;
-            resp_stg_q[1]   <= 8'h00;
             resp_stg_cnt_q  <= 2'd0;
             midi_shreg_q    <= 10'h3FF;
             midi_bits_q     <= 4'd0;
@@ -583,10 +575,8 @@ module mpu401_game_lm78 #(
             lm78_sba_q      <= 8'h2D;
             mpu_normal_wr_data <= 1'b0;
             mpu_normal_wr_cmd  <= 1'b0;
-            mpu_wr_byte_q      <= 8'h00;
             rc_busy_q          <= 4'h0;
             rc_load_q          <= 3'd0;
-            for (int i = 0; i < 4; i = i + 1) rc_cnt_q[i] <= 11'd0;
         end else begin
             mpu_normal_wr_data <= mpu_wr_data && !awe_mfben;
             mpu_normal_wr_cmd  <= mpu_wr_cmd  && !awe_mfben;

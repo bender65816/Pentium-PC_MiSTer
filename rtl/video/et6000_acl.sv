@@ -62,16 +62,14 @@ module et6000_acl
     // MMU, Non-Queued Status/Control, Queued (q_*), and Working (w_*) Registers
     // -------------------------------------------------------------------------
     logic [21:0] mbp0_q, mbp1_q, mbp2_q;
-    logic [2:0]  mmu_lac_q, mmu_apt_q;
+    logic [2:0]  mmu_apt_q;
 
     logic        suspend_q;
     logic        start_on_dst_q;
-    logic [7:0]  cfg_32_q, pwr_37_q;
     logic [2:0]  irq_mask_q;
     logic [1:0]  irq_stat_q;
-    logic [11:0] nq_x_pos_q, nq_y_pos_q;
 
-    // Queued register set (0x80..0xB7)
+    // Queued register set (0x80..0xB7; static readback shadowed in et6000_top pci_cfg_ram[64..127])
     logic        q_pending_q;
     logic [21:0] q_pat_addr_q, q_src_addr_q, q_dst_addr_q;
     logic [24:0] q_mix_addr_q;
@@ -80,16 +78,13 @@ module et6000_acl
     logic [1:0]  q_pix_depth_q;
     logic [7:0]  q_xydir_q;
     logic [6:0]  q_pat_wrap_q, q_src_wrap_q;
-    logic [7:0]  q_xfer_dis_q, q_sec_edge_q;
-    logic [11:0] q_x_pos_q, q_y_pos_q;
+    logic        q_xfer_dis0_q;
     logic [11:0] q_x_cnt_q, q_y_cnt_q;
     logic [7:0]  q_mix_ctrl_q;
     logic [3:0]  q_step_inh_q;
     logic [7:0]  q_bg_rop_q, q_fg_rop_q;
     logic [15:0] q_err_term_q;
     logic [11:0] q_delta_min_q, q_delta_maj_q;
-    logic [15:0] q_sec_err_q;
-    logic [11:0] q_sec_min_q, q_sec_maj_q;
 
     // Working register set popped when execution begins
     logic [21:0] w_pat_init_q, w_src_init_q;
@@ -98,7 +93,7 @@ module et6000_acl
     logic [1:0]  w_bpp_m1_q;
     logic [7:0]  w_xydir_q;
     logic [6:0]  w_pat_wrap_q, w_src_wrap_q;
-    logic [7:0]  w_xfer_dis_q;
+    logic        w_xfer_dis0_q;
     logic [11:0] w_x_cnt_q;
     logic [7:0]  w_mix_ctrl_q;
     logic [3:0]  w_step_inh_q;
@@ -107,7 +102,7 @@ module et6000_acl
     logic        w_fg_need_pat_q, w_bg_need_pat_q;
     logic        w_fg_need_dst_q, w_bg_need_dst_q;
     logic [19:0] w_div3_s4_q;
-    logic signed [15:0] w_delta_min_q, w_delta_maj_q;
+    logic [11:0] w_delta_min_q, w_delta_maj_q;
 
     assign mmu_mbp0_o = mbp0_q;
     assign mmu_mbp1_o = mbp1_q;
@@ -159,15 +154,14 @@ module et6000_acl
     logic [21:3] src_ctag_q, pat_ctag_q, dst_ctag_q, mix_ctag_q;
     logic [63:0] src_cqw_q, pat_cqw_q, dst_cqw_q, mix_cqw_q;
 
-    // 1-qword write coalescer + 1 pending pixel commit staging buffer
+    // 1-qword write coalescer + pixel commit drain state
     logic        wr_bv_q;
     logic [21:3] wr_btag_q;
     logic [63:0] wr_bqw_q;
     logic [7:0]  wr_bbe_q;
 
-    logic [1:0]  pend_wr_cnt_q, pend_wr_idx_q;
-    logic [21:0] pend_wr_addr_q [0:3];
-    logic [7:0]  pend_wr_byte_q [0:3];
+    logic        pend_wr_active_q;
+    logic [1:0]  pend_wr_last_q, pend_wr_idx_q;
     logic        post_commit_next_line_q;
     logic        post_commit_done_q;
 
@@ -187,9 +181,8 @@ module et6000_acl
     logic        px_mix_bit_q;
     logic        px_src_eq_pat_q;
     logic [7:0]  rop_sb_q, rop_pb_q, rop_db_q;
-    logic [21:0] rop_dst_addr_q;
+    logic [21:0] rop_dst_addr_q, px_dst0_addr_q;
     logic        rop_end_of_x_q, rop_last_px_byte_q;
-    logic [21:0] px_out_addr_q [0:3];
     logic [7:0]  px_out_byte_q [0:3];
 
     wire mem_inflight = (acl_st_q == ACL_RD_REQ) || (acl_st_q == ACL_RD_RSP) ||
@@ -207,6 +200,19 @@ module et6000_acl
     assign acl_busy_o         = st_active || q_pending_q;
     assign host_stream_active = host_stream_active_q;
     assign host_data_ready    = !host_stream_active_q || (hfifo_free >= 4'd4);
+
+    // Shared 22-bit destination byte +/-1 and row/line +/-stride steppers across mutually exclusive states
+    wire [21:0] dst_step1_base  = (acl_st_q == ACL_PIX_START) ? px_dst0_addr_q : cur_dst_q;
+    wire [21:0] dst_step1_val   = dst_step1_base + (w_xydir_q[0] ? 22'h3F_FFFF : 22'd1);
+
+    wire [21:0] line_bpp_bytes  = {20'd0, w_bpp_m1_q} + 22'd1;
+    wire        line_step_minor = (bres_err_q > 16'sd0) || ((bres_err_q == 16'sd0) && !w_xydir_q[4]);
+    wire [21:0] line_dx_raw     = line_px_origin_q + (w_xydir_q[0] ? ~line_bpp_bytes : line_bpp_bytes) +
+                                  {21'd0, w_xydir_q[0]};
+    wire [21:0] line_dx_step    = (w_xydir_q[2] || line_step_minor) ? line_dx_raw : line_px_origin_q;
+    wire [21:0] dst_y_base      = (acl_st_q == ACL_LINE_STEP) ? line_dx_step : cur_dst_row_q;
+    wire [21:0] dst_y_raw       = dst_y_base + (w_xydir_q[1] ? ~w_dst_stride_q : w_dst_stride_q) +
+                                  {21'd0, w_xydir_q[1]};
 
     // Stall PCI/MMU trigger write to 0xA3 only if queue slot is already occupied (WRST == 1)
     wire trig_dst_a3 = reg_valid && reg_we && (reg_addr[7:2] == 6'h28) && reg_be[3] && start_on_dst_q;
@@ -235,8 +241,8 @@ module et6000_acl
         input logic [4:0]  mod24_cur,
         output logic [4:0] mod24_nxt
     );
-        logic [21:0] mask;
-        logic        has_pow2_wrap;
+        logic [21:0] mask, base_a, step_b, stepped;
+        logic        has_pow2_wrap, is_24, wrap24_dec;
         mod24_nxt     = mod24_cur;
         has_pow2_wrap = 1'b1;
         mask          = 22'd0;
@@ -251,31 +257,29 @@ module et6000_acl
             default: has_pow2_wrap = 1'b0;
         endcase
 
-        if (x_wrap == 4'hD) begin
-            // ET6000 special 24-byte (8 px @ 24-bpp) tile wrap (single 22-bit adder!)
+        is_24      = (x_wrap == 4'hD);
+        wrap24_dec = is_24 && x_dec && (mod24_cur == 5'd0);
+        base_a     = wrap24_dec ? row_base : addr;
+        step_b     = wrap24_dec ? 22'd23   : (x_dec ? 22'h3F_FFFF : 22'd1);
+        stepped    = base_a + step_b;
+
+        if (is_24) begin
             if (!x_dec) begin
                 if (mod24_cur == 5'd23) begin
                     mod24_nxt = 5'd0;
                     return row_base;
                 end else begin
                     mod24_nxt = mod24_cur + 5'd1;
-                    return addr + 22'd1;
+                    return stepped;
                 end
             end else begin
-                if (mod24_cur == 5'd0) begin
-                    mod24_nxt = 5'd23;
-                    return row_base + 22'd23;
-                end else begin
-                    mod24_nxt = mod24_cur - 5'd1;
-                    return addr - 22'd1;
-                end
+                mod24_nxt = wrap24_dec ? 5'd23 : (mod24_cur - 5'd1);
+                return stepped;
             end
         end else if (has_pow2_wrap) begin
-            logic [21:0] stepped;
-            stepped = x_dec ? (addr - 22'd1) : (addr + 22'd1);
             return (addr & ~mask) | (stepped & mask);
         end else begin
-            return x_dec ? (addr - 22'd1) : (addr + 22'd1);
+            return stepped;
         end
     endfunction
 
@@ -288,8 +292,8 @@ module et6000_acl
         input logic [2:0]  ycnt_cur,
         output logic [2:0] ycnt_nxt
     );
-        logic [2:0]  ymask;
-        logic        do_wrap;
+        logic [2:0] ymask;
+        logic       do_wrap;
         do_wrap = (y_wrap <= 3'd3);
         case (y_wrap[1:0])
             2'd0: ymask = 3'd0;
@@ -302,41 +306,20 @@ module et6000_acl
             return init_base;
         end else begin
             ycnt_nxt = ycnt_cur + 3'd1;
-            return y_dec ? (row_base - stride) : (row_base + stride);
+            return row_base + (y_dec ? ~stride : stride) + {21'd0, y_dec};
         end
     endfunction
 
     // -------------------------------------------------------------------------
-    // Combinational Readback Mux for 256-Byte MMU & ACL Register Space
+    // Dynamic Status Readback (0x30..0x37; all other MMIO regs read from pci_cfg_ram)
     // -------------------------------------------------------------------------
     always_comb begin
-        reg_rdata = 32'd0;
-        case (reg_addr[7:2])
-            6'h00: reg_rdata = {10'd0, mbp0_q};
-            6'h01: reg_rdata = {10'd0, mbp1_q};
-            6'h02: reg_rdata = {10'd0, mbp2_q};
-            // 0x13 MMU_CONTROL reads back LAC[6:4] only (mask 8'h70 per real ET6000 silicon!)
-            6'h04: reg_rdata = {{1'b0, mmu_lac_q, 4'b0000}, 24'd0};
-            6'h0C: reg_rdata = {8'h00, cfg_32_q, {3'd0, start_on_dst_q, 4'd0}, {7'd0, suspend_q}};
-            6'h0D: reg_rdata = {pwr_37_q, {5'd0, rdst_status, rdst_status, wrst_status},
-                                {6'd0, irq_stat_q}, {5'd0, irq_mask_q}};
-            6'h0E: reg_rdata = {4'd0, nq_y_pos_q, 4'd0, nq_x_pos_q};
-            6'h20: reg_rdata = {10'd0, q_pat_addr_q};
-            6'h21: reg_rdata = {10'd0, q_src_addr_q};
-            6'h22: reg_rdata = {4'd0, q_src_yoff_q, 4'd0, q_pat_yoff_q};
-            6'h23: reg_rdata = {q_xydir_q, {2'd0, q_pix_depth_q, 4'd0}, 4'd0, q_dst_yoff_q};
-            6'h24: reg_rdata = {q_sec_edge_q, {1'b0, q_src_wrap_q}, q_xfer_dis_q, {1'b0, q_pat_wrap_q}};
-            6'h25: reg_rdata = {4'd0, q_y_pos_q, 4'd0, q_x_pos_q};
-            6'h26: reg_rdata = {4'd0, q_y_cnt_q, 4'd0, q_x_cnt_q};
-            6'h27: reg_rdata = {q_fg_rop_q, q_bg_rop_q, {4'd0, q_step_inh_q}, q_mix_ctrl_q};
-            6'h28: reg_rdata = {10'd0, q_dst_addr_q};
-            6'h29: reg_rdata = {7'd0, q_mix_addr_q};
-            6'h2A: reg_rdata = {q_err_term_q, 1'b0, q_mix_yoff_q};
-            6'h2B: reg_rdata = {4'd0, q_delta_maj_q, 4'd0, q_delta_min_q};
-            6'h2C: reg_rdata = {q_sec_err_q, 16'd0};
-            6'h2D: reg_rdata = {4'd0, q_sec_maj_q, 4'd0, q_sec_min_q};
-            default: reg_rdata = 32'd0;
-        endcase
+        if (!reg_addr[2]) begin
+            reg_rdata = {16'd0, {3'd0, start_on_dst_q, 4'd0}, {7'd0, suspend_q}};
+        end else begin
+            reg_rdata = {8'd0, {5'd0, rdst_status, rdst_status, wrst_status},
+                         {6'd0, irq_stat_q}, {5'd0, irq_mask_q}};
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -393,16 +376,11 @@ module et6000_acl
             mbp0_q            <= 22'd0;
             mbp1_q            <= 22'd0;
             mbp2_q            <= 22'd0;
-            mmu_lac_q         <= 3'd0;
             mmu_apt_q         <= 3'd0;
             suspend_q         <= 1'b0;
             start_on_dst_q    <= 1'b1;
-            cfg_32_q          <= 8'h00;
-            pwr_37_q          <= 8'h00;
             irq_mask_q        <= 3'd0;
             irq_stat_q        <= 2'd0;
-            nq_x_pos_q        <= 12'd0;
-            nq_y_pos_q        <= 12'd0;
 
             q_pending_q       <= 1'b0;
             q_pat_addr_q      <= 22'd0;
@@ -417,10 +395,7 @@ module et6000_acl
             q_xydir_q         <= 8'h00;
             q_pat_wrap_q      <= 7'h77;
             q_src_wrap_q      <= 7'h77;
-            q_xfer_dis_q      <= 8'h00;
-            q_sec_edge_q      <= 8'h00;
-            q_x_pos_q         <= 12'd0;
-            q_y_pos_q         <= 12'd0;
+            q_xfer_dis0_q     <= 1'b0;
             q_x_cnt_q         <= 12'd0;
             q_y_cnt_q         <= 12'd0;
             q_mix_ctrl_q      <= 8'h33;
@@ -430,35 +405,6 @@ module et6000_acl
             q_err_term_q      <= 16'd0;
             q_delta_min_q     <= 12'd0;
             q_delta_maj_q     <= 12'd0;
-            q_sec_err_q       <= 16'd0;
-            q_sec_min_q       <= 12'd0;
-            q_sec_maj_q       <= 12'd0;
-
-            w_pat_init_q      <= 22'd0;
-            w_src_init_q      <= 22'd0;
-            w_pat_stride_q    <= 22'd1;
-            w_src_stride_q    <= 22'd1;
-            w_dst_stride_q    <= 22'd1;
-            w_mix_yoff_q      <= 15'd0;
-            w_bpp_m1_q        <= 2'd0;
-            w_xydir_q         <= 8'd0;
-            w_pat_wrap_q      <= 7'h77;
-            w_src_wrap_q      <= 7'h77;
-            w_xfer_dis_q      <= 8'd0;
-            w_x_cnt_q         <= 12'd0;
-            w_mix_ctrl_q      <= 8'h33;
-            w_step_inh_q      <= 4'd0;
-            w_bg_rop_q        <= 8'hAA;
-            w_fg_rop_q        <= 8'hCC;
-            w_fg_need_src_q   <= 1'b1;
-            w_bg_need_src_q   <= 1'b0;
-            w_fg_need_pat_q   <= 1'b0;
-            w_bg_need_pat_q   <= 1'b0;
-            w_fg_need_dst_q   <= 1'b0;
-            w_bg_need_dst_q   <= 1'b1;
-            w_div3_s4_q       <= 20'd0;
-            w_delta_min_q     <= 16'sd0;
-            w_delta_maj_q     <= 16'sd0;
 
             hfifo_wr_ptr_q    <= 4'd0;
             hfifo_rd_ptr_q    <= 4'd0;
@@ -467,41 +413,19 @@ module et6000_acl
             acl_st_q          <= ACL_IDLE;
             rd_ret_st_q       <= ACL_IDLE;
             rd_tgt_q          <= RDTGT_SRC;
-            rd_req_qw_q       <= 19'd0;
 
             src_cv_q          <= 1'b0; pat_cv_q <= 1'b0; dst_cv_q <= 1'b0; mix_cv_q <= 1'b0;
-            src_ctag_q        <= 19'd0; pat_ctag_q <= 19'd0; dst_ctag_q <= 19'd0; mix_ctag_q <= 19'd0;
-            src_cqw_q         <= 64'd0; pat_cqw_q  <= 64'd0; dst_cqw_q  <= 64'd0; mix_cqw_q  <= 64'd0;
-
             wr_bv_q           <= 1'b0;
-            wr_btag_q         <= 19'd0;
-            wr_bqw_q          <= 64'd0;
             wr_bbe_q          <= 8'h00;
 
-            pend_wr_cnt_q     <= 2'd0;
-            pend_wr_idx_q     <= 2'd0;
+            pend_wr_active_q        <= 1'b0;
+            pend_wr_last_q          <= 2'd0;
+            pend_wr_idx_q           <= 2'd0;
             post_commit_next_line_q <= 1'b0;
             post_commit_done_q      <= 1'b0;
-
-            cur_src_row_q     <= 22'd0; cur_pat_row_q <= 22'd0; cur_dst_row_q <= 22'd0;
-            cur_mix_row_q     <= 25'd0;
-            cur_src_q         <= 22'd0; cur_pat_q <= 22'd0; cur_dst_q <= 22'd0;
-            line_px_origin_q  <= 22'd0;
-            cur_mix_q         <= 25'd0;
-            src_x_mod24_q     <= 5'd0;  pat_x_mod24_q <= 5'd0;
-            src_y_wrap_cnt_q  <= 3'd0;  pat_y_wrap_cnt_q <= 3'd0;
-            rem_x_q           <= 12'd0; rem_y_q <= 12'd0;
-            line_steps_rem_q  <= 12'd0;
-            bres_err_q        <= 16'sd0;
-            px_bidx_q         <= 2'd0;
-            px_mix_bit_q      <= 1'b1;
-            px_src_eq_pat_q   <= 1'b1;
-            rop_sb_q          <= 8'd0;
-            rop_pb_q          <= 8'd0;
-            rop_db_q          <= 8'd0;
-            rop_dst_addr_q    <= 22'd0;
-            rop_end_of_x_q    <= 1'b0;
-            rop_last_px_byte_q<= 1'b0;
+            px_bidx_q               <= 2'd0;
+            px_mix_bit_q            <= 1'b1;
+            px_src_eq_pat_q         <= 1'b1;
         end else begin
             // 1. Host-to-Screen MMU2 FIFO push (parallel lane offsets)
             if (pci_ce && host_data_valid && host_data_ready && host_stream_active) begin
@@ -536,7 +460,6 @@ module et6000_acl
                         if (reg_be[2]) mbp2_q[21:16] <= reg_wdata[21:16];
                     end
                     6'h04: if (reg_be[3]) begin // 0x13 MMU_CONTROL
-                        mmu_lac_q <= reg_wdata[30:28];
                         mmu_apt_q <= reg_wdata[26:24];
                     end
                     6'h0C: begin // 0x30..0x33
@@ -548,9 +471,9 @@ module et6000_acl
                                 hfifo_bit_idx_q <= 3'd0;
                             end
                             if (reg_wdata[4]) begin
-                                q_pending_q   <= 1'b0;
-                                wr_bv_q       <= 1'b0;
-                                pend_wr_cnt_q <= 2'd0;
+                                q_pending_q      <= 1'b0;
+                                wr_bv_q          <= 1'b0;
+                                pend_wr_active_q <= 1'b0;
                                 if (!mem_inflight) acl_st_q <= ACL_IDLE;
                             end
                         end
@@ -558,18 +481,10 @@ module et6000_acl
                             if (reg_wdata[12]) start_on_dst_q <= 1'b1;
                             if (reg_wdata[8] || reg_wdata[11]) suspend_q <= 1'b0;
                         end
-                        if (reg_be[2]) cfg_32_q <= reg_wdata[23:16];
                     end
                     6'h0D: begin // 0x34..0x37
                         if (reg_be[0]) irq_mask_q <= reg_wdata[2:0];
                         if (reg_be[1]) irq_stat_q <= irq_stat_q & ~reg_wdata[9:8];
-                        if (reg_be[3]) pwr_37_q   <= reg_wdata[31:24];
-                    end
-                    6'h0E: begin // 0x38..0x3B
-                        if (reg_be[0]) nq_x_pos_q[7:0]  <= reg_wdata[7:0];
-                        if (reg_be[1]) nq_x_pos_q[11:8] <= reg_wdata[11:8];
-                        if (reg_be[2]) nq_y_pos_q[7:0]  <= reg_wdata[23:16];
-                        if (reg_be[3]) nq_y_pos_q[11:8] <= reg_wdata[27:24];
                     end
                     6'h20: begin // 0x80 ACL_PATTERN_ADDRESS
                         if (reg_be[0]) q_pat_addr_q[7:0]   <= reg_wdata[7:0];
@@ -593,17 +508,10 @@ module et6000_acl
                         if (reg_be[2]) q_pix_depth_q      <= reg_wdata[21:20];
                         if (reg_be[3]) q_xydir_q          <= reg_wdata[31:24];
                     end
-                    6'h24: begin // 0x90 PAT_WRAP, 0x91 XFER_DIS, 0x92 SRC_WRAP, 0x93 SEC_EDGE
-                        if (reg_be[0]) q_pat_wrap_q <= reg_wdata[6:0];
-                        if (reg_be[1]) q_xfer_dis_q <= reg_wdata[15:8];
-                        if (reg_be[2]) q_src_wrap_q <= reg_wdata[22:16];
-                        if (reg_be[3]) q_sec_edge_q <= reg_wdata[31:24];
-                    end
-                    6'h25: begin // 0x94 X_POS, 0x96 Y_POS
-                        if (reg_be[0]) q_x_pos_q[7:0]  <= reg_wdata[7:0];
-                        if (reg_be[1]) q_x_pos_q[11:8] <= reg_wdata[11:8];
-                        if (reg_be[2]) q_y_pos_q[7:0]  <= reg_wdata[23:16];
-                        if (reg_be[3]) q_y_pos_q[11:8] <= reg_wdata[27:24];
+                    6'h24: begin // 0x90 PAT_WRAP, 0x91 XFER_DIS, 0x92 SRC_WRAP
+                        if (reg_be[0]) q_pat_wrap_q  <= reg_wdata[6:0];
+                        if (reg_be[1]) q_xfer_dis0_q <= reg_wdata[8];
+                        if (reg_be[2]) q_src_wrap_q  <= reg_wdata[22:16];
                     end
                     6'h26: begin // 0x98 X_COUNT, 0x9A Y_COUNT
                         if (reg_be[0]) q_x_cnt_q[7:0]  <= reg_wdata[7:0];
@@ -643,16 +551,6 @@ module et6000_acl
                         if (reg_be[2]) q_delta_maj_q[7:0]  <= reg_wdata[23:16];
                         if (reg_be[3]) q_delta_maj_q[11:8] <= reg_wdata[27:24];
                     end
-                    6'h2C: begin
-                        if (reg_be[2]) q_sec_err_q[7:0]  <= reg_wdata[23:16];
-                        if (reg_be[3]) q_sec_err_q[15:8] <= reg_wdata[31:24];
-                    end
-                    6'h2D: begin
-                        if (reg_be[0]) q_sec_min_q[7:0]  <= reg_wdata[7:0];
-                        if (reg_be[1]) q_sec_min_q[11:8] <= reg_wdata[11:8];
-                        if (reg_be[2]) q_sec_maj_q[7:0]  <= reg_wdata[23:16];
-                        if (reg_be[3]) q_sec_maj_q[11:8] <= reg_wdata[27:24];
-                    end
                     default: ;
                 endcase
             end
@@ -675,7 +573,7 @@ module et6000_acl
                         w_xydir_q         <= q_xydir_q;
                         w_pat_wrap_q      <= q_pat_wrap_q;
                         w_src_wrap_q      <= q_src_wrap_q;
-                        w_xfer_dis_q      <= q_xfer_dis_q;
+                        w_xfer_dis0_q     <= q_xfer_dis0_q;
                         w_x_cnt_q         <= q_x_cnt_q;
                         w_mix_ctrl_q      <= q_mix_ctrl_q;
                         w_step_inh_q      <= q_step_inh_q;
@@ -689,8 +587,8 @@ module et6000_acl
                         w_bg_need_pat_q   <= (q_mix_ctrl_q == 8'h13) || et6k_rop3_uses_pat(q_bg_rop_q);
                         w_fg_need_dst_q   <= et6k_rop3_uses_dst(q_fg_rop_q);
                         w_bg_need_dst_q   <= et6k_rop3_uses_dst(q_bg_rop_q);
-                        w_delta_min_q     <= {4'd0, q_delta_min_q};
-                        w_delta_maj_q     <= {4'd0, q_delta_maj_q};
+                        w_delta_min_q     <= q_delta_min_q;
+                        w_delta_maj_q     <= q_delta_maj_q;
                         begin
                             logic [12:0] n_b;
                             logic [15:0] s2;
@@ -728,8 +626,8 @@ module et6000_acl
                         mix_cv_q          <= 1'b0;
                         wr_bv_q           <= 1'b0;
                         wr_bbe_q          <= 8'h00;
-                        pend_wr_cnt_q     <= 2'd0;
-                        pend_wr_idx_q     <= 2'd0;
+                        pend_wr_active_q        <= 1'b0;
+                        pend_wr_idx_q           <= 2'd0;
                         post_commit_next_line_q <= 1'b0;
                         post_commit_done_q      <= 1'b0;
 
@@ -759,11 +657,11 @@ module et6000_acl
                 ACL_PIX_START: begin
                     if (suspend_q) begin
                         // Stay quiescent while suspended
-                    end else if (pend_wr_idx_q < pend_wr_cnt_q) begin
+                    end else if (pend_wr_active_q) begin
                         logic [21:0] wa;
                         logic [7:0]  wb;
-                        wa = pend_wr_addr_q[pend_wr_idx_q];
-                        wb = pend_wr_byte_q[pend_wr_idx_q];
+                        wa = px_dst0_addr_q;
+                        wb = px_out_byte_q[pend_wr_idx_q];
                         if (!wr_bv_q || (wr_btag_q == wa[21:3])) begin
                             wr_bv_q                       <= 1'b1;
                             wr_btag_q                     <= wa[21:3];
@@ -774,14 +672,16 @@ module et6000_acl
                             if (src_cv_q && (src_ctag_q == wa[21:3])) src_cv_q <= 1'b0;
                             if (dst_cv_q && (dst_ctag_q == wa[21:3])) dst_cv_q <= 1'b0;
                             if (pat_cv_q && (pat_ctag_q == wa[21:3])) pat_cv_q <= 1'b0;
-                            pend_wr_idx_q <= pend_wr_idx_q + 2'd1;
+                            if (!w_step_inh_q[0]) begin
+                                px_dst0_addr_q <= dst_step1_val;
+                            end
+                            if (pend_wr_idx_q == pend_wr_last_q) pend_wr_active_q <= 1'b0;
+                            else                                 pend_wr_idx_q    <= pend_wr_idx_q + 2'd1;
                         end else begin
                             acl_st_q <= ACL_WR_FLUSH;
                         end
                     end else if (post_commit_done_q) begin
                         post_commit_done_q <= 1'b0;
-                        pend_wr_cnt_q      <= 2'd0;
-                        pend_wr_idx_q      <= 2'd0;
                         if (wr_bv_q) begin
                             acl_st_q <= ACL_FINAL_WR;
                         end else begin
@@ -790,13 +690,9 @@ module et6000_acl
                         end
                     end else if (post_commit_next_line_q) begin
                         post_commit_next_line_q <= 1'b0;
-                        pend_wr_cnt_q           <= 2'd0;
-                        pend_wr_idx_q           <= 2'd0;
                         acl_st_q                <= ACL_NEXT_ROW;
                     end else begin
                         // Start a new pixel! Resolve Mix bit first.
-                        pend_wr_cnt_q   <= 2'd0;
-                        pend_wr_idx_q   <= 2'd0;
                         px_bidx_q       <= 2'd0;
                         px_src_eq_pat_q <= 1'b1;
 
@@ -876,8 +772,7 @@ module et6000_acl
                         nxt_pat = w_step_inh_q[2] ? cur_pat_q
                                   : step_x_addr(cur_pat_q, cur_pat_row_q, w_xydir_q[0],
                                                 w_pat_wrap_q[3:0], pat_x_mod24_q, nxt_p24);
-                        nxt_dst = w_step_inh_q[0] ? cur_dst_q
-                                  : (w_xydir_q[0] ? (cur_dst_q - 22'd1) : (cur_dst_q + 22'd1));
+                        nxt_dst = w_step_inh_q[0] ? cur_dst_q : dst_step1_val;
 
                         if (!is_linedraw || !last_px_byte) begin
                             cur_src_q <= nxt_src;
@@ -901,7 +796,7 @@ module et6000_acl
                     eq_now = px_src_eq_pat_q && (rop_sb_q == rop_pb_q);
 
                     px_src_eq_pat_q          <= eq_now;
-                    px_out_addr_q[px_bidx_q] <= rop_dst_addr_q;
+                    if (px_bidx_q == 2'd0) px_dst0_addr_q <= rop_dst_addr_q;
                     px_out_byte_q[px_bidx_q] <= ob;
 
                     if (!rop_last_px_byte_q) begin
@@ -909,18 +804,10 @@ module et6000_acl
                         acl_st_q  <= ACL_BYTE_STEP;
                     end else begin
                         // Pixel complete: enqueue output bytes unless color-key transparent or NOP (0xAA)
-                        if (!(is_transp_mode && eq_now) && (active_rop != 8'hAA) && !w_xfer_dis_q[0]) begin
-                            for (int k = 0; k < 4; k = k + 1) begin
-                                if (k == int'(px_bidx_q)) begin
-                                    pend_wr_addr_q[k] <= rop_dst_addr_q;
-                                    pend_wr_byte_q[k] <= ob;
-                                end else begin
-                                    pend_wr_addr_q[k] <= px_out_addr_q[k];
-                                    pend_wr_byte_q[k] <= px_out_byte_q[k];
-                                end
-                            end
-                            pend_wr_cnt_q <= px_bidx_q + 2'd1;
-                            pend_wr_idx_q <= 2'd0;
+                        if (!(is_transp_mode && eq_now) && (active_rop != 8'hAA) && !w_xfer_dis0_q) begin
+                            pend_wr_active_q <= 1'b1;
+                            pend_wr_last_q   <= px_bidx_q;
+                            pend_wr_idx_q    <= 2'd0;
                         end
 
                         if (is_linedraw) begin
@@ -944,25 +831,12 @@ module et6000_acl
                 end
 
                 ACL_LINE_STEP: begin
-                    logic        step_minor;
-                    logic [21:0] bpp_bytes, dx_step, dst_stepped;
-                    bpp_bytes  = {20'd0, w_bpp_m1_q} + 22'd1;
-                    step_minor = (bres_err_q > 16'sd0) ||
-                                 ((bres_err_q == 16'sd0) && !w_xydir_q[4]);
-                    if (step_minor) begin
-                        bres_err_q <= bres_err_q + ((w_delta_min_q - w_delta_maj_q) <<< 1);
-                    end else begin
-                        bres_err_q <= bres_err_q + (w_delta_min_q <<< 1);
-                    end
-
-                    dx_step = (w_xydir_q[2] || step_minor)
-                              ? (w_xydir_q[0] ? (line_px_origin_q - bpp_bytes)
-                                              : (line_px_origin_q + bpp_bytes))
-                              : line_px_origin_q;
-                    dst_stepped = (!w_xydir_q[2] || step_minor)
-                                  ? (w_xydir_q[1] ? (dx_step - w_dst_stride_q)
-                                                  : (dx_step + w_dst_stride_q))
-                                  : dx_step;
+                    logic signed [15:0] bres_inc;
+                    logic [21:0]        dst_stepped;
+                    bres_inc    = $signed({3'd0, w_delta_min_q, 1'b0}) -
+                                  (line_step_minor ? $signed({3'd0, w_delta_maj_q, 1'b0}) : 16'sd0);
+                    bres_err_q <= bres_err_q + bres_inc;
+                    dst_stepped = (!w_xydir_q[2] || line_step_minor) ? dst_y_raw : line_dx_step;
 
                     line_px_origin_q <= dst_stepped;
                     cur_dst_q        <= dst_stepped;
@@ -975,15 +849,14 @@ module et6000_acl
                 ACL_NEXT_ROW: begin
                     logic [2:0]  nxt_sy, nxt_py;
                     logic [21:0] ns_row, np_row, nd_row;
+                    logic [24:0] nxt_mix_row;
                     ns_row = w_step_inh_q[1] ? cur_src_row_q
                              : step_y_row(cur_src_row_q, w_src_init_q, w_src_stride_q,
                                           w_xydir_q[1], w_src_wrap_q[6:4], src_y_wrap_cnt_q, nxt_sy);
                     np_row = w_step_inh_q[2] ? cur_pat_row_q
                              : step_y_row(cur_pat_row_q, w_pat_init_q, w_pat_stride_q,
                                           w_xydir_q[1], w_pat_wrap_q[6:4], pat_y_wrap_cnt_q, nxt_py);
-                    nd_row = w_step_inh_q[0] ? cur_dst_row_q
-                             : (w_xydir_q[1] ? (cur_dst_row_q - w_dst_stride_q)
-                                             : (cur_dst_row_q + w_dst_stride_q));
+                    nd_row = w_step_inh_q[0] ? cur_dst_row_q : dst_y_raw;
 
                     if (!w_step_inh_q[1]) src_y_wrap_cnt_q <= nxt_sy;
                     if (!w_step_inh_q[2]) pat_y_wrap_cnt_q <= nxt_py;
@@ -996,9 +869,10 @@ module et6000_acl
                     src_x_mod24_q <= 5'd0;
                     pat_x_mod24_q <= 5'd0;
 
+                    nxt_mix_row = cur_mix_row_q + {10'd0, w_mix_yoff_q};
                     if (!w_step_inh_q[3]) begin
-                        cur_mix_row_q <= cur_mix_row_q + {10'd0, w_mix_yoff_q};
-                        cur_mix_q     <= cur_mix_row_q + {10'd0, w_mix_yoff_q};
+                        cur_mix_row_q <= nxt_mix_row;
+                        cur_mix_q     <= nxt_mix_row;
                     end
                     if (is_cpu_mix && (hfifo_bit_idx_q != 3'd0)) begin
                         hfifo_bit_idx_q <= 3'd0;
@@ -1045,7 +919,7 @@ module et6000_acl
                     if (acl_mem_ready) begin
                         wr_bv_q  <= 1'b0;
                         wr_bbe_q <= 8'h00;
-                        acl_st_q <= (pend_wr_idx_q < pend_wr_cnt_q) ? ACL_PIX_START : ACL_RD_REQ;
+                        acl_st_q <= pend_wr_active_q ? ACL_PIX_START : ACL_RD_REQ;
                     end
                 end
 
@@ -1065,7 +939,8 @@ module et6000_acl
 
     // Suppress unused-signal warnings on shadow-only control bits
     always_comb begin
-        if (&{1'b0, reg_addr[1:0], irq_mask_q[2], w_xydir_q[6], w_xydir_q[5], w_xydir_q[3], w_xfer_dis_q[7:1]}) begin
+        if (&{1'b0, reg_addr[1:0], reg_be[3], reg_wdata[31:25], reg_wdata[23:16], reg_wdata[15],
+              irq_mask_q[2], w_xydir_q[6], w_xydir_q[5], w_xydir_q[3]}) begin
         end
     end
 

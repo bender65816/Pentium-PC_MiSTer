@@ -235,20 +235,20 @@ module sb16_awe_pnp #(
                         case (ldn_q)
                             3'd0:    rdata = {7'd0, ldn0_act_q};
                             3'd1:    rdata = {7'd0, ldn1_act_q};
-                            3'd2:    rdata = {7'd0, ldn2_act_q};
+                            3'd2:    rdata = {7'd0, ENABLE_EMU8000 && ldn2_act_q};
                             default: rdata = 8'h00;
                         endcase
                     end
                     8'h60: rdata = (ldn_q == 3'd0) ? sb_base_q[15:8]   :
                                    (ldn_q == 3'd1) ? game_base_q[15:8] :
-                                   (ldn_q == 3'd2) ? emu_b0_q[15:8]    : 8'h00;
+                                   (ENABLE_EMU8000 && (ldn_q == 3'd2)) ? emu_b0_q[15:8] : 8'h00;
                     8'h61: rdata = (ldn_q == 3'd0) ? sb_base_q[7:0]    :
                                    (ldn_q == 3'd1) ? game_base_q[7:0]  :
-                                   (ldn_q == 3'd2) ? emu_b0_q[7:0]     : 8'h00;
-                    8'h62: rdata = (ldn_q == 3'd0) ? mpu_base_q[15:8] : (ldn_q == 3'd2) ? emu_b1_q[15:8] : 8'h00;
-                    8'h63: rdata = (ldn_q == 3'd0) ? mpu_base_q[7:0]  : (ldn_q == 3'd2) ? emu_b1_q[7:0]  : 8'h00;
-                    8'h64: rdata = (ldn_q == 3'd0) ? opl_base_q[15:8] : (ldn_q == 3'd2) ? emu_b2_q[15:8] : 8'h00;
-                    8'h65: rdata = (ldn_q == 3'd0) ? opl_base_q[7:0]  : (ldn_q == 3'd2) ? emu_b2_q[7:0]  : 8'h00;
+                                   (ENABLE_EMU8000 && (ldn_q == 3'd2)) ? emu_b0_q[7:0]  : 8'h00;
+                    8'h62: rdata = (ldn_q == 3'd0) ? mpu_base_q[15:8] : (ENABLE_EMU8000 && (ldn_q == 3'd2)) ? emu_b1_q[15:8] : 8'h00;
+                    8'h63: rdata = (ldn_q == 3'd0) ? mpu_base_q[7:0]  : (ENABLE_EMU8000 && (ldn_q == 3'd2)) ? emu_b1_q[7:0]  : 8'h00;
+                    8'h64: rdata = (ldn_q == 3'd0) ? opl_base_q[15:8] : (ENABLE_EMU8000 && (ldn_q == 3'd2)) ? emu_b2_q[15:8] : 8'h00;
+                    8'h65: rdata = (ldn_q == 3'd0) ? opl_base_q[7:0]  : (ENABLE_EMU8000 && (ldn_q == 3'd2)) ? emu_b2_q[7:0]  : 8'h00;
                     8'h70: rdata = (ldn_q == 3'd0) ? {4'd0, irq_q}                                       : 8'h00;
                     8'h71: rdata = ((ldn_q == 3'd0) && (irq_q != 4'd0)) ? 8'h02                          : 8'h00;
                     8'h74: rdata = (ldn_q == 3'd0) ? {5'd0, dma8_q}                                      : 8'h04;
@@ -416,30 +416,30 @@ module sb16_awe_pnp #(
                     endcase
                 end
                 8'h60: begin
-                    if (ldn_q == 3'd0)      sb_base_q[15:8]   <= wdata;
-                    else if (ldn_q == 3'd1) game_base_q[15:8] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b0_q[15:8]    <= wdata;
+                    if (ldn_q == 3'd0)                          sb_base_q[15:8]   <= wdata;
+                    else if (ldn_q == 3'd1)                     game_base_q[15:8] <= wdata;
+                    else if (ENABLE_EMU8000 && (ldn_q == 3'd2)) emu_b0_q[15:8]    <= wdata;
                 end
                 8'h61: begin
-                    if (ldn_q == 3'd0)      sb_base_q[7:0]   <= wdata;
-                    else if (ldn_q == 3'd1) game_base_q[7:0] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b0_q[7:0]    <= wdata;
+                    if (ldn_q == 3'd0)                          sb_base_q[7:0]   <= wdata;
+                    else if (ldn_q == 3'd1)                     game_base_q[7:0] <= wdata;
+                    else if (ENABLE_EMU8000 && (ldn_q == 3'd2)) emu_b0_q[7:0]    <= wdata;
                 end
                 8'h62: begin
-                    if (ldn_q == 3'd0)      mpu_base_q[15:8] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b1_q[15:8]   <= wdata;
+                    if (ldn_q == 3'd0)                          mpu_base_q[15:8] <= wdata;
+                    else if (ENABLE_EMU8000 && (ldn_q == 3'd2)) emu_b1_q[15:8]   <= wdata;
                 end
                 8'h63: begin
-                    if (ldn_q == 3'd0)      mpu_base_q[7:0] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b1_q[7:0]   <= wdata;
+                    if (ldn_q == 3'd0)                          mpu_base_q[7:0] <= wdata;
+                    else if (ENABLE_EMU8000 && (ldn_q == 3'd2)) emu_b1_q[7:0]   <= wdata;
                 end
                 8'h64: begin
-                    if (ldn_q == 3'd0)      opl_base_q[15:8] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b2_q[15:8]   <= wdata;
+                    if (ldn_q == 3'd0)                          opl_base_q[15:8] <= wdata;
+                    else if (ENABLE_EMU8000 && (ldn_q == 3'd2)) emu_b2_q[15:8]   <= wdata;
                 end
                 8'h65: begin
-                    if (ldn_q == 3'd0)      opl_base_q[7:0] <= wdata;
-                    else if (ldn_q == 3'd2) emu_b2_q[7:0]   <= wdata;
+                    if (ldn_q == 3'd0)                          opl_base_q[7:0] <= wdata;
+                    else if (ENABLE_EMU8000 && (ldn_q == 3'd2)) emu_b2_q[7:0]   <= wdata;
                 end
                 8'h70: if (ldn_q == 3'd0) irq_q   <= wdata[3:0];
                 8'h74: if (ldn_q == 3'd0) dma8_q  <= wdata[2:0];
@@ -460,8 +460,8 @@ module sb16_awe_pnp #(
     assign act_irq     = irq_q;
     assign act_dma8    = dma8_q;
     assign act_dma16   = dma16_q;
-    assign emu_base0   = emu_b0_q;
-    assign emu_base1   = emu_b1_q;
-    assign emu_base2   = emu_b2_q;
+    assign emu_base0   = ENABLE_EMU8000 ? emu_b0_q : 16'h0620;
+    assign emu_base1   = ENABLE_EMU8000 ? emu_b1_q : 16'h0A20;
+    assign emu_base2   = ENABLE_EMU8000 ? emu_b2_q : 16'h0E20;
 
 endmodule

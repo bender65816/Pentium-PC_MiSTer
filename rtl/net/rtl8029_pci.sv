@@ -571,12 +571,6 @@ module rtl8029_pci
             guest_mac_dirty_q <= 1'b0;
 
             pio_st_q          <= PIO_IDLE;
-            pio_idx_q         <= 2'd0;
-            pio_last_q        <= 2'd0;
-            pio_buf_q         <= 32'd0;
-            pio_be_q          <= 4'd0;
-            pio_is_prom_q     <= 1'b0;
-            pio_prom_a_q      <= 5'd0;
 
             mb_st_q           <= MB_INIT_RD_MAG;
             mb_ddr_wait_q     <= 1'b0;
@@ -591,24 +585,11 @@ module rtl8029_pci
             rx_wptr_q         <= 4'd0;
             rx_rptr_q         <= 4'd0;
 
-            xfer_len_q        <= 11'd0;
-            xfer_pos_q        <= 11'd0;
-            slot_word_q       <= 8'd0;
-            word_byte_q       <= 3'd0;
-            word_buf_q        <= 64'd0;
-
             rx_from_lb_q      <= 1'b0;
             rx_bcast_ok_q     <= 1'b1;
             rx_ucast_ok_q     <= 1'b1;
-            rx_crc_q          <= 32'hFFFF_FFFF;
-            rx_flt_step_q     <= 6'd0;
-            rx_pages_rem_q    <= 4'd0;
             rx_is_mcbc_q      <= 1'b0;
             rx_ovw_q          <= 1'b0;
-            rx_next_page_q    <= 8'h47;
-            rx_ring_page_q    <= 8'h47;
-            rx_ring_off_q     <= 8'h00;
-            rx_hdr_idx_q      <= 2'd0;
         end else begin
             reg_wp_q <= reg_ram_we;
             // 0. Register shadow MLAB reset sweep, host MAC sync & read-ready handshake
@@ -723,6 +704,20 @@ module rtl8029_pci
             end
 
             // 3. PIO Remote-DMA Data Port (+0x10..+0x17) byte stepper
+            if ((pio_st_q == PIO_RD_ADDR) || (pio_st_q == PIO_WR_STEP)) begin
+                automatic logic [15:0] pio_step = (dcr_q[0] && (pio_last_q == 2'd0)) ? 16'd2 : 16'd1;
+                rsar_q <= rsar_q + pio_step;
+                if (rbcr_q != 16'd0) begin
+                    if (rbcr_q <= pio_step) begin
+                        rbcr_q   <= 16'd0;
+                        isr_q[6] <= 1'b1; // RDC
+                        cr_rd_q  <= 3'b100;
+                    end else begin
+                        rbcr_q <= rbcr_q - pio_step;
+                    end
+                end
+            end
+
             case (pio_st_q)
                 PIO_IDLE: begin
                     if (bus_reg_hit && is_rdma) begin
@@ -749,20 +744,9 @@ module rtl8029_pci
                 end
 
                 PIO_RD_ADDR: begin
-                    automatic logic [15:0] pio_step = (dcr_q[0] && (pio_last_q == 2'd0)) ? 16'd2 : 16'd1;
                     pio_is_prom_q <= (rsar_q[15:5] == 11'd0);
                     pio_prom_a_q  <= rsar_q[4:0];
-                    rsar_q        <= rsar_q + pio_step;
-                    if (rbcr_q != 16'd0) begin
-                        if (rbcr_q <= pio_step) begin
-                            rbcr_q   <= 16'd0;
-                            isr_q[6] <= 1'b1; // RDC
-                            cr_rd_q  <= 3'b100;
-                        end else begin
-                            rbcr_q <= rbcr_q - pio_step;
-                        end
-                    end
-                    pio_st_q <= PIO_RD_CAP;
+                    pio_st_q      <= PIO_RD_CAP;
                 end
 
                 PIO_RD_CAP: begin
@@ -777,18 +761,7 @@ module rtl8029_pci
                 end
 
                 PIO_WR_STEP: begin
-                    automatic logic [15:0] pio_step = (dcr_q[0] && (pio_last_q == 2'd0)) ? 16'd2 : 16'd1;
                     pio_buf_q <= {8'h00, pio_buf_q[31:8]};
-                    rsar_q    <= rsar_q + pio_step;
-                    if (rbcr_q != 16'd0) begin
-                        if (rbcr_q <= pio_step) begin
-                            rbcr_q   <= 16'd0;
-                            isr_q[6] <= 1'b1; // RDC
-                            cr_rd_q  <= 3'b100;
-                        end else begin
-                            rbcr_q <= rbcr_q - pio_step;
-                        end
-                    end
                     if (pio_idx_q == pio_last_q) begin
                         pio_st_q <= PIO_DONE;
                     end else begin
@@ -946,7 +919,6 @@ module rtl8029_pci
                     if (ddr3_rsp.ready) begin
                         slot_word_q <= 8'd1;
                         word_byte_q <= 3'd0;
-                        word_buf_q  <= 64'd0;
                         xfer_pos_q  <= 11'd0;
                         mb_st_q     <= MB_TX_RD_RAM;
                     end
@@ -977,7 +949,6 @@ module rtl8029_pci
                             mb_st_q   <= MB_TX_WR_WPTR;
                         end else begin
                             slot_word_q <= slot_word_q + 8'd1;
-                            word_buf_q  <= 64'd0;
                             mb_st_q     <= MB_TX_RD_RAM;
                         end
                     end

@@ -1035,41 +1035,25 @@ module chipset_430tx_piix4
             smb_io_en_q       <= 1'b0;
 
             dma_fsm_q       <= DMA_IDLE;
-            dma_src_q       <= 2'd0;
-            dma_we_q        <= 1'b0;
-            dma_addr_q      <= 28'd0;
-            dma_wdata_q     <= 32'd0;
-            dma_be_q        <= 4'h0;
 
             ddr_rd_busy_q   <= 1'b0;
             ddr_rd_owner_q  <= 2'd0;
             ddr_rd_beats_q  <= 2'd0;
             nic_rvalid_q    <= 1'b0;
 
-            h_fsm_q          <= H_IDLE;
-            h_we_q           <= 1'b0;
-            h_is_io_q        <= 1'b0;
-            h_burst4_q       <= 1'b0;
-            h_ken_n_q        <= 1'b1;
-            h_is_hsmram_q     <= 1'b0;
-            h_pci_mem_burst_q <= 1'b0;
-            h_smiact_n_q      <= 1'b1;
-            h_is_code_q       <= 1'b0;
-            h_dram_4mb_q      <= 6'd0;
-            h_flash_hi2_q     <= 2'b00;
-            h_addr_q          <= 32'd0;
-            h_wdata_q         <= 64'd0;
-            h_be_q            <= 8'h00;
-            h_rdata_q         <= 64'd0;
-            h_dw_hi_q         <= 1'b0;
-            h_split_2nd_q     <= 1'b0;
-            cur_dw_be_q       <= 4'h0;
-            cur_dw_wdata_q    <= 32'd0;
-            cur_io_port_q     <= 16'd0;
-            cur_io_byte_w_q   <= 8'h00;
-            int_io_rd_lat_q      <= 32'hFFFF_FFFF;
-            pci_rd_lat_q         <= 32'hFFFF_FFFF;
-            isa_rd_lat_q         <= 32'hFFFF_FFFF;
+            h_fsm_q              <= H_IDLE;
+            h_we_q               <= 1'b0;
+            h_is_io_q            <= 1'b0;
+            h_burst4_q           <= 1'b0;
+            h_ken_n_q            <= 1'b1;
+            h_is_hsmram_q        <= 1'b0;
+            h_pci_mem_burst_q    <= 1'b0;
+            h_smiact_n_q         <= 1'b1;
+            h_is_code_q          <= 1'b0;
+            h_dram_4mb_q         <= 6'd0;
+            h_flash_hi2_q        <= 2'b00;
+            h_dw_hi_q            <= 1'b0;
+            h_split_2nd_q        <= 1'b0;
             bus_rd_src_q         <= 2'd3;
             bus_rd_from_io_int_q <= 1'b0;
             isa_req_q            <= ISA_REQ_IDLE;
@@ -1084,22 +1068,14 @@ module chipset_430tx_piix4
             io_ide_hit_q         <= 1'b0;
             io_f0_hit_q          <= 1'b0;
             io_any_hit_q         <= 1'b0;
-            h_beat_q         <= 2'd0;
-            pci_to_q         <= 2'd0;
-            h_pci_space_q    <= PCI_MEM;
-            h_isa_fallback_q <= 1'b0;
-            cfg_byte_step_q  <= 3'd0;
-            cfg_rd_acc_q     <= 24'd0;
-            inta_req         <= 1'b0;
-            vf_wr_valid_q      <= 1'b0;
-            vf_wr_skid_v_q     <= 1'b0;
-            vf_wr_qw_q         <= 19'd0;
-            vf_wr_skid_qw_q    <= 19'd0;
-            vf_rd_qw_q         <= 19'd0;
-            vf_wr_wdata_q      <= 64'd0;
-            vf_wr_skid_wdata_q <= 64'd0;
-            vf_wr_be_q         <= 8'h00;
-            vf_wr_skid_be_q    <= 8'h00;
+            h_beat_q             <= 2'd0;
+            pci_to_q             <= 2'd0;
+            h_pci_space_q        <= PCI_MEM;
+            h_isa_fallback_q     <= 1'b0;
+            cfg_byte_step_q      <= 3'd0;
+            inta_req             <= 1'b0;
+            vf_wr_valid_q        <= 1'b0;
+            vf_wr_skid_v_q       <= 1'b0;
         end else begin
             inta_req <= 1'b0;
             if (DOS_ULTIMATE) begin
@@ -1533,14 +1509,12 @@ module chipset_430tx_piix4
                     end else begin
                         h_beat_q <= h_beat_q + 2'd1;
                         if (h_pci_mem_burst_q) begin
-                            h_dw_hi_q       <= 1'b0;
-                            h_split_2nd_q   <= 1'b1;
-                            pci_to_q        <= 2'd0;
-                            cur_dw_be_q     <= h_be_q[3:0];
-                            cur_dw_wdata_q  <= h_wdata_q[31:0];
-                            cur_io_port_q   <= {h_addr_q[15:3], 1'b0, first_be4(h_be_q[3:0])};
-                            cur_io_byte_w_q <= first_wbyte(h_be_q[3:0], h_wdata_q[31:0]);
-                            h_fsm_q         <= H_PCI_WAIT;
+                            h_dw_hi_q     <= 1'b0;
+                            h_split_2nd_q <= 1'b1;
+                            pci_to_q      <= 2'd0;
+                            cur_dw_be_q   <= h_be_q[3:0];
+                            cur_io_port_q <= {h_addr_q[15:3], 1'b0, first_be4(h_be_q[3:0])};
+                            h_fsm_q       <= H_PCI_WAIT;
                         end
                     end
                 end

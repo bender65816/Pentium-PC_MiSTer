@@ -242,14 +242,15 @@ module et6000_mdram_ctrl
             spr_tog_vga_meta1_q <= 1'b0;
             spr_tog_vga_meta2_q <= 1'b0;
             spr_tog_vga_seen_q  <= 1'b0;
-            spr_line_vga_q      <= 128'd0;
         end else begin
             spr_tog_vga_meta1_q <= spr_tog_vram_q;
             spr_tog_vga_meta2_q <= spr_tog_vga_meta1_q;
             if (spr_tog_vga_meta2_q != spr_tog_vga_seen_q) begin
                 spr_tog_vga_seen_q <= spr_tog_vga_meta2_q;
-                spr_line_vga_q     <= spr_hold_vram_q;
             end
+        end
+        if (!rst_vga && (spr_tog_vga_meta2_q != spr_tog_vga_seen_q)) begin
+            spr_line_vga_q <= spr_hold_vram_q;
         end
     end
 
@@ -582,30 +583,16 @@ module et6000_mdram_ctrl
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
             tag_wr_v_q           <= 1'b0;
-            tag_wr_bank_q        <= 5'd0;
-            tag_wr_data_q        <= 15'd0;
-            tag_wr_clr_mask_q    <= 4'b0000;
 
             wc_wr_ptr_cpu_q      <= 9'd0;
             wc_wr_gray_cpu_q     <= 9'd0;
             wc_cur_v_q           <= 1'b0;
-            wc_cur_wt_q          <= 1'b0;
-            wc_cur_qw_q          <= 20'd0;
-            wc_cur_data_q        <= 64'd0;
-            wc_cur_be_q          <= 8'h00;
             wc_ring_page_v_q     <= 1'b0;
-            wc_ring_page_q       <= 14'd0;
             wc_idle_cnt_q        <= 6'd0;
             wc_touched_bank_q    <= 32'd0;
 
             cpu_rd_st_q          <= CPU_RD_IDLE;
-            rd_is_acl_q          <= 1'b0;
-            rd_bypass_q          <= 1'b0;
-            rd_pend_qw_q         <= 20'd0;
-            rd_pend_bank_q       <= 5'd0;
             rd_req_tog_cpu_q     <= 1'b0;
-            rd_req_bypass_cpu_q  <= 1'b0;
-            rd_req_qw_cpu_q      <= 20'd0;
 
             fill_pend_q          <= 1'b0;
             fill_killed_q        <= 1'b0;
@@ -613,24 +600,17 @@ module et6000_mdram_ctrl
             fill_sub_q           <= 2'd0;
 
             pf_req_tog_cpu_q     <= 1'b0;
-            pf_req_sub_cpu_q     <= 16'd0;
             pf_pend_q            <= 1'b0;
             pf_killed_q          <= 1'b0;
             pf_bank_q            <= 5'd0;
             pf_sub_q             <= 2'd0;
 
             pf_eval_v_q          <= 1'b0;
-            pf_eval_sub_addr_q   <= 16'd0;
-            pf_eval_bank_q       <= 5'd0;
-            pf_eval_src_bank_q   <= 5'd0;
-            pf_eval_allow_same_q <= 1'b0;
-            pf_eval_can_step2_q  <= 1'b0;
 
             host_hit_rvalid_q    <= 1'b0;
             acl_hit_rvalid_q     <= 1'b0;
             host_miss_rvalid_q   <= 1'b0;
             acl_miss_rvalid_q    <= 1'b0;
-            miss_rdata_cpu_q     <= 64'd0;
 
             for (int b = 0; b < 32; b = b + 1) begin
                 sub_v_cpu_q[b] <= 4'b0000;
@@ -889,11 +869,7 @@ module et6000_mdram_ctrl
             wc_rd_gray_vram_q  <= 9'd0;
             wc_mem_rd_pend_q   <= 1'b0;
             wc_head_v_q        <= 1'b0;
-            wc_head_chain_ok_q <= 1'b0;
-            wc_head_data_q     <= 80'd0;
             wc_skid_v_q        <= 1'b0;
-            wc_skid_chain_ok_q <= 1'b0;
-            wc_skid_data_q     <= 80'd0;
         end else begin
             wc_mem_rd_pend_q <= wc_issue_m10k_rd;
 
@@ -1535,11 +1511,6 @@ module et6000_mdram_ctrl
             ref_pend_q           <= 4'd0;
 
             scan_pend_v_q         <= 1'b0;
-            scan_pend_spr_q       <= 1'b0;
-            scan_pend_qw_q        <= 19'd0;
-            scan_pend_rem_q       <= 3'd0;
-            scan_pend_end_odd_q   <= 1'b0;
-            scan_pend_len1_q      <= 1'b0;
             scan_wr_ptr_vram_q    <= 9'd0;
             scan_wr_gray_vram_q   <= 9'd0;
             scan_alloc_ptr_vram_q <= 9'd0;
@@ -1547,44 +1518,22 @@ module et6000_mdram_ctrl
             scan_used_urg_q       <= 1'b1;
             scan_drop_inflight_q  <= 1'b0;
 
-            spr_hold_vram_q      <= 128'd0;
             spr_tog_vram_q       <= 1'b0;
 
             rd_req_seen_vram_q   <= 1'b0;
             pf_req_seen_vram_q   <= 1'b0;
             rd_crit_tog_vram_q   <= 1'b0;
-            rd_crit_data_vram_q  <= 64'd0;
             rd_done_tog_vram_q   <= 1'b0;
             pf_done_tog_vram_q   <= 1'b0;
 
             rd_job_dst_q         <= RD_DST_NONE;
-            rd_job_is_pf_q       <= 1'b0;
-            rd_job_bypass_q      <= 1'b0;
-            rd_cur_pair_q        <= 19'd0;
-            rd_next_pair_q       <= 19'd0;
-            rd_bl8_rem_q         <= 3'd0;
-            rd_first_bl8_q       <= 1'b0;
-            rd_start_odd_q       <= 1'b0;
-            rd_end_odd_q         <= 1'b0;
-            rd_single_len1_q     <= 1'b0;
-            rd_crit_qw_odd_q     <= 1'b0;
-            rd_mdram_bank_q      <= 5'd0;
-            rd_mdram_sub_q       <= 2'd0;
-            rd_gap_cnt_q         <= 3'd0;
             rd_inflight_tag_v_q  <= 1'b0;
-            rd_inflight_tag_q    <= '0;
-            rd_asm48_q           <= 48'd0;
             for (int p = 0; p < RD_PIPE_LEN; p = p + 1) begin
                 rd_pipe_q[p] <= '0;
             end
 
-            wc_page_hi_q         <= 14'd0;
-            wc_cur_vram_qw_q     <= 20'd0;
-            wc_cur_vram_data_q   <= 64'd0;
-            wc_cur_vram_be_q     <= 8'h00;
             wc_hw_mask_q         <= 4'b0000;
             wc_wt_pend_q         <= 1'b0;
-            wc_wt_idx_q          <= 10'd0;
             wc_done_ptr_vram_q   <= 9'd0;
             wc_done_gray_vram_q  <= 9'd0;
         end else begin

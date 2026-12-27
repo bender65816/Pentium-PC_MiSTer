@@ -90,14 +90,16 @@ module et6000_top
     import et6000_00_pkg::*;
 
     // -------------------------------------------------------------------------
-    // Unified 64 x 32 (256-Byte) PCI Config & BAR1 I/O M10K Register File
+    // Unified 128 x 32 (512-Byte) M10K Register File:
+    //   0x00..0x3F : 256-Byte PCI Config & BAR1 I/O Space
+    //   0x40..0x7F : 256-Byte MMU & ACL MMIO Register Readback Shadow
     // -------------------------------------------------------------------------
-    (* ramstyle = "M10K" *) logic [31:0] pci_cfg_ram [0:63];
+    (* ramstyle = "M10K" *) logic [31:0] pci_cfg_ram [0:127];
     logic        cfg_init_done_q;
     logic [1:0]  cfg_pend_st_q;
-    logic [5:0]  cfg_init_idx_q;
+    logic [6:0]  cfg_init_idx_q;
     logic        cfg_wr_en;
-    logic [5:0]  cfg_wr_addr, cfg_rd_addr_comb, cfg_m10k_raddr;
+    logic [6:0]  cfg_wr_addr, cfg_rd_addr_comb, cfg_m10k_raddr;
     logic [31:0] cfg_wr_data, cfg_ram_raw_q, cfg_rd_q;
 
     // Unified Registered PCI/ISA Target Transaction State Machine
@@ -134,7 +136,8 @@ module et6000_top
     logic [31:0] bus_rdata_q;
     logic        fast_3da_clr_q;
 
-    assign cfg_m10k_raddr = (bus_st_q == BUS_IDLE) ? cfg_rd_addr_comb : bus_addr_q[7:2];
+    assign cfg_m10k_raddr = (bus_st_q == BUS_IDLE) ? cfg_rd_addr_comb
+                                                   : {(bus_tgt_q == TGT_ACL_REG), bus_addr_q[7:2]};
 
     always_ff @(posedge clk_cpu) begin
         if (cfg_wr_en) pci_cfg_ram[cfg_wr_addr] <= cfg_wr_data;
@@ -489,14 +492,35 @@ module et6000_top
     end
 
     // -------------------------------------------------------------------------
-    // Unified PCI Config & BAR1 Register M10K + Registered Target Sequencer
+    // Unified PCI Config, BAR1 & ACL MMIO Register M10K + Target Sequencer
     // -------------------------------------------------------------------------
     wire         cfgram_we      = bus_we_q;
     wire [5:0]   cfgram_dw      = bus_addr_q[7:2];
     wire [31:0]  cfgram_wdata   = bus_wdata_q;
     wire [3:0]   cfgram_be      = bus_be_q;
+    wire         in_acl_reg_hit = any_pci_hit ? (bar0_acl_mmio_hit || (pci_leg_mmu_hit && leg_mmu_is_acl))
+                                              : (isa_leg_mmu_hit && leg_mmu_is_acl);
 
-    assign cfg_rd_addr_comb     = any_pci_hit ? pci_m2t.addr[7:2] : isa_req.addr[7:2];
+    assign cfg_rd_addr_comb     = {in_acl_reg_hit, (any_pci_hit ? pci_m2t.addr[7:2] : isa_req.addr[7:2])};
+
+    function automatic logic [31:0] acl_reg_wmask(input logic [5:0] dw);
+        case (dw)
+            6'h00, 6'h01, 6'h02,
+            6'h20, 6'h21, 6'h28: return 32'h003F_FFFF;
+            6'h04:               return 32'h7000_0000;
+            6'h0C:               return 32'h00FF_0000;
+            6'h0D:               return 32'hFF00_0000;
+            6'h0E, 6'h22, 6'h25,
+            6'h26, 6'h2B, 6'h2D: return 32'h0FFF_0FFF;
+            6'h23:               return 32'hFF30_0FFF;
+            6'h24:               return 32'hFF7F_FF7F;
+            6'h27:               return 32'hFFFF_0FFF;
+            6'h29:               return 32'h01FF_FFFF;
+            6'h2A:               return 32'hFFFF_7FFF;
+            6'h2C:               return 32'hFFFF_0000;
+            default:             return 32'h0000_0000;
+        endcase
+    endfunction
 
     logic [31:0] cfg_merged_wv, cfg_masked_wv;
     logic        cfg_reg_writable;
@@ -536,26 +560,32 @@ module et6000_top
         endcase
 
         cfg_wr_en   = 1'b0;
-        cfg_wr_addr = cfgram_dw;
-        cfg_wr_data = cfg_masked_wv;
+        cfg_wr_addr = {(bus_tgt_q == TGT_ACL_REG), cfgram_dw};
+        cfg_wr_data = (bus_tgt_q == TGT_ACL_REG) ? (cfg_merged_wv & acl_reg_wmask(cfgram_dw))
+                                                 : cfg_masked_wv;
         if (!cfg_init_done_q) begin
             cfg_wr_en   = 1'b1;
             cfg_wr_addr = cfg_init_idx_q;
             case (cfg_init_idx_q)
-                6'h00:   cfg_wr_data = {PCI_DID_ET6000, PCI_VID_TSENG};
-                6'h01:   cfg_wr_data = 32'h0400_0000;
-                6'h02:   cfg_wr_data = 32'h0300_0010; // Class 0x030000, Rev 0x10
-                6'h04:   cfg_wr_data = 32'h0000_0008; // BAR0 prefetchable
-                6'h05:   cfg_wr_data = 32'h0000_0001; // BAR1 I/O
-                6'h0B:   cfg_wr_data = {PCI_DID_ET6000, PCI_VID_TSENG};
-                6'h0F:   cfg_wr_data = 32'h0000_0100; // INTA#
-                6'h11:   cfg_wr_data = 32'h0700_0515; // 0x44=0x15, 0x45=0x05 (4MB MDRAM), 0x47=0x07
-                6'h16:   cfg_wr_data = 32'h0000_0400; // 0x58=0x00, 0x59=0x04
+                7'h00:   cfg_wr_data = {PCI_DID_ET6000, PCI_VID_TSENG};
+                7'h01:   cfg_wr_data = 32'h0400_0000;
+                7'h02:   cfg_wr_data = 32'h0300_0010; // Class 0x030000, Rev 0x10
+                7'h04:   cfg_wr_data = 32'h0000_0008; // BAR0 prefetchable
+                7'h05:   cfg_wr_data = 32'h0000_0001; // BAR1 I/O
+                7'h0B:   cfg_wr_data = {PCI_DID_ET6000, PCI_VID_TSENG};
+                7'h0F:   cfg_wr_data = 32'h0000_0100; // INTA#
+                7'h11:   cfg_wr_data = 32'h0700_0515; // 0x44=0x15, 0x45=0x05 (4MB MDRAM), 0x47=0x07
+                7'h16:   cfg_wr_data = 32'h0000_0400; // 0x58=0x00, 0x59=0x04
+                7'h64:   cfg_wr_data = 32'h0077_0077; // ACL 0x90..0x93 PAT_WRAP/SRC_WRAP reset
+                7'h67:   cfg_wr_data = 32'hCCAA_0033; // ACL 0x9C..0x9F MIX_CTRL/BG_ROP/FG_ROP reset
                 default: cfg_wr_data = 32'd0;
             endcase
-        end else if ((bus_st_q == BUS_EXEC) && (bus_tgt_q == TGT_CFGRAM) &&
-                     (cfg_pend_st_q == 2'd2) && cfgram_we && cfg_reg_writable) begin
-            cfg_wr_en = 1'b1;
+        end else if ((bus_st_q == BUS_EXEC) && (cfg_pend_st_q == 2'd2) && cfgram_we) begin
+            if (bus_tgt_q == TGT_CFGRAM) begin
+                cfg_wr_en = cfg_reg_writable;
+            end else if (bus_tgt_q == TGT_ACL_REG) begin
+                cfg_wr_en = acl_reg_ready;
+            end
         end
     end
 
@@ -565,7 +595,7 @@ module et6000_top
 
         if (rst) begin
             cfg_init_done_q   <= 1'b0;
-            cfg_init_idx_q    <= 6'd0;
+            cfg_init_idx_q    <= 7'd0;
             cfg_pend_st_q     <= 2'd0;
 
             bus_st_q          <= BUS_IDLE;
@@ -573,10 +603,6 @@ module et6000_top
             bus_vm_kind_q     <= VMK_VGA_WIN;
             bus_is_isa_q      <= 1'b0;
             bus_we_q          <= 1'b0;
-            bus_addr_q        <= 24'd0;
-            bus_wdata_q       <= 32'd0;
-            bus_be_q          <= 4'h0;
-            bus_rdata_q       <= 32'd0;
             bs_is_clkdac_q    <= 1'b0;
 
             pci_io_en_q       <= 1'b0;
@@ -597,8 +623,8 @@ module et6000_top
             spr_x_q           <= 12'd0;
             spr_y_q           <= 12'd0;
         end else if (!cfg_init_done_q) begin
-            if (cfg_init_idx_q == 6'd63) cfg_init_done_q <= 1'b1;
-            else cfg_init_idx_q <= cfg_init_idx_q + 6'd1;
+            if (cfg_init_idx_q == 7'd127) cfg_init_done_q <= 1'b1;
+            else cfg_init_idx_q <= cfg_init_idx_q + 7'd1;
         end else begin
             case (bus_st_q)
                 BUS_IDLE: begin
@@ -630,8 +656,9 @@ module et6000_top
                             bus_st_q       <= BUS_EXEC;
                         end else if (take_isa ? (isa_leg_mmu_hit && leg_mmu_is_acl)
                                               : (bar0_acl_mmio_hit || (pci_leg_mmu_hit && leg_mmu_is_acl))) begin
-                            bus_tgt_q <= TGT_ACL_REG;
-                            bus_st_q  <= BUS_EXEC;
+                            bus_tgt_q     <= TGT_ACL_REG;
+                            cfg_pend_st_q <= 2'd1;
+                            bus_st_q      <= BUS_EXEC;
                         end else if (take_isa ? (isa_leg_mmu_hit && leg_mmu_is_strm)
                                               : (bar0_mmu2_strm_hit || (pci_leg_mmu_hit && leg_mmu_is_strm))) begin
                             bus_tgt_q <= TGT_ACL_STRM;
@@ -712,9 +739,14 @@ module et6000_top
                             end
                         end
                         TGT_ACL_REG: begin
-                            if (acl_reg_ready) begin
-                                bus_rdata_q <= acl_reg_rdata;
-                                bus_st_q    <= BUS_RESP;
+                            if (cfg_pend_st_q == 2'd1) begin
+                                cfg_pend_st_q <= 2'd2;
+                            end else if (acl_reg_ready) begin
+                                cfg_pend_st_q <= 2'd0;
+                                bus_rdata_q   <= (cfgram_dw == 6'h0C) ? {cfg_rd_q[31:16], acl_reg_rdata[15:0]} :
+                                                 (cfgram_dw == 6'h0D) ? {cfg_rd_q[31:24], acl_reg_rdata[23:0]} :
+                                                                        cfg_rd_q;
+                                bus_st_q      <= BUS_RESP;
                             end
                         end
                         TGT_ACL_STRM: begin
@@ -744,7 +776,7 @@ module et6000_top
     // -------------------------------------------------------------------------
     // Registered Routing to ACL Registers, ACL Host-Stream FIFO, and VGA vmem
     // -------------------------------------------------------------------------
-    assign acl_reg_valid   = (bus_st_q == BUS_EXEC) && (bus_tgt_q == TGT_ACL_REG);
+    assign acl_reg_valid   = (bus_st_q == BUS_EXEC) && (bus_tgt_q == TGT_ACL_REG) && (cfg_pend_st_q == 2'd2);
     assign acl_reg_we      = bus_we_q;
     assign acl_reg_addr    = bus_addr_q[7:0];
     assign acl_reg_wdata   = bus_wdata_q;

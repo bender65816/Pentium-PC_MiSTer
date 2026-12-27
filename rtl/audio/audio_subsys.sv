@@ -240,12 +240,14 @@ module audio_subsys
     logic [9:0]  e22_cnt_q;
     logic        e22_tog_q;
     always_ff @(posedge clk_cpu) begin
-        emu_b0_r_q  <= emu_base0;
-        emu_b0_p2_q <= emu_base0 + 16'd2;
-        emu_b1_r_q  <= emu_base1;
-        emu_b1_p2_q <= emu_base1 + 16'd2;
-        emu_b2_r_q  <= emu_base2;
-        emu_b2_p2_q <= emu_base2 + 16'd2;
+        if (ENABLE_AWE32) begin
+            emu_b0_r_q  <= emu_base0;
+            emu_b0_p2_q <= emu_base0 + 16'd2;
+            emu_b1_r_q  <= emu_base1;
+            emu_b1_p2_q <= emu_base1 + 16'd2;
+            emu_b2_r_q  <= emu_base2;
+            emu_b2_p2_q <= emu_base2 + 16'd2;
+        end
         if (dev_rst_cpu) begin
             e22_cnt_q <= 10'd0;
             e22_tog_q <= 1'b0;
@@ -258,8 +260,9 @@ module audio_subsys
     // Non-AWE32 ~39 kHz bit-12 sample-tick responder on port 0x0E22 (emu_base2+2) when
     // EMU8000 mode is disabled so bounded-less WC-tick teardown loops exit cleanly in <30 us
     // while leaving 0x0E20..0x0E23 unmapped during PnP BIOS port-conflict probes.
+    wire [15:0] e22_stub_port = ENABLE_AWE32 ? emu_b2_p2_q : 16'h0E22;
     wire e22_stub_rd = !isa_req.aen && isa_req.ior && !pnp_claim &&
-                       !en_emu_cpu && (isa_req.addr[15:0] == emu_b2_p2_q);
+                       !en_emu_cpu && (isa_req.addr[15:0] == e22_stub_port);
 
     // ------------------------------------------------------------------------
     // ISA Address Decode (clk_cpu domain) -> Target Selection
@@ -305,17 +308,17 @@ module audio_subsys
                     end
                     default: ;
                 endcase
-            end else if (ldn2_active && (a == emu_b0_r_q)) begin
+            end else if (ENABLE_AWE32 && ldn2_active && (a == emu_b0_r_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd0; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_b0_p2_q)) begin
+            end else if (ENABLE_AWE32 && ldn2_active && (a == emu_b0_p2_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd1; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_b1_r_q)) begin
+            end else if (ENABLE_AWE32 && ldn2_active && (a == emu_b1_r_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd2; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_b1_p2_q)) begin
+            end else if (ENABLE_AWE32 && ldn2_active && (a == emu_b1_p2_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd3; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_b2_r_q)) begin
+            end else if (ENABLE_AWE32 && ldn2_active && (a == emu_b2_r_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd4; dec_16port = 1'b1;
-            end else if (ldn2_active && (a == emu_b2_p2_q)) begin
+            end else if (ENABLE_AWE32 && ldn2_active && (a == emu_b2_p2_q)) begin
                 dec_tgt = TGT_EMU; dec_sub = 5'd5; dec_16port = 1'b1;
             end else if (en_gus_cpu && (a[15:4] == 12'h024)) begin
                 dec_tgt = TGT_GF1; dec_sub = {1'b0, a[3:0]};

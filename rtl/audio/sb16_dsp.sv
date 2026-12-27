@@ -198,22 +198,6 @@ module sb16_dsp #(
         endcase
     endfunction
 
-    generate
-        if (!USE_MLAB) begin : gen_copy_m10k
-            (* romstyle = "M10K" *) logic [7:0] copy_rom [0:63];
-            initial begin
-                for (int i = 0; i < 64; i = i + 1) copy_rom[i] = copy_rom_fn(i[5:0]);
-            end
-            always_ff @(posedge clk_aud) begin
-                copy_rom_q <= copy_rom[copy_idx_next];
-            end
-        end else begin : gen_copy_lut
-            always_ff @(posedge clk_aud) begin
-                copy_rom_q <= copy_rom_fn(copy_idx_next);
-            end
-        end
-    endgenerate
-
     wire [2:0]  dfifo_rd_next   = dfifo_clr_c ? 3'd0 : (dfifo_rd_q + {1'b0, dfifo_pop_n_c});
     wire [1:0]  dfifo_even_ridx = dfifo_rd_next[0] ? (dfifo_rd_next[2:1] + 2'd1) : dfifo_rd_next[2:1];
     wire [1:0]  dfifo_odd_ridx  = dfifo_rd_next[2:1];
@@ -230,9 +214,18 @@ module sb16_dsp #(
 
     generate
         if (!USE_MLAB) begin : gen_sb_m10k
+            (* romstyle = "M10K" *) logic [7:0]  copy_rom     [0:63];
             (* ramstyle = "M10K" *) logic [15:0] dfifo_even   [0:3];
             (* ramstyle = "M10K" *) logic [15:0] dfifo_odd    [0:3];
             (* ramstyle = "M10K" *) logic [7:0]  mix_misc_ram [0:31];
+
+            initial begin
+                for (int i = 0; i < 64; i = i + 1) copy_rom[i] = copy_rom_fn(i[5:0]);
+            end
+
+            always_ff @(posedge clk_aud) begin
+                copy_rom_q <= copy_rom[copy_idx_next];
+            end
 
             always_ff @(posedge clk_aud) begin
                 if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
@@ -256,15 +249,21 @@ module sb16_dsp #(
                 mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
             end
         end else begin : gen_sb_mlab
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even   [0:3];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd    [0:3];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [7:0]  mix_misc_ram [0:31];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even [0:3];
+            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd  [0:3];
+            // Pack 32B mixer/ASP scratch (0..31) + 64B 0xE3 copyright ROM (64..127) in 1 TDP M10K
+            (* ramstyle = "M10K, no_rw_check" *) logic [7:0]  sb_aux_ram [0:127];
 
-            logic        ev_wp_q, od_wp_q, misc_wp_q;
+            initial begin
+                for (int i = 0; i < 64; i = i + 1) begin
+                    sb_aux_ram[i]      = 8'h00;
+                    sb_aux_ram[64 + i] = copy_rom_fn(i[5:0]);
+                end
+            end
+
+            logic        ev_wp_q, od_wp_q;
             logic [1:0]  ev_wa_q, od_wa_q;
             logic [15:0] ev_wd_q, od_wd_q;
-            logic [4:0]  misc_wa_q;
-            logic [7:0]  misc_wd_q;
 
             wire df_ev_we_c = dfifo_we && !dfifo_wr_q[0];
             wire df_od_we_c = dfifo_we &&  dfifo_wr_q[0];
@@ -292,9 +291,17 @@ module sb16_dsp #(
                 end
             end
 
+            wire [6:0] aux_a_addr = misc_we_c ? {2'b00, misc_waddr_c} : {2'b00, misc_raddr_c};
+
             assign dfifo_byp0_q     = 1'b0;
             assign dfifo_byp1_q     = 1'b0;
             assign dfifo_byp_data_q = 16'd0;
+
+            always_ff @(posedge clk_aud) begin
+                if (misc_we_c) sb_aux_ram[aux_a_addr] <= misc_wdata_c;
+                mix_misc_rd_q <= sb_aux_ram[aux_a_addr];
+                copy_rom_q    <= sb_aux_ram[{1'b1, copy_idx_next}];
+            end
 
             always_ff @(posedge clk_aud) begin
                 if (ev_wp_q) dfifo_even[ev_wa_q] <= ev_wd_q;
@@ -307,12 +314,6 @@ module sb16_dsp #(
                 dfifo_odd_q  <= (df_od_we_c && (dfifo_wr_q[2:1] == dfifo_odd_ridx))  ? dfifo_wval_c :
                                 (od_wp_q    && (od_wa_q         == dfifo_odd_ridx))  ? od_wd_q      :
                                                                                        dfifo_odd[dfifo_odd_ridx];
-
-                if (misc_wp_q) mix_misc_ram[misc_wa_q] <= misc_wd_q;
-                if (misc_we_c) begin misc_wa_q <= misc_waddr_c; misc_wd_q <= misc_wdata_c; end
-                mix_misc_rd_q <= (misc_we_c && (misc_waddr_c == misc_raddr_c)) ? misc_wdata_c :
-                                 (misc_wp_q && (misc_wa_q    == misc_raddr_c)) ? misc_wd_q    :
-                                                                                 mix_misc_ram[misc_raddr_c];
             end
 
             always_ff @(posedge clk_aud) begin
@@ -323,8 +324,6 @@ module sb16_dsp #(
                     ev_wp_q <= df_ev_we_c;
                     od_wp_q <= df_od_we_c;
                 end
-                if (rst_aud) misc_wp_q <= 1'b0;
-                else         misc_wp_q <= misc_we_c;
             end
         end
     endgenerate
@@ -593,10 +592,7 @@ module sb16_dsp #(
             misc_rst_sweep_q <= 1'b1;
             misc_rst_idx_q   <= 5'd0;
             asp_rd_pend_q    <= 1'b0;
-            asp_rd_idx_q     <= 3'd0;
             asp_wr_pend_q    <= 1'b0;
-            asp_wr_idx_q     <= 3'd0;
-            asp_wr_val_q     <= 8'h00;
 
             e1_pend_q        <= 1'b0;
             dsp_rst_pin_q    <= 1'b0;
@@ -606,7 +602,6 @@ module sb16_dsp #(
             e2_cnt_q         <= 2'd0;
             e2_dma_pend_q    <= 1'b0;
 
-            cur_cmd_q        <= 8'h00;
             arg_need_q       <= 3'd0;
             arg_idx_q        <= 3'd0;
 
@@ -631,7 +626,6 @@ module sb16_dsp #(
             irq_rearm_cnt_q  <= 4'd0;
 
             fold_hi_q        <= 1'b0;
-            fold_lo_q        <= 8'h00;
             dfifo_wr_q       <= 3'd0;
             dfifo_rd_q       <= 3'd0;
             dfifo_cnt_q      <= 4'd0;
@@ -639,7 +633,6 @@ module sb16_dsp #(
             adpcm_wait_ref_q <= 1'b0;
             adpcm_ref_q      <= 8'h80;
             adpcm_step_q     <= 3'd0;
-            adpcm_byte_q     <= 8'h00;
             adpcm_sub_q      <= 2'd0;
 
             pcm_l_q          <= 16'sd0;

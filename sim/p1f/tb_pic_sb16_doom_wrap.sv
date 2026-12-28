@@ -142,6 +142,7 @@ module tb_pic_sb16_doom_wrap
         .cfg_cpu_freq  (3'd0),
         .cfg_id_440fx  (1'b0),
         .cfg_ram_sz    (3'd3),
+        .cfg_sharefs_en(1'b1),
         .hps_rtc       (65'd0),
         .bios_ioctl    (ROM_IOCTL_IDLE),
         .bios_wait     (bios_wait_unused),

@@ -20,6 +20,7 @@ module chipset_430tx_piix4
     input  logic [2:0]       cfg_cpu_freq,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,   // 0=256MB, 1=128MB, 2=64MB, 3=32MB, 4=16MB
+    input  logic             cfg_sharefs_en,
     input  logic [64:0]      hps_rtc,
     input  rom_ioctl_t       bios_ioctl,   // boot0.rom (index 8'h00) 256 KB BIOS download
     output logic             bios_wait,
@@ -451,8 +452,6 @@ module chipset_430tx_piix4
     logic [63:0] h_rdata_q;
     logic        h_dw_hi_q;
     logic        h_split_2nd_q;
-    logic [3:0]  cur_dw_be_q;
-    logic [31:0] cur_dw_wdata_q;
 
     typedef enum logic [2:0] {
         TGT_DRAM  = 3'd0,
@@ -553,7 +552,11 @@ module chipset_430tx_piix4
                 dec_mem_tgt = TGT_VGA;
             end
         end else if (h_addr_q[31:18] == 14'h0003) begin
-            if (h_we_q ? pam_nib[1] : pam_nib[0]) begin
+            if (cfg_sharefs_en && (h_addr_q[17:13] == 5'b00111)) begin
+                // Uncacheable 8 KB HPS shared-folder mailbox (0x000CE000..0x000CFFFF -> DDR3 0x300CE000)
+                dec_mem_tgt = TGT_DRAM;
+                dec_ken_n   = 1'b1;
+            end else if (h_we_q ? pam_nib[1] : pam_nib[0]) begin
                 dec_mem_tgt = TGT_DRAM;
                 dec_ken_n   = ~pam_nib[2];
             end else if (h_addr_q[17:16] == 2'b11) begin
@@ -665,8 +668,8 @@ module chipset_430tx_piix4
     logic [31:0] cur_dw_addr;
     logic [15:0] cur_io_port;
     assign pci_mem_qw   = (!h_is_io_q && h_burst4_q) ? (h_addr_q[4:3] ^ h_beat_q) : h_addr_q[4:3];
-    assign cur_dw_be    = cur_dw_be_q;
-    assign cur_dw_wdata = cur_dw_wdata_q;
+    assign cur_dw_be    = h_dw_hi_q ? h_be_q[7:4]       : h_be_q[3:0];
+    assign cur_dw_wdata = h_dw_hi_q ? h_wdata_q[63:32]  : h_wdata_q[31:0];
     assign cur_dw_addr  = {h_addr_q[31:5], pci_mem_qw, h_dw_hi_q, 2'b00};
     assign cur_io_port  = cur_io_port_q;
 
@@ -674,8 +677,8 @@ module chipset_430tx_piix4
         int_io_valid  = (h_fsm_q == H_IO_INT);
         int_io_we     = h_we_q;
         int_io_addr   = cur_io_port_q;
-        int_io_be     = cur_dw_be_q;
-        int_io_wdata  = cur_dw_wdata_q;
+        int_io_be     = cur_dw_be;
+        int_io_wdata  = cur_dw_wdata;
         int_io_byte_w = cur_io_byte_w_q;
     end
 
@@ -1062,10 +1065,17 @@ module chipset_430tx_piix4
             h_split_2nd_q        <= 1'b0;
             bus_rd_src_q         <= 2'd3;
             bus_rd_from_io_int_q <= 1'b0;
-            isa_req_q            <= ISA_REQ_IDLE;
+            isa_req_q.ior        <= 1'b0;
+            isa_req_q.iow        <= 1'b0;
+            isa_req_q.memr       <= 1'b0;
+            isa_req_q.memw       <= 1'b0;
+            isa_req_q.aen        <= 1'b0;
+            isa_req_q.dack       <= 8'h00;
+            isa_req_q.tc         <= 1'b0;
             isa_own_host_q       <= 1'b0;
             isa_own_dma_q        <= 1'b0;
-            pci_m2t_q            <= PCI_M2T_IDLE;
+            pci_m2t_q.valid      <= 1'b0;
+            pci_m2t_q.burst_cont <= 1'b0;
             pci_m2t_active_q     <= 1'b0;
             io_pic_hit_q         <= 1'b0;
             io_dma_hit_q         <= 1'b0;
@@ -1177,45 +1187,55 @@ module chipset_430tx_piix4
             // Registered PCI target request output (cuts u_chipset -> u_matrox/u_rtl8029 launch cones)
             if (pci_m2t_active_q) begin
                 if (pci_ce && ((pci_t2m.devsel && pci_t2m.ready) || (!pci_t2m.devsel && (pci_to_q >= 2'd2)))) begin
-                    pci_m2t_q        <= PCI_M2T_IDLE;
+                    pci_m2t_q.valid  <= 1'b0;
                     pci_m2t_active_q <= 1'b0;
                 end
             end else if ((h_fsm_q == H_PCI_WAIT) && (!DOS_ULTIMATE || !vf_wr_valid_q)) begin
-                pci_m2t_q        <= PCI_M2T_IDLE;
                 pci_m2t_q.valid  <= 1'b1;
                 pci_m2t_q.space  <= h_pci_space_q;
                 pci_m2t_q.we     <= h_we_q;
                 pci_m2t_q.bdf    <= cfg_addr_q[23:8];
                 pci_m2t_q.addr   <= (h_pci_space_q == PCI_CFG) ? {24'd0, cfg_addr_q[7:2], 2'b00} : cur_dw_addr;
-                pci_m2t_q.wdata  <= cur_dw_wdata_q;
-                pci_m2t_q.be     <= cur_dw_be_q;
+                pci_m2t_q.wdata  <= cur_dw_wdata;
+                pci_m2t_q.be     <= cur_dw_be;
                 pci_m2t_active_q <= 1'b1;
             end
 
             // Registered ISA bus arbiter & request output (cuts cross-chip u_chipset/u_dma8237 -> ISA cones)
             if (isa_own_dma_q) begin
                 if (pci_ce && isa_rsp.iochrdy) begin
-                    isa_req_q     <= ISA_REQ_IDLE;
-                    isa_own_dma_q <= 1'b0;
+                    isa_req_q.ior  <= 1'b0;
+                    isa_req_q.iow  <= 1'b0;
+                    isa_req_q.memr <= 1'b0;
+                    isa_req_q.memw <= 1'b0;
+                    isa_req_q.aen  <= 1'b0;
+                    isa_req_q.dack <= 8'h00;
+                    isa_req_q.tc   <= 1'b0;
+                    isa_own_dma_q  <= 1'b0;
                 end
             end else if (isa_own_host_q) begin
                 if (pci_ce && isa_rsp.iochrdy) begin
-                    isa_req_q      <= ISA_REQ_IDLE;
+                    isa_req_q.ior  <= 1'b0;
+                    isa_req_q.iow  <= 1'b0;
+                    isa_req_q.memr <= 1'b0;
+                    isa_req_q.memw <= 1'b0;
                     isa_own_host_q <= 1'b0;
                 end
             end else if (pci_ce && dma8237_bus_active) begin
                 isa_req_q     <= dma8237_isa_req;
                 isa_own_dma_q <= 1'b1;
             end else if (pci_ce && (h_fsm_q == H_ISA_WAIT) && (!DOS_ULTIMATE || !vf_wr_valid_q)) begin
-                isa_req_q        <= ISA_REQ_IDLE;
-                isa_req_q.ior    <=  h_is_io_q && !h_we_q;
-                isa_req_q.iow    <=  h_is_io_q &&  h_we_q;
-                isa_req_q.memr   <= !h_is_io_q && !h_we_q;
-                isa_req_q.memw   <= !h_is_io_q &&  h_we_q;
-                isa_req_q.addr   <= h_is_io_q ? {8'h00, cur_io_port_q} : {h_addr_q[23:3], h_dw_hi_q, cur_io_port_q[1:0]};
-                isa_req_q.wdata  <= cur_dw_wdata_q;
-                isa_req_q.be     <= cur_dw_be_q;
-                isa_own_host_q   <= 1'b1;
+                isa_req_q.ior   <=  h_is_io_q && !h_we_q;
+                isa_req_q.iow   <=  h_is_io_q &&  h_we_q;
+                isa_req_q.memr  <= !h_is_io_q && !h_we_q;
+                isa_req_q.memw  <= !h_is_io_q &&  h_we_q;
+                isa_req_q.aen   <= 1'b0;
+                isa_req_q.dack  <= 8'h00;
+                isa_req_q.tc    <= 1'b0;
+                isa_req_q.addr  <= h_is_io_q ? {8'h00, cur_io_port_q} : {h_addr_q[23:3], h_dw_hi_q, cur_io_port_q[1:0]};
+                isa_req_q.wdata <= cur_dw_wdata;
+                isa_req_q.be    <= cur_dw_be;
+                isa_own_host_q  <= 1'b1;
             end
 
             if (hrd_wr_lo) h_rdata_q[31:0]  <= hrd_wr_val;
@@ -1249,8 +1269,6 @@ module chipset_430tx_piix4
                         pci_to_q          <= 2'd0;
                         h_dw_hi_q         <= dw_hi;
                         h_split_2nd_q     <= lo_act && hi_act;
-                        cur_dw_be_q       <= dw_be;
-                        cur_dw_wdata_q    <= dw_wd;
                         cur_io_port_q     <= port;
                         cur_io_byte_w_q   <= first_wbyte(dw_be, dw_wd);
 
@@ -1502,8 +1520,6 @@ module chipset_430tx_piix4
                         h_split_2nd_q   <= 1'b0;
                         h_dw_hi_q       <= 1'b1;
                         pci_to_q        <= 2'd0;
-                        cur_dw_be_q     <= h_be_q[7:4];
-                        cur_dw_wdata_q  <= h_wdata_q[63:32];
                         cur_io_port_q   <= {h_addr_q[15:3], 1'b1, first_be4(h_be_q[7:4])};
                         cur_io_byte_w_q <= first_wbyte(h_be_q[7:4], h_wdata_q[63:32]);
                         h_fsm_q         <= bus_rd_from_io_int_q ? H_IO_DEC : H_PCI_WAIT;
@@ -1521,7 +1537,6 @@ module chipset_430tx_piix4
                             h_dw_hi_q     <= 1'b0;
                             h_split_2nd_q <= 1'b1;
                             pci_to_q      <= 2'd0;
-                            cur_dw_be_q   <= h_be_q[3:0];
                             cur_io_port_q <= {h_addr_q[15:3], 1'b0, first_be4(h_be_q[3:0])};
                             h_fsm_q       <= H_PCI_WAIT;
                         end

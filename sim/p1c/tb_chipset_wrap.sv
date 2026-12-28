@@ -15,6 +15,7 @@ module tb_chipset_wrap
     input  logic        fdd0_present,
     input  logic        cfg_id_440fx,
     input  logic [2:0]  cfg_ram_sz,
+    input  logic        cfg_sharefs_en,
     input  logic [64:0] hps_rtc,
 
     // bios_ioctl
@@ -262,6 +263,7 @@ module tb_chipset_wrap
         .cfg_cpu_freq  (3'd0),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
+        .cfg_sharefs_en(cfg_sharefs_en),
         .hps_rtc       (hps_rtc),
         .bios_ioctl    (bios_ioctl),
         .bios_wait     (bios_wait),

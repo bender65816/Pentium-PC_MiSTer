@@ -4,10 +4,45 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 
 ---
 
+## 2026-12-28 Beta Release (ET6000 8042 Cursor Fix #1, MISTERFS Shared Folder #2, Win95 Normal Mode & EMM386/JEMM Fixes, 64 KB SeaBIOS)
+
+- **Release Date**: `2026-12-28`
+- **Source Commit**: `aace379757aaca0b4daeccc65a69ab80160d4edd` (`Pentium-PC_ET6000`); `8bf0077b088f23cb37a9e54bbf859f5eb187de19` (`Pentium-PC`, `Pentium-PC_GUS`)
+- **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
+
+### Release Files & Checksums
+
+| File | Video & Audio Configuration | Seed | Size | MD5 | SHA-256 |
+|---|---|---:|---:|---|---|
+| `Pentium-PC_ET6000-bender-beta_20261228.rbf` | **DOS Performance Edition**: Tseng Labs `ET6000` (`4 MB` `108 MHz` SDRAM MDRAM) + Baked-In `64 KB` SeaBIOS (`128 KB`/`256 KB` `boot0.rom` override) + `MISTERFS.EXE` `0xCE000` Shared Folder + `8042` Inter-Byte `OBF` Holdoff + Roland MT-32 (`MidiLink` + `MT32-pi` + OOB `0x330` `MPU-401`) + `RTL8029AS` / ISA `NE2000` + Multi-Track CD-DA + `SB16` + `OPL3` PnP (`CTL0028`/`CTL0001`) | `59` | `4,633,072` B | `1a4ae3b9886b9824ff1294c12c78cab0` | `a9ba6e6d2eaf52622394f3fececea6f97ab8b3b6be5fb7c8c7552177bdc23596` |
+| `Pentium-PC-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `40` | `4,605,304` B | `7090ec121cbb27959c35d170050e24c8` | `24a1b3794d39befa1176abd1e95145906bb7ff588ab73ce9578d38a7bf55a5e3` |
+| `Pentium-PC_GUS-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `60` | `4,581,856` B | `95029b25c0db07c6f8201fd32b9c454a` | `eff938a38d15b64a6253aa7b2a6bfe8e049d76ee2c74197dfc1545b2da67a129` |
+
+### Cyclone V Fit & 4-Corner TimeQuest STA Summary (`80.0 MHz` Default `clk_cpu`)
+
+| Variant | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | Block Mem Bits (`/ 5,662,720`) | DSPs (`/ 112`) | PLLs (`/ 6`) | `clk_cpu` Setup WNS | `pll_hdmi` Setup WNS | Worst Hold WNS | 4-Corner STA |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Pentium-PC_ET6000` (ET6000, Seed 59) | `41,352` (`99%`) | `40,085` | `553` (`100%`, `0` drops) | `4,412,384` (`78%`) | `45` (`40%`) | `5` (`83%`) | `+0.195 ns` *(Slow 100C; `+0.225 ns` Slow -40C)* | `+0.227 ns` *(Slow 100C; `+0.077 ns` Slow -40C; `108.0 MHz` `pll_vram` `+0.428 ns`)* | `+0.092 ns` *(Fast -40C, `pll_vram`)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC` (AWE32, Seed 40) | `40,779` (`97%`) | `38,128` | `539` (`97%`, `0` drops) | `3,865,711` (`68%`) | `51` (`46%`) | `5` (`83%`) | `+0.135 ns` *(Slow 100C; `+0.139 ns` Slow -40C)* | `+0.124 ns` *(Slow 100C; `+0.029 ns` Slow -40C)* | `+0.109 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_GUS` (GUS, Seed 60) | `39,984` (`95%`) | `37,408` | `533` (`96%`, `0` drops) | `3,831,799` (`68%`) | `43` (`38%`) | `5` (`83%`) | `+0.053 ns` *(Slow 100C; `+0.125 ns` Slow -40C)* | `+0.368 ns` *(Slow 100C; `+0.055 ns` Slow -40C)* | `+0.117 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+
+### Highlights & Changelog
+
+- **Issue `#1` — `8042` PS/2 Wire-Rate Inter-Byte `OBF` Holdoff (*Dos Navigator* List Navigation Fix)**:
+  - Added `~0.40–0.60 ms` (`24,000` `pci_ce` ticks) inter-byte `OBF` / `IRQ1` / `IRQ12` holdoff and 2-FF toggle synchronizers in `rtl/isa/kbc_8042.sv`, keeping `out_data_q` stable after port `0x60` reads and across BIOS `0xAD`/`0xAE` port `0x64` strobes so chained `INT 09h` handlers read extended `0xE0` prefix and scan code bytes one at a time without double-stepping.
+- **Issue `#2` — MiSTer `MISTERFS.EXE` Shared Folder Support (`0x000CE000..0x000CFFFF`)**:
+  - Mapped physical `0x000CE000..0x000CFFFF` (`8 KB` UMA window) uncacheably (`KEN# = 1`) to HPS DDR3 `0x300CE000..0x300CFFFF` in `rtl/chipset/chipset_430tx_piix4.sv` with an OSD `Shared Folder: On/Off` toggle (`On` default) in `PentiumPC.sv` so DOS `MISTERFS.EXE` mounts the Linux host shared folder cleanly when paired with `Main_MiSTer` `x86_share` support.
+- **Windows 95 Normal Mode & Demand-Paged `VMM` Stability Fixes**:
+  - Fixed Virtual-8086 8-bit `IN`/`OUT` TSS I/O permission bitmap (`IOBP`) mask widening in `rtl/cpu/p55c_core.sv` (preventing false `#GP(0)` exceptions on port `0x3DA` during Windows 95 GUI startup) and hardened demand-paged V86/protected-mode fault restart handling (`VMM(01)` / `VMM(12)`).
+- **`64 KB` Baked-In SeaBIOS, `128 KB` `boot0.rom` Auto-Mirroring & `EMM386`/`JEMM` `120 MHz` Compatibility**:
+  - Trimmed the baked-in Socket 7 SeaBIOS image (`rtl/chipset/seabios_bios_rom.sv`, `29` M10Ks) to `64 KB` (`0xF0000..0xFFFFF`) so `0xD0000..0xEFFFF` remains completely clear for `EMM386`/`JEMM` upper memory blocks and EMS page frames (resolving *Strike Commander* / `JEMM.OVL` startup up to `120 MHz`), and added automatic `0x20000..0x3FFFF` mirroring in `rtl/chipset/chipset_bios_flash.sv` so both `128 KB` and `256 KB` `boot0.rom` overrides boot seamlessly.
+
+---
+
 ## 2026-12-27 Beta Release (ET6000 Baked-In 256 KB SeaBIOS with Award Override & Roland MT-32 / MidiLink + MT32-pi Support)
 
 - **Release Date**: `2026-12-27`
-- **Source Commit**: `50d984f54c313e5f35971ad31ce4195b2ee1e726` (`Pentium-PC_ET6000`); `e2cfecc1306812acf3477e243166bec5cc9407ae` (`Pentium-PC`, `Pentium-PC_GUS`)
+- **Source Commit**: `50d984f54c313e5f35971ad31ce4195b2ee1e726` (`Pentium-PC_ET6000`); `8bf0077b088f23cb37a9e54bbf859f5eb187de19` (`Pentium-PC`, `Pentium-PC_GUS`)
 - **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
 
 ### Release Files & Checksums
@@ -42,7 +77,7 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 ## 2026-12-26 Beta Release (ET6000 Unified NIC, Red Book CD-DA, Win95/OPL3/SB16 Fixes & Deep IPC/Fmax Uplift)
 
 - **Release Date**: `2026-12-26`
-- **Source Commit**: `424f1bf8402d6f63a3fde00feba10536a1d3feab` (`Pentium-PC_ET6000`); `e2cfecc1306812acf3477e243166bec5cc9407ae` (`Pentium-PC`, `Pentium-PC_GUS`)
+- **Source Commit**: `424f1bf8402d6f63a3fde00feba10536a1d3feab` (`Pentium-PC_ET6000`); `8bf0077b088f23cb37a9e54bbf859f5eb187de19` (`Pentium-PC`, `Pentium-PC_GUS`)
 - **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
 
 ### Release Files & Checksums

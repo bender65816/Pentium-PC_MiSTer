@@ -7,7 +7,8 @@
 //            and Microsoft IntelliMouse PS/2 Extensions Specification.
 
 module kbc_8042 #(
-    parameter bit USE_MLAB = 1'b0
+    parameter bit USE_MLAB    = 1'b0,
+    parameter int OBF_GAP_PCI = 24000
 ) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
@@ -35,6 +36,7 @@ module kbc_8042 #(
     logic       obf_q;
     logic       auxb_q;
     logic [7:0] out_data_q;
+    logic [14:0] obf_hold_q;
     logic       kbc_a20_we_q;
     logic       kbc_rc_pulse_q;
 
@@ -68,9 +70,11 @@ module kbc_8042 #(
     logic [7:0] mouse_last_byte_q;
     logic [2:0] mouse_btns_q;
 
-    // 1-cycle pipelined ps2_key aligned with synchronous M10K Set-2->Set-1 ROM output.
-    logic [10:0] ps2_key_d1_q;
+    // 1-cycle pipelined ps2_key aligned with M10K Set-2->Set-1 ROM; 2-FF CDC on toggle bits.
+    logic [9:0]  ps2_key_d1_q;
+    logic [1:0]  ps2_key_sync_q;
     logic        ps2_key_tog_q;
+    logic [1:0]  ps2_mouse_sync_q;
     logic        ps2_mouse_tog_q;
 
     // Multi-byte staging shift buffers draining 1 byte/clk into M10K FIFOs.
@@ -93,8 +97,8 @@ module kbc_8042 #(
 
     wire kbd_push_ev = (kbd_stg_cnt_q != 2'd0) && !kbd_full;
     wire aux_push_ev = (aux_stg_cnt_q != 3'd0) && !aux_full;
-    wire obf_pop_kbd = !obf_q && !data_rd_ev && !kbd_empty;
-    wire obf_pop_aux = !obf_q && !data_rd_ev &&  kbd_empty && !aux_empty;
+    wire obf_pop_kbd = !obf_q && !data_rd_ev && (obf_hold_q == 15'd0) && !kbd_empty;
+    wire obf_pop_aux = !obf_q && !data_rd_ev && (obf_hold_q == 15'd0) &&  kbd_empty && !aux_empty;
 
     sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_kbd_fifo (
         .clk         (clk_cpu),
@@ -263,8 +267,8 @@ module kbc_8042 #(
     assign kbc_rc_pulse = kbc_rc_pulse_q;
 
     wire [7:0] key_set1_mb_w = ps2_key_d1_q[9] ? key_set1_q : (key_set1_q | 8'h80);
-    wire       ps2_key_ev    = (ps2_key_d1_q[10] != ps2_key_tog_q);
-    wire       ps2_mouse_ev  = (ps2_mouse[24] != ps2_mouse_tog_q);
+    wire       ps2_key_ev    = (ps2_key_sync_q[1] != ps2_key_tog_q);
+    wire       ps2_mouse_ev  = (ps2_mouse_sync_q[1] != ps2_mouse_tog_q);
 
     wire [7:0] mouse_pkt_b0  = {ps2_mouse[7:4], 1'b1, ps2_mouse[2:0]};
     wire [7:0] mouse_pkt_b1  = ps2_mouse[15:8];
@@ -282,6 +286,7 @@ module kbc_8042 #(
             obf_q             <= 1'b0;
             auxb_q            <= 1'b0;
             out_data_q        <= 8'h00;
+            obf_hold_q        <= 15'd0;
             kbc_a20_we_q      <= 1'b0;
             kbc_rc_pulse_q    <= 1'b0;
             host_pend_q       <= PEND_NONE;
@@ -299,8 +304,10 @@ module kbc_8042 #(
             mouse_arg_q       <= 2'd0;
             mouse_last_byte_q <= 8'hFA;
             mouse_btns_q      <= 3'b000;
-            ps2_key_d1_q      <= 11'd0;
+            ps2_key_d1_q      <= 10'd0;
+            ps2_key_sync_q    <= 2'b00;
             ps2_key_tog_q     <= 1'b0;
+            ps2_mouse_sync_q  <= 2'b00;
             ps2_mouse_tog_q   <= 1'b0;
             kbd_stg_cnt_q     <= 2'd0;
             aux_stg_cnt_q     <= 3'd0;
@@ -310,12 +317,24 @@ module kbc_8042 #(
             for (int i = 0; i < 3; i = i + 1) kbd_stg_q[i] <= 8'h00;
             for (int i = 0; i < 5; i = i + 1) aux_stg_q[i] <= 8'h00;
         end else begin
-            ps2_key_d1_q   <= ps2_key;
-            kbc_a20_we_q   <= 1'b0;
-            kbc_rc_pulse_q <= 1'b0;
-            cmd_wr_ev      <= raw_cmd_wr;
-            data_wr_ev     <= raw_data_wr;
+            ps2_key_d1_q     <= ps2_key[9:0];
+            ps2_key_sync_q   <= {ps2_key_sync_q[0], ps2_key[10]};
+            ps2_mouse_sync_q <= {ps2_mouse_sync_q[0], ps2_mouse[24]};
+            kbc_a20_we_q     <= 1'b0;
+            kbc_rc_pulse_q   <= 1'b0;
+            cmd_wr_ev        <= raw_cmd_wr;
+            data_wr_ev       <= raw_data_wr;
             if (raw_cmd_wr || raw_data_wr) wr_byte_q <= io_wdata;
+
+            // PS/2 inter-byte OBF holdoff keeps out_data_q stable for chained INT 09h readers
+            // across BIOS 0xAD/0xAE port 0x64 strobes; reply-producing commands clear holdoff.
+            if ((cmd_wr_ev && dec_c_push) || data_wr_ev) begin
+                obf_hold_q <= 15'd0;
+            end else if (data_rd_ev && obf_q) begin
+                obf_hold_q <= OBF_GAP_PCI[14:0];
+            end else if (pci_ce && (obf_hold_q != 15'd0)) begin
+                obf_hold_q <= obf_hold_q - 15'd1;
+            end
 
             // 1. Drain staging buffers into M10K FIFOs.
             if (kbd_push_ev) begin
@@ -510,7 +529,7 @@ module kbc_8042 #(
                     end
                 endcase
             end else if (ps2_key_ev && (kbd_stg_cnt_q == 2'd0)) begin
-                ps2_key_tog_q <= ps2_key_d1_q[10];
+                ps2_key_tog_q <= ps2_key_sync_q[1];
                 if (kbd_scan_en_q && !ccb_q[4]) begin
                     if (ccb_q[6]) begin
                         if (ps2_key_d1_q[8]) begin
@@ -546,7 +565,7 @@ module kbc_8042 #(
             // Consume MiSTer ps2_mouse[24:0] + ps2_mouse_ext[15:0] events.
             if (ps2_mouse_ev && (aux_stg_cnt_q == 3'd0) &&
                 !((data_wr_ev || raw_data_wr) && (host_pend_q == PEND_WR_AUX_D || host_pend_q == PEND_WR_AUX_O))) begin
-                ps2_mouse_tog_q <= ps2_mouse[24];
+                ps2_mouse_tog_q <= ps2_mouse_sync_q[1];
                 mouse_btns_q    <= ps2_mouse[2:0];
                 if (mouse_report_en_q && mouse_stream_q && !ccb_q[5]) begin
                     aux_stg_q[0]  <= mouse_pkt_b0;

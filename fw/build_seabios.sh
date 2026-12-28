@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 bender
 #
-# Clones and builds open-source SeaBIOS (256 KB system BIOS -> fw/roms/boot0.rom
-# and 64 KB standard VGA/VBE Option ROM -> fw/roms/boot1.rom) for Socket 7
-# Intel 430TX/440FX + PIIX4 hardware. Generated ROMs are untracked in git.
+# Clones and builds open-source SeaBIOS (64 KB system BIOS 0xF0000..0xFFFFF
+# zero-padded to 256 KB -> fw/roms/boot0.rom, and 64 KB standard VGA/VBE Option
+# ROM -> fw/roms/boot1.rom) for Socket 7 Intel 430TX/440FX + PIIX4 hardware.
+# Generated ROMs are untracked in git.
 
 set -euo pipefail
 
@@ -21,7 +22,7 @@ if [[ ! -d "$SRC_DIR/.git" ]]; then
 fi
 
 cat > "${SRC_DIR}/.config" <<'EOF'
-CONFIG_ROM_SIZE=256
+CONFIG_ROM_SIZE=64
 # CONFIG_XEN is not set
 # CONFIG_THREADS is not set
 # CONFIG_BOOTSPLASH is not set
@@ -75,7 +76,8 @@ CONFIG_PNPBIOS=y
 CONFIG_OPTIONROMS=y
 CONFIG_PMM=y
 CONFIG_PIRTABLE=y
-CONFIG_SMBIOS=y
+# CONFIG_SMBIOS is not set
+# CONFIG_HOST_BIOS_GEOMETRY is not set
 CONFIG_DEBUG_LEVEL=0
 CONFIG_BUILD_VGABIOS=y
 CONFIG_VGA_STANDARD_VGA=y
@@ -163,16 +165,25 @@ VERSION="$SEABIOS_CLEAN_VER" make -C "$SRC_DIR" -j"$(nproc)" PYTHON=python3 \
     VERSION="$SEABIOS_CLEAN_VER" EXTRAVERSION="-1997-Socket7" \
     out/bios.bin out/vgabios.bin
 
-cp "${SRC_DIR}/out/bios.bin" "${ROM_DIR}/boot0.rom"
-cp "${SRC_DIR}/out/vgabios.bin" "${ROM_DIR}/boot1.rom"
-
-# Pad boot1.rom to 64 KB if smaller
-python3 - "${ROM_DIR}/boot1.rom" <<'PY'
+# Prepend 192 KB of 0x00 (0x00000..0x2FFFF) to 64 KB bios.bin -> 256 KB boot0.rom,
+# and pad boot1.rom to 64 KB if smaller.
+python3 - "${SRC_DIR}/out/bios.bin" "${ROM_DIR}/boot0.rom" \
+          "${SRC_DIR}/out/vgabios.bin" "${ROM_DIR}/boot1.rom" <<'PY'
 import sys
-p = sys.argv[1]
-d = open(p, "rb").read()
-if len(d) < 65536:
-    open(p, "wb").write(d + b"\xff" * (65536 - len(d)))
+
+bios_in, boot0_out, vga_in, boot1_out = sys.argv[1:5]
+
+b0 = open(bios_in, "rb").read()
+if len(b0) != 65536:
+    raise SystemExit(f"ERROR: expected 64 KB out/bios.bin, got {len(b0)} bytes")
+boot0 = (b"\x00" * 196608) + b0
+assert len(boot0) == 262144 and boot0[:196608] == b"\x00" * 196608
+open(boot0_out, "wb").write(boot0)
+
+b1 = open(vga_in, "rb").read()
+if len(b1) < 65536:
+    b1 = b1 + b"\xff" * (65536 - len(b1))
+open(boot1_out, "wb").write(b1)
 PY
 
 ls -lh "${ROM_DIR}/boot0.rom" "${ROM_DIR}/boot1.rom"

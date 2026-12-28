@@ -90,7 +90,7 @@ module sb16_dsp #(
 
     sio_fifo_m10k #(
         .WIDTH    (8),
-        .USE_MLAB (USE_MLAB)
+        .USE_MLAB (1'b0)
     ) u_rbuf (
         .clk         (clk_aud),
         .rst         (rst_aud),
@@ -249,8 +249,8 @@ module sb16_dsp #(
                 mix_misc_rd_q <= mix_misc_ram[misc_raddr_c];
             end
         end else begin : gen_sb_mlab
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_even [0:3];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dfifo_odd  [0:3];
+            (* ramstyle = "M10K" *) logic [15:0] dfifo_even [0:3];
+            (* ramstyle = "M10K" *) logic [15:0] dfifo_odd  [0:3];
             // Pack 32B mixer/ASP scratch (0..31) + 64B 0xE3 copyright ROM (64..127) in 1 TDP M10K
             (* ramstyle = "M10K, no_rw_check" *) logic [7:0]  sb_aux_ram [0:127];
 
@@ -260,13 +260,6 @@ module sb16_dsp #(
                     sb_aux_ram[64 + i] = copy_rom_fn(i[5:0]);
                 end
             end
-
-            logic        ev_wp_q, od_wp_q;
-            logic [1:0]  ev_wa_q, od_wa_q;
-            logic [15:0] ev_wd_q, od_wd_q;
-
-            wire df_ev_we_c = dfifo_we && !dfifo_wr_q[0];
-            wire df_od_we_c = dfifo_we &&  dfifo_wr_q[0];
 
             logic       misc_we_c;
             logic [4:0] misc_waddr_c;
@@ -293,10 +286,6 @@ module sb16_dsp #(
 
             wire [6:0] aux_a_addr = misc_we_c ? {2'b00, misc_waddr_c} : {2'b00, misc_raddr_c};
 
-            assign dfifo_byp0_q     = 1'b0;
-            assign dfifo_byp1_q     = 1'b0;
-            assign dfifo_byp_data_q = 16'd0;
-
             always_ff @(posedge clk_aud) begin
                 if (misc_we_c) sb_aux_ram[aux_a_addr] <= misc_wdata_c;
                 mix_misc_rd_q <= sb_aux_ram[aux_a_addr];
@@ -304,26 +293,13 @@ module sb16_dsp #(
             end
 
             always_ff @(posedge clk_aud) begin
-                if (ev_wp_q) dfifo_even[ev_wa_q] <= ev_wd_q;
-                if (od_wp_q) dfifo_odd[od_wa_q]  <= od_wd_q;
-                if (df_ev_we_c) begin ev_wa_q <= dfifo_wr_q[2:1]; ev_wd_q <= dfifo_wval_c; end
-                if (df_od_we_c) begin od_wa_q <= dfifo_wr_q[2:1]; od_wd_q <= dfifo_wval_c; end
-                dfifo_even_q <= (df_ev_we_c && (dfifo_wr_q[2:1] == dfifo_even_ridx)) ? dfifo_wval_c :
-                                (ev_wp_q    && (ev_wa_q         == dfifo_even_ridx)) ? ev_wd_q      :
-                                                                                       dfifo_even[dfifo_even_ridx];
-                dfifo_odd_q  <= (df_od_we_c && (dfifo_wr_q[2:1] == dfifo_odd_ridx))  ? dfifo_wval_c :
-                                (od_wp_q    && (od_wa_q         == dfifo_odd_ridx))  ? od_wd_q      :
-                                                                                       dfifo_odd[dfifo_odd_ridx];
-            end
-
-            always_ff @(posedge clk_aud) begin
-                if (dfifo_clr_c) begin
-                    ev_wp_q <= 1'b0;
-                    od_wp_q <= 1'b0;
-                end else begin
-                    ev_wp_q <= df_ev_we_c;
-                    od_wp_q <= df_od_we_c;
-                end
+                if (dfifo_we && !dfifo_wr_q[0]) dfifo_even[dfifo_wr_q[2:1]] <= dfifo_wval_c;
+                if (dfifo_we &&  dfifo_wr_q[0]) dfifo_odd[dfifo_wr_q[2:1]]  <= dfifo_wval_c;
+                dfifo_even_q <= dfifo_even[dfifo_even_ridx];
+                dfifo_odd_q  <= dfifo_odd[dfifo_odd_ridx];
+                dfifo_byp0_q <= dfifo_we && (dfifo_wr_q == dfifo_rd_next);
+                dfifo_byp1_q <= dfifo_we && (dfifo_wr_q == (dfifo_rd_next + 3'd1));
+                if (dfifo_we) dfifo_byp_data_q <= dfifo_wval_c;
             end
         end
     endgenerate

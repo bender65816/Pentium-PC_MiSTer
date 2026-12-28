@@ -38,28 +38,19 @@ module rtl8029_pci
         ram_rdata_q <= pkt_ram[ram_addr];
     end
 
-    // 64x8 MLAB register shadow RAM (1-cycle deferred write + bypass; replaces mar_q[0:7], cfg1..3, 9346cr)
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] reg_shadow_ram [0:63];
+    // 64x8 M10K register shadow RAM (replaces mar_q[0:7], cfg1..3, 9346cr)
+    (* ramstyle = "M10K" *) logic [7:0] reg_shadow_ram [0:63];
     logic [5:0]  reg_ram_addr;
     logic        reg_ram_we;
     logic [7:0]  reg_ram_wdata, reg_ram_q;
-    logic        reg_wp_q;
-    logic [5:0]  reg_wa_q;
-    logic [7:0]  reg_wd_q;
     logic        reg_init_q;
     logic [5:0]  reg_init_idx_q;
     logic        reg_rd_rdy_q;
     logic [2:0]  pmac_wr_cnt_q;
 
     always_ff @(posedge clk_cpu) begin
-        if (reg_wp_q) reg_shadow_ram[reg_wa_q] <= reg_wd_q;
-        if (reg_ram_we) begin
-            reg_wa_q <= reg_ram_addr;
-            reg_wd_q <= reg_ram_wdata;
-        end
-        reg_ram_q <= reg_ram_we ? reg_ram_wdata :
-                     (reg_wp_q && (reg_wa_q == reg_ram_addr)) ? reg_wd_q :
-                                                                reg_shadow_ram[reg_ram_addr];
+        if (reg_ram_we) reg_shadow_ram[reg_ram_addr] <= reg_ram_wdata;
+        reg_ram_q <= reg_shadow_ram[reg_ram_addr];
     end
 
     // PCI Configuration Space registers (00:0B.0 — I/O BAR0 only per RTL8029AS datasheet)
@@ -244,6 +235,9 @@ module rtl8029_pci
         if (np >= pstop) return pstart;
         else             return np;
     endfunction
+
+    wire [7:0] ring_inc_next_c = ring_inc_page((mb_st_q == MB_RX_FILTER) ? rx_next_page_q : rx_ring_page_q,
+                                               pstart_q, pstop_q);
 
     // PCI Configuration Space readback
     logic [31:0] cfg_rdata;
@@ -527,7 +521,6 @@ module rtl8029_pci
     // Sequential control
     always_ff @(posedge clk_cpu) begin
         if (rst) begin
-            reg_wp_q          <= 1'b0;
             reg_init_q        <= 1'b1;
             reg_init_idx_q    <= 6'd0;
             reg_rd_rdy_q      <= 1'b0;
@@ -591,8 +584,7 @@ module rtl8029_pci
             rx_is_mcbc_q      <= 1'b0;
             rx_ovw_q          <= 1'b0;
         end else begin
-            reg_wp_q <= reg_ram_we;
-            // 0. Register shadow MLAB reset sweep, host MAC sync & read-ready handshake
+            // 0. Register shadow M10K reset sweep, host MAC sync & read-ready handshake
             if (reg_init_q) begin
                 if (reg_init_idx_q == 6'd63) reg_init_q     <= 1'b0;
                 else                         reg_init_idx_q <= reg_init_idx_q + 6'd1;
@@ -1040,9 +1032,8 @@ module rtl8029_pci
                         if (word_buf_q[0] != par_bit) rx_ucast_ok_q <= 1'b0;
                         word_buf_q[47:0] <= {word_buf_q[0], word_buf_q[47:1]};
                         if (rx_pages_rem_q != 4'd0) begin
-                            automatic logic [7:0] p_step = ring_inc_page(rx_next_page_q, pstart_q, pstop_q);
-                            rx_next_page_q <= p_step;
-                            if (p_step == bnry_q) rx_ovw_q <= 1'b1;
+                            rx_next_page_q <= ring_inc_next_c;
+                            if (ring_inc_next_c == bnry_q) rx_ovw_q <= 1'b1;
                             rx_pages_rem_q <= rx_pages_rem_q - 4'd1;
                         end
                         rx_flt_step_q <= rx_flt_step_q + 6'd1;
@@ -1106,7 +1097,7 @@ module rtl8029_pci
                         word_buf_q <= {8'h00, word_buf_q[63:8]};
                         if (rx_ring_off_q == 8'hFF) begin
                             rx_ring_off_q  <= 8'h00;
-                            rx_ring_page_q <= ring_inc_page(rx_ring_page_q, pstart_q, pstop_q);
+                            rx_ring_page_q <= ring_inc_next_c;
                         end else begin
                             rx_ring_off_q <= rx_ring_off_q + 8'd1;
                         end
@@ -1145,7 +1136,7 @@ module rtl8029_pci
                     if (!pio_busy) begin
                         if (rx_ring_off_q == 8'hFF) begin
                             rx_ring_off_q  <= 8'h00;
-                            rx_ring_page_q <= ring_inc_page(rx_ring_page_q, pstart_q, pstop_q);
+                            rx_ring_page_q <= ring_inc_next_c;
                         end else begin
                             rx_ring_off_q <= rx_ring_off_q + 8'd1;
                         end

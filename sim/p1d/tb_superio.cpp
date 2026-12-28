@@ -499,7 +499,7 @@ struct TestBench {
     }
 
     // 8042 helpers.
-    bool kbc_wait_obf(int max_ticks = 1000) {
+    bool kbc_wait_obf(int max_ticks = 40000) {
         for (int i = 0; i < max_ticks; i++) {
             if (isa_inb(0x64) & 0x01) return true;
             tick_pci(1);
@@ -967,11 +967,44 @@ void test_kbc_8042_imps2(TestBench& sim) {
     check_true("KBD 'A' break ready", sim.kbc_wait_obf());
     check_eq("KBD 'A' Set-1 break == 0x9E", sim.isa_inb(0x60), 0x9E);
 
-    sim.send_ps2_key(0x75, true, true);
-    check_true("KBD Up ext byte 0 ready", sim.kbc_wait_obf());
-    check_eq("KBD Up ext byte 0 == 0xE0", sim.isa_inb(0x60), 0xE0);
-    check_true("KBD Up ext byte 1 ready", sim.kbc_wait_obf());
-    check_eq("KBD Up Set-1 make == 0x48", sim.isa_inb(0x60), 0x48);
+    // Chained INT 09h regression: extended Up Arrow make (E0 48) and break (E0 C8).
+    // After first IN AL,0x60 returns 0xE0, OBF and IRQ1 must remain 0 across 500 pci_ce
+    // ticks while a second chained IN AL,0x60 still returns 0xE0, then byte 2 asserts cleanly.
+    auto check_ext_up_chained = [&](bool pressed, uint8_t exp_b1, const char* tag) {
+        sim.send_ps2_key(0x75, pressed, true);
+        check_true(tag, sim.kbc_wait_obf());
+        check_eq("KBD Up ext b0 IRQ1", (sim.dut.isa_irq >> 1) & 1, 1);
+        check_eq("KBD Up ext b0 == 0xE0", sim.isa_inb(0x60), 0xE0);
+
+        bool hold_clean = true;
+        uint8_t chained_b0 = 0x00;
+        // Authentic BIOS INT 09h sequence after chained TSR IN AL,0x60:
+        // OUT 0x64, 0xAD (Disable KBD) -> IN AL, 0x60 -> OUT 0x64, 0xAE (Enable KBD).
+        sim.isa_outb(0x64, 0xAD);
+        for (int t = 0; t < 500; t++) {
+            if ((sim.isa_inb(0x64) & 0x01) != 0 || ((sim.dut.isa_irq >> 1) & 1) != 0) {
+                hold_clean = false;
+            }
+            if (t == 80) {
+                chained_b0 = sim.isa_inb(0x60);
+                sim.isa_outb(0x64, 0xAE);
+            }
+        }
+        check_true("KBD Up ext OBF & IRQ1 stay 0 across 500 pci_ce holdoff", hold_clean);
+        check_eq("KBD Up ext chained 2nd IN 0x60 still returns 0xE0", chained_b0, 0xE0);
+
+        check_true("KBD Up ext b1 ready after holdoff", sim.kbc_wait_obf());
+        check_eq("KBD Up ext b1 IRQ1", (sim.dut.isa_irq >> 1) & 1, 1);
+        check_eq("KBD Up ext b1 scancode", sim.isa_inb(0x60), exp_b1);
+    };
+
+    check_ext_up_chained(true,  0x48, "KBD Up make ext b0 ready");
+    check_ext_up_chained(false, 0xC8, "KBD Up break ext b0 ready");
+
+    // Host 8042 command clears OBF holdoff immediately (no 24000-tick wait).
+    sim.isa_outb(0x64, 0x20);
+    check_true("8042 0x20 immediate reply after holdoff", sim.kbc_wait_obf(32));
+    check_eq("8042 0x20 CCB == 0x47", sim.isa_inb(0x60), 0x47);
 
     // Test Keyboard 0xF2 Read ID with XLAT=1 (0xFA, 0xAB, 0x41) and raw Set-2 with XLAT=0.
     sim.isa_outb(0x60, 0xF2);

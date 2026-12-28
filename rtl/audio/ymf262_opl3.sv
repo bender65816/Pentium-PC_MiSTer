@@ -171,26 +171,16 @@ module ymf262_opl3 #(
     // Word 1: {10'd0, key_prev, ws[2:0], eg_st[1:0], eg_att[8:0], 7'd0}
     // Word 2: {12'd0, phase[19:0]}
     // Word 3: {prev2[15:0], prev1[15:0]}
+    // Unified Operator (0..143) + Channel (192..209: {8'd0, reg_c0, reg_b0, reg_a0}) M10K (256x32)
     (* ramstyle = "M10K" *) logic [31:0] op_ram [0:255];
     logic [7:0]  op_raddr, op_waddr;
     logic        op_we;
     logic [31:0] op_wdata, op_rdata_q;
+    logic        ch_pre_byp_q;
 
     always_ff @(posedge clk_aud) begin
         op_rdata_q <= op_ram[op_raddr];
         if (op_we) op_ram[op_waddr] <= op_wdata;
-    end
-
-    // Channel register M10K: 18 channels x 32b (1 M10K)
-    // {8'd0, reg_c0[7:0], reg_b0[7:0], reg_a0[7:0]}
-    (* ramstyle = "M10K" *) logic [31:0] ch_ram [0:31];
-    logic [4:0]  ch_raddr, ch_waddr;
-    logic        ch_we;
-    logic [31:0] ch_wdata, ch_rdata_q;
-
-    always_ff @(posedge clk_aud) begin
-        ch_rdata_q <= ch_ram[ch_raddr];
-        if (ch_we) ch_ram[ch_waddr] <= ch_wdata;
     end
 
     // Global OPL3 registers & timers
@@ -453,6 +443,11 @@ module ymf262_opl3 #(
     end
     (* multstyle = "dsp" *) wire [24:0] opl_expmul_w = {1'b1, lut_q[9:0], 1'b0} * exp_inv_pow2;
 
+    wire [2:0]          opl_fb_w      = cur_is_4op_q ? ch_a_cache_q[19:17] : w_ch_q[19:17];
+    wire signed [15:0]  opl_fb_sum_w  = $signed(op_rdata_q[15:0]) + $signed(op_rdata_q[31:16]);
+    wire [6:0]          opl_fb_mult_w = (opl_fb_w == 3'd0) ? 7'd0 : (7'd1 << (opl_fb_w - 3'd1));
+    (* multstyle = "dsp" *) wire signed [23:0] opl_fb_prod_w = opl_fb_sum_w * $signed({1'b0, opl_fb_mult_w});
+
     // M10K address & write control mux
     always_comb begin
         logic [2:0]  ws;
@@ -467,28 +462,24 @@ module ymf262_opl3 #(
         op_waddr = 8'd0;
         op_we    = 1'b0;
         op_wdata = 32'd0;
-        ch_raddr = 5'd0;
-        ch_waddr = 5'd0;
-        ch_we    = 1'b0;
-        ch_wdata = 32'd0;
         lut_addr = 9'd0;
 
         if (rst_sweep_q) begin
             op_we    = 1'b1;
             op_waddr = rst_idx_q;
-            op_wdata = (rst_idx_q[1:0] == 2'd1) ? 32'h0003_FF80 : 32'd0;
-            if (rst_idx_q < 8'd32) begin
-                ch_we    = 1'b1;
-                ch_waddr = rst_idx_q[4:0];
-                ch_wdata = 32'h0030_0000;
-            end
+            op_wdata = (rst_idx_q[7:6] == 2'b11) ? 32'h0030_0000 :
+                       ((rst_idx_q[1:0] == 2'd1) ? 32'h0003_FF80 : 32'd0);
         end else begin
             case (st_q)
+                OPL_IDLE: begin
+                    op_raddr = {3'b110, sched_ch(6'd0)};
+                end
                 OPL_HW_RD: begin
-                    op_raddr = {hw_op_idx, (hw_reg_cur >= 8'hE0) ? 2'd1 : 2'd0};
-                    ch_raddr = hw_ch_idx;
+                    op_raddr = hw_is_ch ? {3'b110, hw_ch_idx}
+                                        : {hw_op_idx, (hw_reg_cur >= 8'hE0) ? 2'd1 : 2'd0};
                 end
                 OPL_HW_WR: begin
+                    op_raddr = {3'b110, cur_ch_q};
                     if (hw_is_op) begin
                         op_we    = 1'b1;
                         op_waddr = {hw_op_idx, (hw_reg_cur >= 8'hE0) ? 2'd1 : 2'd0};
@@ -503,20 +494,17 @@ module ymf262_opl3 #(
                         else
                             op_wdata = {op_rdata_q[31:8], hw_data_cur};
                     end else if (hw_is_ch) begin
-                        ch_we    = 1'b1;
-                        ch_waddr = hw_ch_idx;
+                        op_we    = 1'b1;
+                        op_waddr = {3'b110, hw_ch_idx};
                         if (hw_reg_cur >= 8'hC0)
-                            ch_wdata = {8'd0, (opl3_new_q ? hw_data_cur : (hw_data_cur | 8'h30)), ch_rdata_q[15:0]};
+                            op_wdata = {8'd0, (opl3_new_q ? hw_data_cur : (hw_data_cur | 8'h30)), op_rdata_q[15:0]};
                         else if (hw_reg_cur >= 8'hB0)
-                            ch_wdata = {ch_rdata_q[31:16], hw_data_cur, ch_rdata_q[7:0]};
+                            op_wdata = {op_rdata_q[31:16], hw_data_cur, op_rdata_q[7:0]};
                         else
-                            ch_wdata = {ch_rdata_q[31:8], hw_data_cur};
+                            op_wdata = {op_rdata_q[31:8], hw_data_cur};
                     end
                 end
-                OPL_RD0: begin
-                    op_raddr = {cur_op_q, 2'd0};
-                    ch_raddr = cur_ch_q;
-                end
+                OPL_RD0: op_raddr = {cur_op_q, 2'd0};
                 OPL_RD1: op_raddr = {cur_op_q, 2'd1};
                 OPL_RD2: op_raddr = {cur_op_q, 2'd2};
                 OPL_RD3: op_raddr = {cur_op_q, 2'd3};
@@ -552,6 +540,7 @@ module ymf262_opl3 #(
                     op_we    = 1'b1;
                     op_waddr = {cur_op_q, 2'd3};
                     op_wdata = {w_op3_q[15:0], op_out_q};
+                    op_raddr = {3'b110, sched_ch(slot_q + 6'd1)};
                 end
                 default: ;
             endcase
@@ -562,6 +551,7 @@ module ymf262_opl3 #(
         if (rst_aud) begin
             rst_sweep_q     <= 1'b1;
             rst_idx_q       <= 8'd0;
+            ch_pre_byp_q    <= 1'b0;
             idx_bank0_q     <= 8'h00;
             idx_bank1_q     <= 8'h00;
             sel_bank1_q     <= 1'b0;
@@ -720,17 +710,28 @@ module ymf262_opl3 #(
 
                     OPL_HW_RD: st_q <= OPL_HW_WR;
                     OPL_HW_WR: begin
-                        if (hw_cnt_q > 5'd1)
+                        if (hw_cnt_q > 5'd1) begin
                             st_q <= OPL_HW_RD;
-                        else
+                        end else begin
+                            if (hw_return_run_q && hw_is_ch && (hw_ch_idx == cur_ch_q)) begin
+                                w_ch_q <= op_wdata;
+                                if (cur_pos4_q == 2'd0) ch_a_cache_q <= op_wdata;
+                                ch_pre_byp_q <= 1'b1;
+                            end
                             st_q <= hw_return_run_q ? OPL_RD0 : OPL_IDLE;
+                        end
                     end
 
-                    OPL_RD0: st_q <= OPL_RD1;
+                    OPL_RD0: begin
+                        ch_pre_byp_q <= 1'b0;
+                        if (!ch_pre_byp_q) begin
+                            w_ch_q <= op_rdata_q;
+                            if (cur_pos4_q == 2'd0) ch_a_cache_q <= op_rdata_q;
+                        end
+                        st_q <= OPL_RD1;
+                    end
                     OPL_RD1: begin
                         w_op0_q <= op_rdata_q;
-                        w_ch_q  <= ch_rdata_q;
-                        if (cur_pos4_q == 2'd0) ch_a_cache_q <= ch_rdata_q;
                         st_q    <= OPL_RD2;
                     end
                     OPL_RD2: begin
@@ -759,12 +760,11 @@ module ymf262_opl3 #(
                         logic        eg_step_en;
                         logic [13:0] shift_mask;
                         logic [19:0] f_inc;
-                        logic signed [15:0] mod_sig, fb_sum, fb_sh;
+                        logic signed [15:0] mod_sig, fb_sh;
                         logic [19:0] ph_mod;
                         logic [9:0]  ph10, hh_ph, tc_ph;
                         logic [2:0]  ws;
                         logic [8:0]  sl_lvl;
-                        logic [2:0]  fb;
                         logic        cnt0, cnt1;
 
                         w_op3_q   <= op_rdata_q;
@@ -869,20 +869,9 @@ module ymf262_opl3 #(
                         f_inc       = opl_fmul_w[20:1];
                         new_phase_q <= (kon && !kon_prev) ? 20'd0 : (w_op2_q[19:0] + f_inc);
 
-                        fb      = cur_is_4op_q ? ch_a_cache_q[19:17] : w_ch_q[19:17];
-                        cnt0    = cur_is_4op_q ? ch_a_cache_q[16]    : w_ch_q[16];
+                        cnt0    = cur_is_4op_q ? ch_a_cache_q[16] : w_ch_q[16];
                         cnt1    = w_ch_q[16];
-                        fb_sum  = $signed(op_rdata_q[15:0]) + $signed(op_rdata_q[31:16]);
-                        case (fb)
-                            3'd1:    fb_sh = fb_sum >>> 8;
-                            3'd2:    fb_sh = fb_sum >>> 7;
-                            3'd3:    fb_sh = fb_sum >>> 6;
-                            3'd4:    fb_sh = fb_sum >>> 5;
-                            3'd5:    fb_sh = fb_sum >>> 4;
-                            3'd6:    fb_sh = fb_sum >>> 3;
-                            3'd7:    fb_sh = fb_sum >>> 2;
-                            default: fb_sh = 16'sd0;
-                        endcase
+                        fb_sh   = opl_fb_prod_w[23:8];
                         mod_sig = 16'sd0;
                         if (reg_bd_q[5] && ((cur_ch_q == 5'd7) || (cur_ch_q == 5'd8))) begin
                             mod_sig = 16'sd0;

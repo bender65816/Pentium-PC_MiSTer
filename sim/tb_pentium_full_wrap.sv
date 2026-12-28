@@ -269,6 +269,7 @@ module tb_pentium_full_wrap
         .cfg_id_440fx     (cfg_id_440fx),
         .cfg_ram_sz       (cfg_ram_sz),
         .cfg_isa_ne2k     (cfg_isa_ne2k),
+        .cfg_sharefs_en   (1'b1),
         .aud_mode         (aud_mode_e'(aud_mode)),
         .hps_rtc       (hps_rtc),
         .ddr3_req      (soc_ddr3_req),

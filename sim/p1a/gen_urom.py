@@ -446,11 +446,11 @@ def build_rom():
     u.emit(alu=ALU_PASS_B, b=R_T0, seg=SEG_SS, mem=MEM_WR_SEG, agu=AGU_PUSH)
     u.label("enter_done")
     u.emit(alu=ALU_PASS_A, dst=R_EBP, a=R_T0)
-    u.emit(alu=ALU_SUB, dst=R_ESP, a=R_ESP, b=R_INST_IMM, end=1)
+    u.emit(alu=ALU_SUB, dst=R_ESP, a=R_ESP, b=R_INST_IMM, aux=11, end=1)
 
     # 268: UROM_LEAVE
     u.org(ENTRIES["UROM_LEAVE"], "UROM_LEAVE")
-    u.emit(alu=ALU_PASS_A, dst=R_ESP, a=R_EBP)
+    u.emit(alu=ALU_PASS_A, dst=R_ESP, a=R_EBP, aux=11)
     u.emit(alu=ALU_PASS_B, dst=R_EBP, b=R_MEM, seg=SEG_SS, mem=MEM_RD_SEG, agu=AGU_POP, end=1)
 
     # 276: UROM_LOOP (E0/E1/E2): dec ECX/CX, check cond, branch to NEXT_EIP+imm8
@@ -820,8 +820,7 @@ def build_rom():
     u.emit(alu=ALU_PASS_B, dst=R_T0, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T1, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=4, sz=SZ_32)
     u.emit(alu=ALU_SEG_LD, a=R_T0, b=R_T1, seg=SEG_SS, aux=SEGLD_DATA, imm=1)
-    u.emit(alu=ALU_ADD, dst=R_ESP, a=R_T6, b=R_INST_IMM, aux=11)
-    u.emit(alu=ALU_PASS_A, a=R_T4, br=BR_ARCH_JMP, end=1)
+    u.emit(br=BR_UBR_ALW, tgt="fret_outer_tail")
 
     # 864: UROM_INT_SW (CC INT3, CD INT imm8, CE INTO) -> sets EXC_VEC/IS_SW, handles V86+VME!
     u.org(ENTRIES["UROM_INT_SW"], "UROM_INT_SW")
@@ -1071,7 +1070,8 @@ def build_rom():
     u.emit(alu=ALU_SEG_LD, a=R_T0, b=R_T1, aux=SEGLD_LDTR, imm=1, sz=SZ_32) # imm=1: force LDTR
     # Load CS (+76), SS (+80), ES (+72), DS (+84), FS (+88), GS (+92)
     # Load CS first so CPL is established for data/stack segment checks!
-    u.emit(alu=ALU_PASS_B, dst=R_T2, a=R_T6, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=76, sz=SZ_16)
+    u.emit(br=BR_UBR_ALW, tgt="tsw_load_segs")
+    u.label("tsw_pm_cs")
     u.emit(alu=ALU_SEG_LD, dst=R_T3, a=R_T2, aux=SEGLD_DESC_ADDR, imm=3, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T0, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=0, sz=SZ_32)
     u.emit(alu=ALU_PASS_B, dst=R_T1, a=R_T3, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=4, sz=SZ_32)
@@ -1274,6 +1274,25 @@ def build_rom():
     u.emit(alu=ALU_PASS_B,  a=R_T1, b=R_T2, mem=MEM_WR_SEG, agu=AGU_A_B, aux=9, sz=SZ_16, end=1)
     u.label("fpu_st80_skip")
     u.emit(alu=ALU_NOP, end=1)
+
+    # UROM_TASK_SWITCH segment-install tail (V86 real-style 16-bit segments vs Protected Mode descriptors)
+    u.label("tsw_load_segs")
+    u.emit(alu=ALU_SYS_RD, dst=R_T0, imm=SYS_MODE_FLAGS, sz=SZ_32)
+    u.emit(alu=ALU_AND, a=R_T0, b=R_UIMM, imm=2, fl=FL_U, sz=SZ_32) # bit 1 = EFLAGS.VM
+    u.emit(br=BR_UBR_NZ, tgt="tsw_v86_segs")
+    u.emit(alu=ALU_PASS_B, dst=R_T2, a=R_T6, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=76, sz=SZ_16)
+    u.emit(br=BR_UBR_ALW, tgt="tsw_pm_cs")
+    u.label("tsw_v86_segs")
+    for seg_i, off in [(SEG_ES, 72), (SEG_CS, 76), (SEG_SS, 80), (SEG_DS, 84), (SEG_FS, 88), (SEG_GS, 92)]:
+        u.emit(alu=ALU_PASS_B, dst=R_T2, a=R_T6, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=off, sz=SZ_16)
+        u.emit(alu=ALU_SEG_LD, a=R_T2, seg=seg_i, aux=SEGLD_V86_SEG, imm=1)
+    u.emit(alu=ALU_PASS_B, dst=R_T4, a=R_T6, b=R_MEM, mem=MEM_RD_LIN, agu=AGU_A_IMM, imm=32, sz=SZ_32)
+    u.emit(alu=ALU_PASS_A, a=R_T4, br=BR_ARCH_JMP, sz=SZ_16, end=1)
+
+    u.label("fret_outer_tail")
+    u.emit(alu=ALU_PASS_A, dst=R_ESP, a=R_T6, sz=SZ_32)
+    u.emit(alu=ALU_ADD, dst=R_ESP, a=R_ESP, b=R_INST_IMM, aux=11)
+    u.emit(alu=ALU_PASS_A, a=R_T4, br=BR_ARCH_JMP, end=1)
 
     u.resolve()
     return u.rom

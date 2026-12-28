@@ -35,16 +35,40 @@ module piix4_rtc_spd (
     output logic        rtc_irq
 );
 
-    // Shared 512x8 reset-free M10K: [0..255] = 256B CMOS NVRAM, [256..383] = 128B SPD ROM
-    (* ramstyle = "M10K" *) logic [7:0] mem_512 [0:511];
+    // Shared 1024x8 TDP M10K: [0..255] = CMOS NVRAM, [256..383] = SPD ROM, [512..1023] = static defaults
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0] mem_1024 [0:1023];
     logic [8:0] mem_addr;
     logic       mem_we;
     logic [7:0] mem_wdata;
     logic [7:0] mem_rdata_q;
+    logic [7:0] def_rom_q;
 
-    always_ff @(posedge clk_cpu) begin
-        if (mem_we) mem_512[mem_addr] <= mem_wdata;
-        mem_rdata_q <= mem_512[mem_addr];
+    initial begin
+        for (int i = 0; i < 1024; i = i + 1) mem_1024[i] = 8'h00;
+        // Checksum-valid Award 4.51PG <TX97-X> & SeaBIOS CMOS Setup Defaults + binary RTC defaults:
+        mem_1024[10'h204] = 8'd12; mem_1024[10'h206] = 8'd1;  mem_1024[10'h207] = 8'd15;
+        mem_1024[10'h208] = 8'd6;  mem_1024[10'h209] = 8'd97;
+        mem_1024[10'h20D] = 8'h80;
+        mem_1024[10'h210] = 8'h00; mem_1024[10'h211] = 8'hC1; mem_1024[10'h212] = 8'hF0;
+        mem_1024[10'h213] = 8'h02; mem_1024[10'h214] = 8'h0C; mem_1024[10'h215] = 8'h80;
+        mem_1024[10'h216] = 8'h02; mem_1024[10'h219] = 8'h2F; mem_1024[10'h21A] = 8'h2F;
+        mem_1024[10'h232] = 8'd19; mem_1024[10'h233] = 8'h80; mem_1024[10'h239] = 8'h55;
+        mem_1024[10'h23B] = 8'h03; mem_1024[10'h23C] = 8'h90; mem_1024[10'h23D] = 8'h9B;
+        mem_1024[10'h23E] = 8'h81; mem_1024[10'h23F] = 8'h18;
+        mem_1024[10'h240] = 8'h88; mem_1024[10'h241] = 8'h03; mem_1024[10'h242] = 8'h0D;
+        mem_1024[10'h243] = 8'h10; mem_1024[10'h248] = 8'h40; mem_1024[10'h249] = 8'h02;
+        mem_1024[10'h24A] = 8'h28; mem_1024[10'h24B] = 8'h01; mem_1024[10'h24C] = 8'h20;
+        mem_1024[10'h24D] = 8'h02; mem_1024[10'h250] = 8'h90; mem_1024[10'h254] = 8'hFB;
+        mem_1024[10'h255] = 8'h07; mem_1024[10'h256] = 8'h18; mem_1024[10'h25A] = 8'h20;
+        mem_1024[10'h263] = 8'h34; mem_1024[10'h267] = 8'h2F; mem_1024[10'h270] = 8'h2F;
+        mem_1024[10'h279] = 8'hFF; mem_1024[10'h27A] = 8'h03; mem_1024[10'h27B] = 8'hE8;
+        // JEDEC SDRAM SPD ROM [256..383]
+        mem_1024[10'h300] = 8'h80; mem_1024[10'h301] = 8'h08; mem_1024[10'h302] = 8'h04;
+        mem_1024[10'h306] = 8'h40; mem_1024[10'h308] = 8'h01; mem_1024[10'h309] = 8'hA0;
+        mem_1024[10'h30A] = 8'h60; mem_1024[10'h30C] = 8'h80; mem_1024[10'h30D] = 8'h08;
+        mem_1024[10'h311] = 8'h04; mem_1024[10'h312] = 8'h06; mem_1024[10'h31B] = 8'h14;
+        mem_1024[10'h31C] = 8'h14; mem_1024[10'h31D] = 8'h14; mem_1024[10'h31E] = 8'h2D;
+        mem_1024[10'h33E] = 8'h12; mem_1024[10'h340] = 8'h7F;
     end
 
     // Reset hardware sweep populates CMOS defaults on cold POR, preserves CMOS NVRAM
@@ -74,40 +98,10 @@ module piix4_rtc_spd (
         endcase
     end
 
-    // Reset-free 512x8 M10K ROM holding static CMOS & JEDEC SPD defaults (1 M10K)
-    (* romstyle = "M10K" *) logic [7:0] def_rom [0:511];
-    logic [7:0] def_rom_q;
-
-    initial begin
-        for (int i = 0; i < 512; i = i + 1) def_rom[i] = 8'h00;
-        // Checksum-valid Award 4.51PG <TX97-X> & SeaBIOS CMOS Setup Defaults + binary RTC defaults:
-        def_rom[9'h004] = 8'd12; def_rom[9'h006] = 8'd1;  def_rom[9'h007] = 8'd15;
-        def_rom[9'h008] = 8'd6;  def_rom[9'h009] = 8'd97;
-        def_rom[9'h00D] = 8'h80;
-        def_rom[9'h010] = 8'h00; def_rom[9'h011] = 8'hC1; def_rom[9'h012] = 8'hF0;
-        def_rom[9'h013] = 8'h02; def_rom[9'h014] = 8'h0C; def_rom[9'h015] = 8'h80;
-        def_rom[9'h016] = 8'h02; def_rom[9'h019] = 8'h2F; def_rom[9'h01A] = 8'h2F;
-        def_rom[9'h032] = 8'd19; def_rom[9'h033] = 8'h80; def_rom[9'h039] = 8'h55;
-        def_rom[9'h03B] = 8'h03; def_rom[9'h03C] = 8'h90; def_rom[9'h03D] = 8'h9B;
-        def_rom[9'h03E] = 8'h81; def_rom[9'h03F] = 8'h18;
-        def_rom[9'h040] = 8'h88; def_rom[9'h041] = 8'h03; def_rom[9'h042] = 8'h0D;
-        def_rom[9'h043] = 8'h10; def_rom[9'h048] = 8'h40; def_rom[9'h049] = 8'h02;
-        def_rom[9'h04A] = 8'h28; def_rom[9'h04B] = 8'h01; def_rom[9'h04C] = 8'h20;
-        def_rom[9'h04D] = 8'h02; def_rom[9'h050] = 8'h90; def_rom[9'h054] = 8'hFB;
-        def_rom[9'h055] = 8'h07; def_rom[9'h056] = 8'h18; def_rom[9'h05A] = 8'h20;
-        def_rom[9'h063] = 8'h34; def_rom[9'h067] = 8'h2F; def_rom[9'h070] = 8'h2F;
-        def_rom[9'h079] = 8'hFF; def_rom[9'h07A] = 8'h03; def_rom[9'h07B] = 8'hE8;
-        // JEDEC SDRAM SPD ROM [256..383]
-        def_rom[9'h100] = 8'h80; def_rom[9'h101] = 8'h08; def_rom[9'h102] = 8'h04;
-        def_rom[9'h106] = 8'h40; def_rom[9'h108] = 8'h01; def_rom[9'h109] = 8'hA0;
-        def_rom[9'h10A] = 8'h60; def_rom[9'h10C] = 8'h80; def_rom[9'h10D] = 8'h08;
-        def_rom[9'h111] = 8'h04; def_rom[9'h112] = 8'h06; def_rom[9'h11B] = 8'h14;
-        def_rom[9'h11C] = 8'h14; def_rom[9'h11D] = 8'h14; def_rom[9'h11E] = 8'h2D;
-        def_rom[9'h13E] = 8'h12; def_rom[9'h140] = 8'h7F;
-    end
-
     always_ff @(posedge clk_cpu) begin
-        def_rom_q <= def_rom[sweep_idx_q];
+        if (mem_we) mem_1024[{1'b0, mem_addr}] <= mem_wdata;
+        mem_rdata_q <= mem_1024[{1'b0, mem_addr}];
+        def_rom_q   <= mem_1024[{1'b1, sweep_idx_q}];
     end
 
     logic [7:0] cold_val;

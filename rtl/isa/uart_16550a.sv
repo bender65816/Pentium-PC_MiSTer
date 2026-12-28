@@ -7,7 +7,8 @@
 
 module uart_16550a #(
     parameter bit USE_EXT_SPEED = 1'b1,
-    parameter bit USE_MLAB      = 1'b0
+    parameter bit USE_MLAB      = 1'b0,
+    parameter bit RX_USE_MLAB   = 1'b0
 ) (
     input  logic        clk_cpu,
     input  logic        pci_ce,
@@ -54,7 +55,7 @@ module uart_16550a #(
     logic [3:0] msr_delta_q;
 
     // Baud generator: shared 1.8432 MHz (16x) or HPS uart_speed (8x, up to 4 Mbps).
-    logic [22:0] ext_dds_q, ext_dds_mod, ext_dds_mod_q, ext_inc_q;
+    logic [22:0] ext_dds_q, ext_dds_mod, ext_inc_q;
     logic        fast_8x_mode, ext_base_tick_q;
     logic [15:0] dl_cnt_q;
 
@@ -79,7 +80,8 @@ module uart_16550a #(
     end
 
     wire [23:0] ext_dds_next = {1'b0, ext_dds_q} + {1'b0, ext_inc_q};
-    wire        ext_dds_ovf  = (ext_dds_next >= {1'b0, ext_dds_mod_q});
+    wire [24:0] ext_dds_sub  = {1'b0, ext_dds_next} - {2'b00, ext_dds_mod};
+    wire        ext_dds_ovf  = ~ext_dds_sub[24];
 
     wire        base_tick  = pci_ce && (fast_8x_mode ? ext_base_tick_q : std_18432_tick);
     wire [15:0] dl_eff     = ({dlm_q, dll_q} == 16'd0) ? 16'd1 : {dlm_q, dll_q};
@@ -212,7 +214,7 @@ module uart_16550a #(
     wire        rx_push_ev     = rx_stop_sample;
     wire [10:0] rx_push_word   = {rx_bi_cur, rx_fe_cur, rx_pe_q, rx_masked_data};
 
-    sio_fifo_m10k #(.WIDTH(11), .USE_MLAB(USE_MLAB)) u_rx_fifo (
+    sio_fifo_m10k #(.WIDTH(11), .USE_MLAB(RX_USE_MLAB)) u_rx_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
         .clr         (fcr_clr_rx),
@@ -315,7 +317,6 @@ module uart_16550a #(
             modem_prev_q   <= 4'b0000;
             msr_delta_q    <= 4'b0000;
             ext_dds_q       <= 23'd0;
-            ext_dds_mod_q   <= 23'd5000000;
             ext_inc_q       <= 23'd0;
             fast_8x_mode    <= 1'b0;
             ext_base_tick_q <= 1'b0;
@@ -350,12 +351,11 @@ module uart_16550a #(
                 if (modem_cur[3] != modem_prev_q[3]) msr_delta_q[3] <= 1'b1;
             end
 
-            fast_8x_mode  <= USE_EXT_SPEED && (uart_speed != 32'd0);
-            ext_dds_mod_q <= ext_dds_mod;
-            ext_inc_q     <= (uart_speed > {9'd0, ext_dds_mod_q}) ? ext_dds_mod_q : uart_speed[22:0];
+            fast_8x_mode <= USE_EXT_SPEED && (uart_speed != 32'd0);
+            ext_inc_q    <= (uart_speed > {9'd0, ext_dds_mod}) ? ext_dds_mod : uart_speed[22:0];
 
             if (pci_ce && fast_8x_mode) begin
-                ext_dds_q       <= ext_dds_ovf ? (ext_dds_next[22:0] - ext_dds_mod_q) : ext_dds_next[22:0];
+                ext_dds_q       <= ext_dds_ovf ? ext_dds_sub[22:0] : ext_dds_next[22:0];
                 ext_base_tick_q <= ext_dds_ovf;
             end
 

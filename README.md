@@ -9,13 +9,13 @@ Download the prebuilt `.rbf` bitstreams in [**`releases/`**](releases/) — **`P
 ## Quick Start (`Pentium-PC_ET6000`)
 
 1. **Hardware needed**: A DE10-Nano with an external MiSTer SDRAM module (`32 MB` or `128 MB`).
-2. **Install the core**: Copy `Pentium-PC_ET6000-bender-beta_20261227.rbf` from [releases/](releases/) into `/media/fat/_Computer/`.
+2. **Install the core**: Copy `Pentium-PC_ET6000-bender-beta_20261228.rbf` from [releases/](releases/) into `/media/fat/_Computer/`.
 3. **Add your disk images**: Create `/media/fat/games/Pentium-PC/` and copy your hard disk images (`.vhd`, `.img`), floppies (`.img`, `.ima`, `.flp`), and CD images (`.iso`, `.cue`/`.bin`, `.chd`) there.
 4. **Launch and mount**: Start the core from the Computer menu, open the OSD (`F12`), mount your drives, and choose **Reset PC** if you mounted a boot drive after startup.
 
 ### Optional Setup
-- **Networking & Multi-Track Audio CDs**: Disks, `.iso` CDs, sound, and MIDI work on stock `Main_MiSTer`. Live Ethernet and `.cue`/`.bin`/`.chd` Red Book CD audio require a `Main_MiSTer` build with Pentium-PC support (submitted upstream in [`Main_MiSTer#1490`](https://github.com/MiSTer-devel/Main_MiSTer/pull/1490); prebuilt beta binary in [`bender65816/Main_MiSTer`](https://github.com/bender65816/Main_MiSTer/tree/builds/releases)).
-- **Custom System BIOS (`boot0.rom`)**: The core boots built-in open-source SeaBIOS by default. To use another `128 KB` or `256 KB` Socket 7 BIOS (such as retail Intel 430TX Award Modular BIOS v4.51PG), place it at `/media/fat/games/Pentium-PC/boot0.rom` and it overrides SeaBIOS automatically.
+- **Networking, Multi-Track Audio CDs & Shared Folder**: Disks, `.iso` CDs, sound, and MIDI work on any recent `Main_MiSTer`. Live Ethernet and `.cue`/`.bin`/`.chd` Red Book CD audio use the Pentium-PC hooks merged upstream in [`Main_MiSTer#1490`](https://github.com/MiSTer-devel/Main_MiSTer/pull/1490) (prebuilt binary also in [`bender65816/Main_MiSTer`](https://github.com/bender65816/Main_MiSTer/tree/builds/releases)); DOS host folder sharing via `MISTERFS.EXE` (`0xCE000` uncacheable window, OSD `Shared Folder: On`) is supported in RTL and activates when paired with `Main_MiSTer` `x86_share` support.
+- **Custom System BIOS (`boot0.rom`)**: The core boots a built-in `64 KB` open-source SeaBIOS (`0xF0000..0xFFFFF`, leaving `0xD0000..0xEFFFF` free for `EMM386` UMBs) by default. To use another `128 KB` or `256 KB` Socket 7 BIOS (such as retail Intel 430TX Award Modular BIOS v4.51PG), place it at `/media/fat/games/Pentium-PC/boot0.rom` and it overrides SeaBIOS automatically (`128 KB` images auto-mirror across `0x00000..0x3FFFF`).
 - **Roland MT-32 / General MIDI**: Select `UART mode -> Connection: MIDI` in MiSTer's system menu to route `MPU-401` (`0x330`) to `MidiLink` (`MUNT`, `FluidSynth`, USB-MIDI, or network MIDI), or connect an `MT32-pi` to the `USER_IO` port for automatic OSD controls.
 
 ---
@@ -25,8 +25,8 @@ Download the prebuilt `.rbf` bitstreams in [**`releases/`**](releases/) — **`P
 - **CPU & Memory**: `80 MHz` Intel Pentium MMX (`P55C`) with 80-bit x87 FPU, 64-bit MMX, `32 KB` L1I / `32 KB` L1D, `256 KB` on-chip L2 cache, up to `256 MB` RAM, live `85..120 MHz` Turbo presets, and `CPU Throttle` (`486DX2-66` down to `XT 4.77 MHz`) for speed-sensitive DOS games.
 - **Graphics**: Tseng Labs `ET6000` PCI SVGA with `4 MB` dedicated `108 MHz` SDRAM video memory, 2D BitBLT/line acceleration, 8/15/16/24/32-bit color, and cycle-accurate IBM VGA scanout (Mode-X, smooth scrolling, and split-screen).
 - **Audio & MIDI**: Sound Blaster 16 PnP (`0x220`, IRQ 5, DMA 1/5), Yamaha `YMF262` OPL3 FM (`0x388`), Intelligent/UART `MPU-401` MIDI (`0x330`), and 44.1 kHz stereo Red Book CD-DA audio.
-- **Storage & Networking**: Intel `430TX` / `PIIX4` chipset with dual UDMA/33 IDE (3 hard disks + 1 ATAPI CD-ROM), dual floppy drives (`A:`/`B:`), RTC/CMOS synced to MiSTer time, Realtek `RTL8029AS` PCI Ethernet, and an optional legacy ISA `0x300` `NE2000` mode for DOS packet/IPX drivers.
-- **Input & Ports**: PS/2 keyboard, ImPS/2 scroll-wheel mouse, dual gameport, `COM1` serial, and `LPT1`.
+- **Storage, Shared Folder & Networking**: Intel `430TX` / `PIIX4` chipset with dual UDMA/33 IDE (3 hard disks + 1 ATAPI CD-ROM), dual floppy drives (`A:`/`B:`), uncacheable `0xCE000..0xCFFFF` `MISTERFS.EXE` shared-folder window, RTC/CMOS synced to MiSTer time, Realtek `RTL8029AS` PCI Ethernet, and an optional legacy ISA `0x300` `NE2000` mode for DOS packet/IPX drivers.
+- **Input & Ports**: PS/2 keyboard (with wire-rate inter-byte `OBF` holdoff for chained DOS `INT 09h` handlers), ImPS/2 scroll-wheel mouse, dual gameport, `COM1` serial, and `LPT1`.
 
 ## Alternate Builds
 
@@ -51,6 +51,7 @@ All three bitstreams are compiled from the same unified RTL ([releases/README.md
 | `Chipset ID` / `PCI Ratio` | `440FX`/`430TX`, `2:1 (Auto)`/`Force 3:1` | Defaults work with SeaBIOS and Award BIOS |
 | `Fast VGA A0000 WC` | `Off` *(default)*, `On` | Faster Mode 13h writes (`Off` keeps strict Mode-X ordering) |
 | `Ethernet Link` & `ISA NE2000` | `Shared (eth0)`..`TAP`; `Off`, `IRQ 10/9/3` | Host NIC bridge and optional legacy DOS `0x300` `NE2000` alias |
+| `Shared Folder` | `On` *(default)*, `Off` | Uncacheable `0xCE000..0xCFFFF` window for `MISTERFS.EXE` host folder access |
 | `Aspect Ratio` & `Stereo Mix` | `Original` (4:3)..`[ARC2]`; `None`..`Mono` | Display aspect and stereo crossfeed |
 | `MT32-pi` *(auto-shown)* | Synth, Munt ROM, SoundFont 0..7, Reset Notes | Appears when an `MT32-pi` is detected on `USER_IO` |
 
@@ -58,13 +59,13 @@ All three bitstreams are compiled from the same unified RTL ([releases/README.md
 
 ## Hardware Accuracy, Tradeoffs & FPGA Fit
 
-I designed the CPU, x87/MMX unit, L2 cache, `430TX`/`PIIX4` chipset, Super I/O, `ET6000`/`MGA-2064W` video, audio, and `RTL8029AS` Ethernet blocks clean-sheet from original vendor datasheets and bus specifications, on verbatim `Template_MiSTer` (`sys/`). For deep architectural details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/P55C_CPU_ARCHITECTURE.md](docs/P55C_CPU_ARCHITECTURE.md).
+The CPU, x87/MMX unit, L2 cache, `430TX`/`PIIX4` chipset, Super I/O, `ET6000`/`MGA-2064W` video, audio, and `RTL8029AS` Ethernet blocks are designed clean-sheet from original vendor datasheets and bus specifications, running on verbatim `Template_MiSTer` (`sys/`). For deep architectural details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/P55C_CPU_ARCHITECTURE.md](docs/P55C_CPU_ARCHITECTURE.md).
 
 ### Key Tradeoffs & Known Limitations
 - **Single-issue vs. dual-issue `U+V`**: Uses a single-issue `80 MHz` pipeline with forwarding, BTB/RAS, and `256 KB` on-chip L2 so the complete PCI motherboard fits inside Cyclone V's `41,910` ALMs at high clock speed.
 - **`Pentium-PC_ET6000` speed tradeoffs**: Doubles authentic `P55C` L1 caches (`32 KB`/`32 KB` vs. `16 KB`/`16 KB`), adds an L2 stream prefetcher, and dedicates external SDRAM exclusively to `ET6000` video memory — omitting SDRAM-backed `EMU8000`/`GF1` wavetable audio in favor of `SB16 + OPL3 + MPU-401 + CD-DA`.
 - **80 MHz signoff vs. Turbo presets**: Strict 4-corner industrial timing closes at `80.0 MHz`. Higher Turbo presets (`85..120 MHz` ET6000, `85..100 MHz` Matrox) rely on room-temperature silicon margin; drop back toward `80 MHz` if any board shows instability.
-- **Stubs & scope**: `PIIX4` UHCI USB and `LM78` hardware monitor are register stubs for clean OS Plug-and-Play enumeration; Matrox `STORM` 3D is untextured Gouraud/Z-buffer matching original Millennium hardware; live Ethernet and multi-track Red Book CD-DA need `Main_MiSTer` Pentium-PC support (`#1490`).
+- **Stubs & scope**: `PIIX4` UHCI USB and `LM78` hardware monitor are register stubs for clean OS Plug-and-Play enumeration; Matrox `STORM` 3D is untextured Gouraud/Z-buffer matching original Millennium hardware; live Ethernet, multi-track Red Book CD-DA, and `MISTERFS` shared folders require matching `Main_MiSTer` HPS handlers.
 
 ### Cyclone V (`5CSEBA6U23I7`) Utilization & 4-Corner Timing (`0.000 ns` TNS)
 
@@ -72,7 +73,7 @@ Compiled in Quartus Prime `17.0.2` with multicorner TimeQuest analysis enabled a
 
 | Release Bitstream | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | DSPs (`/ 112`) | `80 MHz` `clk_cpu` Setup | Worst Setup (All Clocks) | Worst Hold |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`Pentium-PC_ET6000`** *(Seed 2)* | `41,417` (`99%`) | `40,251` | `553` (`100%`) | `44` (`39%`) | `+0.068 ns` | `+0.068 ns` *(`108 MHz` VRAM `+0.427 ns`)* | `+0.060 ns` |
+| **`Pentium-PC_ET6000`** *(Seed 59)* | `41,352` (`99%`) | `40,085` | `553` (`100%`) | `45` (`40%`) | `+0.195 ns` | `+0.077 ns` *(`148.5 MHz` HDMI; `108 MHz` VRAM `+0.428 ns`)* | `+0.092 ns` |
 | **`Pentium-PC`** *(AWE32, Seed 40)* | `40,779` (`97%`) | `38,128` | `539` (`97%`) | `51` (`46%`) | `+0.135 ns` | `+0.029 ns` *(`148.5 MHz` HDMI)* | `+0.109 ns` |
 | **`Pentium-PC_GUS`** *(GUS, Seed 60)* | `39,984` (`95%`) | `37,408` | `533` (`96%`) | `43` (`38%`) | `+0.053 ns` | `+0.053 ns` *(`clk_cpu`)* | `+0.117 ns` |
 

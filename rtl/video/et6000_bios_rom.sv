@@ -1065,20 +1065,19 @@ module et6000_bios_rom
 
     logic [13:0] rom_addr_q;
     logic [1:0]  rom_bank_s1_q;
-    logic [1:0]  rom_sub_s1_q, rom_sub_dly_q;
+    logic [1:0]  rom_sub_s1_q;
     logic [1:0]  rom_wait_cnt_q;
     logic [39:0] rom_b0_raw_q, rom_b1_raw_q, rom_b2_raw_q, rom_b3_raw_q;
-    logic [39:0] rom_bank_word_c, rom_bank_word_q;
+    logic [39:0] rom_bank_word_c;
     logic [9:0]  rom_word10_c, rom_word10_q;
 
     always_ff @(posedge clk_cpu) begin
-        rom_b0_raw_q    <= rom_b0[rom_addr_q[11:2]];
-        rom_b1_raw_q    <= rom_b1[rom_addr_q[11:2]];
-        rom_b2_raw_q    <= rom_b2[rom_addr_q[11:2]];
-        rom_b3_raw_q    <= rom_b3[rom_addr_q[11:2]];
+        rom_b0_raw_q <= rom_b0[rom_addr_q[11:2]];
+        rom_b1_raw_q <= rom_b1[rom_addr_q[11:2]];
+        rom_b2_raw_q <= rom_b2[rom_addr_q[11:2]];
+        rom_b3_raw_q <= rom_b3[rom_addr_q[11:2]];
 
-        rom_bank_word_q <= rom_bank_word_c;
-        rom_word10_q    <= rom_word10_c;
+        rom_word10_q <= rom_word10_c;
     end
 
     always_comb begin
@@ -1088,11 +1087,11 @@ module et6000_bios_rom
             2'd2:    rom_bank_word_c = rom_b2_raw_q;
             default: rom_bank_word_c = rom_b3_raw_q;
         endcase
-        case (rom_sub_dly_q)
-            2'd0:    rom_word10_c = rom_bank_word_q[9:0];
-            2'd1:    rom_word10_c = rom_bank_word_q[19:10];
-            2'd2:    rom_word10_c = rom_bank_word_q[29:20];
-            default: rom_word10_c = rom_bank_word_q[39:30];
+        case (rom_sub_s1_q)
+            2'd0:    rom_word10_c = rom_bank_word_c[9:0];
+            2'd1:    rom_word10_c = rom_bank_word_c[19:10];
+            2'd2:    rom_word10_c = rom_bank_word_c[29:20];
+            default: rom_word10_c = rom_bank_word_c[39:30];
         endcase
     end
 
@@ -1154,7 +1153,6 @@ module et6000_bios_rom
     always_ff @(posedge clk_cpu) begin
         rom_bank_s1_q  <= rom_addr_q[13:12];
         rom_sub_s1_q   <= rom_addr_q[1:0];
-        rom_sub_dly_q  <= rom_sub_s1_q;
 
         if (emit_en) begin
             stage_qw_q <= {emit_byte, stage_qw_q[63:8]};
@@ -1163,7 +1161,7 @@ module et6000_bios_rom
         if (rst) begin
             st_q           <= UP_WAIT_INIT;
             rom_addr_q     <= 14'd0;
-            rom_wait_cnt_q <= 2'd3;
+            rom_wait_cnt_q <= 2'd2;
             bit_cnt_q      <= 4'd0;
             match_len_q    <= 5'd0;
             out_cnt_q      <= 16'd0;
@@ -1198,7 +1196,7 @@ module et6000_bios_rom
                             bit_sr_q       <= rom_word10_q;
                             bit_cnt_q      <= 4'd10;
                             rom_addr_q     <= rom_addr_q + 14'd1;
-                            rom_wait_cnt_q <= 2'd3;
+                            rom_wait_cnt_q <= 2'd2;
                         end
                     end else begin
                         bit_sr_q  <= {bit_sr_q[8:0], 1'b0};

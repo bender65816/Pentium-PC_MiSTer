@@ -2,7 +2,8 @@
 // Copyright (c) 2026 bender
 //
 // 256 KB JEDEC 29EE020 BIOS Flash controller backed by DDR3_BIOS_BASE with
-// baked-in 256 KB Socket 7 SeaBIOS fallback and automatic HPS boot0.rom override.
+// baked-in 64 KB Socket 7 SeaBIOS fallback and automatic HPS boot0.rom override
+// (128 KB 29EE010 images auto-mirror to 0x20000..0x3FFFF; 256 KB images write flat).
 // Reference: Intel 82439TX (290559-001), PIIX4 (290562-001), SST 29EE020 Datasheet.
 
 module chipset_bios_flash
@@ -88,8 +89,9 @@ module chipset_bios_flash
         .rom_mem_rdata   (ddr_rsp.rdata)
     );
 
-    // ioctl BIOS download latch (16-bit word -> 64-bit DDR3_BIOS_BASE)
+    // ioctl BIOS download latch (16-bit word -> 64-bit DDR3_BIOS_BASE, auto-mirroring 0x00000..0x1FFFF)
     logic         ioctl_pend_q;
+    logic         ioctl_mirror_q;
     logic [14:0]  ioctl_word_q;
     logic [15:0]  ioctl_dout_q;
     logic [7:0]   ioctl_be_q;
@@ -125,7 +127,8 @@ module chipset_bios_flash
 
     // DDR3 request output
     always_comb begin
-        ddr_req = DDR3_REQ_IDLE;
+        ddr_req       = DDR3_REQ_IDLE;
+        ddr_req.wdata = lat_wdata_q;
         if (rom_mem_valid) begin
             ddr_req.valid    = 1'b1;
             ddr_req.we       = rom_mem_we;
@@ -151,7 +154,6 @@ module chipset_bios_flash
             ddr_req.valid    = 1'b1;
             ddr_req.we       = 1'b1;
             ddr_req.addr     = DDR3_BIOS_BASE + {14'd0, lat_word_q};
-            ddr_req.wdata    = lat_wdata_q;
             ddr_req.be       = lat_be_q;
             ddr_req.burstcnt = 8'd1;
         end
@@ -202,16 +204,18 @@ module chipset_bios_flash
             ddr_rvalid_q   <= 1'b0;
             id_rvalid_q    <= 1'b0;
             ioctl_pend_q   <= 1'b0;
+            ioctl_mirror_q <= 1'b0;
             ioctl_word_q   <= 15'd0;
             ioctl_be_q     <= 8'h00;
         end else begin
             ddr_rvalid_q <= (fsm_q == F_DDR_RD_DAT) && ddr_rsp.rvalid;
             id_rvalid_q  <= (fsm_q == F_ID_RD);
 
-            // ioctl download to DDR3
+            // ioctl download to DDR3 (mirror lower 128 KB writes into upper 128 KB for 1-Mbit ROMs)
             if (ioctl_hit) begin
-                ioctl_pend_q <= 1'b1;
-                ioctl_word_q <= bios_ioctl.addr[17:3];
+                ioctl_pend_q   <= 1'b1;
+                ioctl_mirror_q <= ~bios_ioctl.addr[17];
+                ioctl_word_q   <= bios_ioctl.addr[17:3];
                 case (bios_ioctl.addr[2:1])
                     2'd0:    ioctl_be_q <= 8'b0000_0011;
                     2'd1:    ioctl_be_q <= 8'b0000_1100;
@@ -219,7 +223,12 @@ module chipset_bios_flash
                     default: ioctl_be_q <= 8'b1100_0000;
                 endcase
             end else if (ioctl_pend_q && !rom_mem_valid && ddr_rsp.ready) begin
-                ioctl_pend_q <= 1'b0;
+                if (ioctl_mirror_q) begin
+                    ioctl_mirror_q   <= 1'b0;
+                    ioctl_word_q[14] <= 1'b1;
+                end else begin
+                    ioctl_pend_q     <= 1'b0;
+                end
             end
 
             // Page-program idle timeout

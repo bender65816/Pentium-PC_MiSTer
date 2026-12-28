@@ -29,6 +29,7 @@ module pentium_pc_top
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,
     input  logic [1:0]       cfg_isa_ne2k,
+    input  logic             cfg_sharefs_en,
     input  aud_mode_e        aud_mode,
     input  logic [64:0]      hps_rtc,
 
@@ -106,6 +107,7 @@ module pentium_pc_top
     logic        cfg_id_440fx_q;
     logic [2:0]  cfg_ram_sz_q;
     logic [1:0]  cfg_isa_ne2k_q;
+    logic        cfg_sharefs_en_q;
     aud_mode_e   aud_mode_q;
     logic [31:0] uart_speed_q;
 
@@ -117,6 +119,7 @@ module pentium_pc_top
         cfg_id_440fx_q     <= cfg_id_440fx;
         cfg_ram_sz_q       <= cfg_ram_sz;
         cfg_isa_ne2k_q     <= cfg_isa_ne2k;
+        cfg_sharefs_en_q   <= cfg_sharefs_en;
         aud_mode_q         <= aud_mode;
         uart_speed_q       <= uart_speed;
     end
@@ -327,22 +330,22 @@ module pentium_pc_top
 
     isa_rsp_t      isa_rsp_sio_lat;
     logic          sio_claim_lat_q;
-    logic [31:0]   sio_rdata_lat_q;
+    logic [7:0]    sio_rbyte_lat_q;
 
     always_ff @(posedge clk_cpu) begin
         if (sub_rst_other_q) begin
             sio_claim_lat_q <= 1'b0;
-            sio_rdata_lat_q <= 32'd0;
+            sio_rbyte_lat_q <= 8'd0;
         end else if (!pci_ce) begin
             sio_claim_lat_q <= isa_rsp_sio.claim;
-            sio_rdata_lat_q <= isa_rsp_sio.rdata;
+            sio_rbyte_lat_q <= isa_rsp_sio.rdata[7:0];
         end
     end
 
     always_comb begin
         isa_rsp_sio_lat       = isa_rsp_sio;
         isa_rsp_sio_lat.claim = sio_claim_lat_q;
-        isa_rsp_sio_lat.rdata = sio_rdata_lat_q;
+        isa_rsp_sio_lat.rdata = sio_claim_lat_q ? {4{sio_rbyte_lat_q}} : 32'd0;
     end
 
     assign pirq_n         = {nic_intb_n, 2'b11, mga_inta_n};
@@ -391,6 +394,7 @@ module pentium_pc_top
         .cfg_cpu_freq  (cfg_cpu_freq_q),
         .cfg_id_440fx  (cfg_id_440fx_q),
         .cfg_ram_sz    (cfg_ram_sz_q),
+        .cfg_sharefs_en(cfg_sharefs_en_q),
         .hps_rtc       (hps_rtc),
         .bios_ioctl    (rom_ioctl_eff),
         .bios_wait     (bios_wait),

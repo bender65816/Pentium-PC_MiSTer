@@ -440,7 +440,11 @@ module p55c_sys_exec
                         use_ldt = s_in[2];
                         fvec    = (s1_u_imm4_q[1:0] == 2'd3) ? EXC_TS : EXC_GP;
 
-                        if (s1_u_imm4_q[2] && cpl != 2'd0) begin
+                        if (s1_u_imm4_q[2] && !pm) begin
+                            fault_valid   = 1'b1;
+                            fault_vec     = EXC_UD;
+                            fault_has_err = 1'b0;
+                        end else if (s1_u_imm4_q[2] && cpl != 2'd0) begin
                             fault_valid = 1'b1;
                         end else if (s_in[15:2] == 14'd0) begin
                             if (s1_u_imm4_q[1:0] == 2'd1) begin
@@ -909,8 +913,13 @@ module p55c_sys_exec
                     4'd11: begin
                         fl_new = (s1_op_a_q & 32'h003F_7FD5) | 32'h0000_0002;
                         if (s1_op_b_q[1:0] == 2'd1) fl_new[FL_NT] = 1'b1;
+                        uzf          = fl_new[FL_VM];
                         flags_wr_en  = 1'b1;
                         flags_wr_val = fl_new;
+                        if (fl_new[FL_VM]) begin
+                            cpl_wr_en  = 1'b1;
+                            cpl_wr_val = 2'd3;
+                        end
                     end
                     default: ;
                 endcase

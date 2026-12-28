@@ -177,7 +177,7 @@ module audio_subsys
         if (ENABLE_AWE32 || !ENABLE_GUS) begin : gen_pnp
             sb16_awe_pnp #(
                 .ENABLE_EMU8000 (ENABLE_AWE32),
-                .USE_MLAB       (USE_MLAB)
+                .USE_MLAB       (1'b0)
             ) u_pnp (
                 .clk_cpu     (clk_cpu),
                 .pci_ce      (pci_ce),
@@ -941,7 +941,7 @@ module audio_subsys
     logic signed [15:0] opl3_l, opl3_r;
 
     ymf262_opl3 #(
-        .USE_MLAB (USE_MLAB)
+        .USE_MLAB (1'b0)
     ) u_opl3 (
         .clk_aud   (clk_aud),
         .rst_aud   (dev_rst_aud),

@@ -34,36 +34,36 @@ For detailed internal bus contracts, clock domain rules, and pipeline microarchi
 
 All three release bitstreams are compiled from the same unified RTL repository in Quartus Prime `17.0.2 Build 602` (`PentiumPC.qsf`, `PentiumPC_GUS.qsf` with `PENTIUM_SOUND_GUS=1`, and `PentiumPC_ET6000.qsf` with `PENTIUM_VIDEO_ET6000=1`) and close **172 / 172** TimeQuest checks (`WNS >= 0.000 ns`, `TNS = 0.000 ns`, `0` M10K drops) across all four PVT corners (`Slow 1100mV 100C`, `Slow 1100mV -40C`, `Fast 1100mV 100C`, `Fast 1100mV -40C`) at `80.0 MHz` `clk_cpu`, `108.0 MHz` `clk_vga`, `108.0 MHz` (`PentiumPC_ET6000.rbf`) or `90.3168 MHz` (Matrox builds) `clk_sdram`, `45.1584 MHz` `clk_aud`, and `148.54 MHz` `clk_hdmi`.
 
-| Metric | `PentiumPC.rbf` (AWE32, Seed 40) | `PentiumPC_GUS.rbf` (GUS, Seed 60) | `PentiumPC_ET6000.rbf` (ET6000, Seed 2) | Cyclone V Limit |
+| Metric | `PentiumPC.rbf` (AWE32, Seed 40) | `PentiumPC_GUS.rbf` (GUS, Seed 60) | `PentiumPC_ET6000.rbf` (ET6000, Seed 59) | Cyclone V Limit |
 |---|---:|---:|---:|---:|
-| **ALMs** | `40,779` (`97%`) | `39,984` (`95%`) | `41,417` (`99%`) | `41,910` |
-| **Registers** | `38,128` | `37,408` | `40,251` | — |
+| **ALMs** | `40,779` (`97%`) | `39,984` (`95%`) | `41,352` (`99%`) | `41,910` |
+| **Registers** | `38,128` | `37,408` | `40,085` | — |
 | **M10K RAM Blocks** | `539` (`97%`, `0` drops) | `533` (`96%`, `0` drops) | `553` (`100%`, `0` drops) | `553` |
-| **Block Memory Bits** | `3,865,711` (`68%`) | `3,831,799` (`68%`) | `4,442,255` (`78%`) | `5,662,720` |
-| **DSP Blocks** | `51` (`46%`) | `43` (`38%`) | `44` (`39%`) | `112` |
+| **Block Memory Bits** | `3,865,711` (`68%`) | `3,831,799` (`68%`) | `4,412,384` (`78%`) | `5,662,720` |
+| **DSP Blocks** | `51` (`46%`) | `43` (`38%`) | `45` (`40%`) | `112` |
 | **PLLs** | `5` (`83%`) | `5` (`83%`) | `5` (`83%`) | `6` |
 | **4-Corner STA Checks Passed** | `172 / 172` (`TNS = 0.000 ns`) | `172 / 172` (`TNS = 0.000 ns`) | `172 / 172` (`TNS = 0.000 ns`) | `172` |
-| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.135 ns`** *(Slow 100C; `+0.139 ns` Slow -40C)* | **`+0.053 ns`** *(Slow 100C; `+0.125 ns` Slow -40C)* | **`+0.068 ns`** *(Slow -40C; `+0.243 ns` Slow 100C)* | `>= 0.000 ns` |
-| **`clk_sdram` / `clk_vga` Setup WNS** | **`+0.924 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.701 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.427 ns`** *(`108.0 MHz` `pll_vram`, Slow 100C)* | `>= 0.000 ns` |
-| **`148.54 MHz` `pll_hdmi` Setup WNS** | **`+0.029 ns`** *(Slow -40C; `+0.124 ns` Slow 100C)* | **`+0.055 ns`** *(Slow -40C; `+0.368 ns` Slow 100C)* | **`+0.297 ns`** *(Slow 100C; `+0.313 ns` Slow -40C)* | `>= 0.000 ns` |
-| **Worst Setup WNS (All Clocks)** | **`+0.029 ns`** *(Slow -40C, `pll_hdmi`)* | **`+0.053 ns`** *(Slow 100C, `clk_cpu`)* | **`+0.068 ns`** *(Slow -40C, `clk_cpu`)* | `>= 0.000 ns` |
-| **Worst Hold WNS (All Clocks)** | **`+0.109 ns`** *(Fast -40C, `clk_cpu`)* | **`+0.117 ns`** *(Fast -40C, `clk_aud`/`clk_vga`; `clk_cpu +0.121 ns`)* | **`+0.060 ns`** *(Fast -40C, `clk_cpu`; `clk_aud +0.234 ns`)* | `>= 0.000 ns` |
-| **Worst Recovery / Removal / MPW** | `+3.450` / `+0.546` / `+0.461 ns` | `+3.575` / `+0.497` / `+0.461 ns` | `+3.441` / `+0.346` / `+0.625 ns` | `>= 0.000 ns` |
+| **`80.0 MHz` `clk_cpu` Setup WNS** | **`+0.135 ns`** *(Slow 100C; `+0.139 ns` Slow -40C)* | **`+0.053 ns`** *(Slow 100C; `+0.125 ns` Slow -40C)* | **`+0.195 ns`** *(Slow 100C; `+0.225 ns` Slow -40C)* | `>= 0.000 ns` |
+| **`clk_sdram` / `clk_vga` Setup WNS** | **`+0.924 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.701 ns`** *(`90.32 MHz` SDRAM, Slow 100C)* | **`+0.428 ns`** *(`108.0 MHz` `pll_vram`, Slow 100C)* | `>= 0.000 ns` |
+| **`148.54 MHz` `pll_hdmi` Setup WNS** | **`+0.029 ns`** *(Slow -40C; `+0.124 ns` Slow 100C)* | **`+0.055 ns`** *(Slow -40C; `+0.368 ns` Slow 100C)* | **`+0.077 ns`** *(Slow -40C; `+0.227 ns` Slow 100C)* | `>= 0.000 ns` |
+| **Worst Setup WNS (All Clocks)** | **`+0.029 ns`** *(Slow -40C, `pll_hdmi`)* | **`+0.053 ns`** *(Slow 100C, `clk_cpu`)* | **`+0.077 ns`** *(Slow -40C, `pll_hdmi`)* | `>= 0.000 ns` |
+| **Worst Hold WNS (All Clocks)** | **`+0.109 ns`** *(Fast -40C, `clk_cpu`)* | **`+0.117 ns`** *(Fast -40C, `clk_aud`/`clk_vga`; `clk_cpu +0.121 ns`)* | **`+0.092 ns`** *(Fast -40C, `pll_vram`)* | `>= 0.000 ns` |
+| **Worst Recovery / Removal / MPW** | `+3.450` / `+0.546` / `+0.461 ns` | `+3.575` / `+0.497` / `+0.461 ns` | `+3.945` / `+0.572` / `+0.625 ns` | `>= 0.000 ns` |
 
 ---
 
 ## ROM Layout & Building Firmware
 
-Place optional firmware ROM overrides in `/media/fat/games/Pentium-PC/` on the MiSTer SD card. All three bitstreams include a baked-in `256 KB` Socket 7 SeaBIOS image (`rel-1.16.3`) unpacked from on-chip M10Ks into `DDR3_BIOS_BASE` at power-on reset, and automatically override it whenever `/media/fat/games/Pentium-PC/boot0.rom` (such as retail Award Modular BIOS v4.51PG) is present:
+Place optional firmware ROM overrides in `/media/fat/games/Pentium-PC/` on the MiSTer SD card. All three bitstreams include a baked-in `64 KB` Socket 7 SeaBIOS image (`rel-1.16.3`, `0xF0000..0xFFFFF`) unpacked from on-chip M10Ks into `DDR3_BIOS_BASE` at power-on reset, and automatically override it whenever a `128 KB` or `256 KB` `/media/fat/games/Pentium-PC/boot0.rom` (such as retail Award Modular BIOS v4.51PG) is present:
 
 | File | Size | `ioctl_index` | Used By | Purpose |
 |---|---:|---:|---|---|
-| `/media/fat/games/Pentium-PC/boot0.rom` | `256 KB` | `0x00` | All 3 `.rbf` builds *(optional)* | Optional external System BIOS override (retail 256 KB Socket 7 Intel 430TX Award Modular BIOS v4.51PG or custom `boot0.rom`); when absent, the baked-in `256 KB` Socket 7 SeaBIOS boots automatically |
+| `/media/fat/games/Pentium-PC/boot0.rom` | `128 KB` or `256 KB` | `0x00` | All 3 `.rbf` builds *(optional)* | Optional external System BIOS override (retail 128 KB or 256 KB Socket 7 Intel 430TX Award Modular BIOS v4.51PG or custom `boot0.rom`; 128 KB images auto-mirror across `0x00000..0x3FFFF`); when absent, the baked-in `64 KB` Socket 7 SeaBIOS boots automatically |
 | `/media/fat/games/Pentium-PC/boot1.rom` | `64 KB` | `0x40` | `PentiumPC.rbf`, `PentiumPC_GUS.rbf` | Matrox `MGA-2064W` PCI VGA / VESA VBE 2.0 Option ROM (`102B:0519`); automatically ignored by `PentiumPC_ET6000.rbf` |
 | `/media/fat/games/Pentium-PC/boot2.rom` | `1 MB` | `0x80` | `PentiumPC.rbf` *(optional)* | Creative `EMU8000` 1 MB General MIDI Wave ROM; automatically ignored by `PentiumPC_GUS.rbf` and `PentiumPC_ET6000.rbf` |
 
 > [!NOTE]
-> - **Baked-In SeaBIOS & Automatic `boot0.rom` Override**: On cold boot, `rtl/chipset/seabios_bios_rom.sv` unpacks a baked-in `256 KB` Socket 7 SeaBIOS (`rel-1.16.3`, recognizing both `440FX` and `430TX` Northbridge IDs) from `32` M10Ks (`8 x 1024x40`) into `DDR3_BIOS_BASE` (`0x2480_0000..0x2483_FFFF`), so `PentiumPC_ET6000.rbf` boots out of the box with zero external ROM files. If `/media/fat/games/Pentium-PC/boot0.rom` (e.g. retail Award Modular BIOS v4.51PG) is present, MiSTer's `ioctl_index 0x00` download aborts/overwrites the baked-in SeaBIOS and boots `boot0.rom` instead.
+> - **Baked-In `64 KB` SeaBIOS & Automatic `128 KB` / `256 KB` `boot0.rom` Override**: On cold boot, `rtl/chipset/seabios_bios_rom.sv` unpacks a baked-in `64 KB` Socket 7 SeaBIOS (`rel-1.16.3`, recognizing both `440FX` and `430TX` Northbridge IDs and keeping `0xD0000..0xEFFFF` completely clear for `EMM386` upper memory blocks) from `29` M10Ks into `DDR3_BIOS_BASE` (`0x2480_0000..0x2483_FFFF`), so `PentiumPC_ET6000.rbf` boots out of the box with zero external ROM files. If `/media/fat/games/Pentium-PC/boot0.rom` (`128 KB` or `256 KB`, e.g. retail Award Modular BIOS v4.51PG) is present, MiSTer's `ioctl_index 0x00` download aborts/overwrites the baked-in SeaBIOS (mirroring `< 128 KB` offsets to `0x20000..0x3FFFF` automatically) and boots `boot0.rom` instead.
 > - **`PentiumPC_ET6000.rbf` Built-In VBE 2.0 Video BIOS**: `PentiumPC_ET6000.rbf` only checks for optional `boot0.rom` in `/media/fat/games/Pentium-PC/` and automatically ignores `boot1.rom` and `boot2.rom` if they are present in the folder. During power-on reset, `PentiumPC_ET6000.rbf` unpacks its built-in `32 KB` Tseng Labs `ET6000` VBE 2.0 Option ROM (`100C:3208`) from on-chip M10Ks into external SDRAM (`0x40_0000..0x40_FFFF`) before releasing CPU reset.
 > - **External MiSTer SDRAM Module Requirement**: An external MiSTer SDRAM module (`32 MB` or `128 MB`) is **required** on `PentiumPC_ET6000.rbf` for `ET6000` `4 MB` MDRAM video memory, and on `PentiumPC.rbf` / `PentiumPC_GUS.rbf` for `EMU8000` and `GF1` wavetable memory.
 > - **Optional `boot2.rom` on `PentiumPC.rbf`**: `PentiumPC.rbf` boots cleanly without `boot2.rom`; `SB16` digital PCM, `YMF262` OPL3 FM, and RAM-loaded `EMU8000` samples/SoundFonts continue to work normally while built-in General MIDI ROM patches stay silent.
@@ -75,7 +75,7 @@ The repository includes [`fw/build_seabios.sh`](fw/build_seabios.sh) to fetch an
 ```bash
 ./fw/build_seabios.sh
 # Outputs:
-#   fw/roms/boot0.rom (256 KB system BIOS)
+#   fw/roms/boot0.rom (256 KB image carrying 64 KB system BIOS in 0xF0000..0xFFFFF)
 #   fw/roms/boot1.rom (64 KB VBE 2.0 Option ROM for 102B:0519)
 ```
 
@@ -104,6 +104,7 @@ The build script patches SeaBIOS to recognize both Intel `82441FX` (`0x1237`) an
 - **`Fast VGA A0000 WC`**: `Off` *(default)*, `On`. Enables an optional 64-bit write-combining fastpath for linear `0xA0000` Mode 13h titles while keeping `Off` as the power-on default for strict planar Mode-X / VGA latch ordering.
 - **`Ethernet Link`**: `Shared (eth0)` *(default)*, `Off`, `Dedicated (eth1)`, `MACVLAN`, `TAP`. Configures how the `RTL8029AS` / `NE2000` NIC's `0x1FF0_0000` DDR3 ring mailbox attaches to the HPS Ethernet bridge across all three bitstreams.
 - **`ISA NE2000 (0x300)`**: `Off` *(default)*, `IRQ 10`, `IRQ 9`, `IRQ 3`. Exposes an optional legacy ISA `0x300..0x31F` `NE2000` I/O & IRQ alias sharing the `DP8390` engine and `16 KB` packet ring for classic DOS `NE2000.COM` packet and IPX drivers while remaining completely unclaimed when set to `Off`.
+- **`Shared Folder`**: `On` *(default)*, `Off`. Maps physical `0x000CE000..0x000CFFFF` (`8 KB` UMA window) uncacheably (`KEN# = 1`) to HPS DDR3 `0x300CE000..0x300CFFFF` for MiSTer `MISTERFS.EXE` DOS host shared-folder access; set to `Off` to return `0xCE000..0xCFFFF` to normal `430TX` `PAM4` control.
 - **`Aspect Ratio`**: `Original` (4:3), `Full Screen`, `[ARC1]`, `[ARC2]`.
 - **`Stereo Mix`**: `None`, `25%`, `50%`, `100% (Mono)`.
 - **`Reset PC`**: Asserts platform soft-reset, safely draining in-flight DDR3 bursts, silencing audio engines while preserving `boot2.rom` / unpacked Option ROM state in SDRAM, and blanking video immediately.
@@ -123,11 +124,11 @@ The build script patches SeaBIOS to recognize both Intel `82441FX` (`0x1237`) an
 - **Verbatim `Template_MiSTer` Framework**: The `sys/` directory is kept unmodified from `Template_MiSTer`, and HPS DDR3 allocations strictly avoid the `ascal` HDMI framebuffer window (`0x2000_0000..0x207F_FFFF`).
 
 ### Candid Cyclone V Engineering Tradeoffs & Gaps
-1. **Three Purpose-Built `.rbf` Bitstreams from Unified RTL**: Fitting the `P55C` CPU, 80-bit x87/MMX, `256 KB` on-chip L2, `430TX`/`PIIX4`, Super I/O, PCI SVGA accelerator, `RTL8029AS`/ISA `NE2000` Ethernet, Red Book CD-DA, baked-in `256 KB` SeaBIOS, audio subsystem, and MiSTer `ascal` framework inside Cyclone V's `41,910` ALMs (`95%–99%`) and `553` M10Ks (`96%–100%`) requires splitting the release builds along clear workload lines: `PentiumPC.rbf` (Workstation AWE32 + Matrox + Ethernet), `PentiumPC_GUS.rbf` (Workstation GUS + SB16 + Matrox + Ethernet), and `PentiumPC_ET6000.rbf` (DOS Performance `ET6000` + `SB16 + OPL3` + Ethernet).
+1. **Three Purpose-Built `.rbf` Bitstreams from Unified RTL**: Fitting the `P55C` CPU, 80-bit x87/MMX, `256 KB` on-chip L2, `430TX`/`PIIX4`, Super I/O, PCI SVGA accelerator, `RTL8029AS`/ISA `NE2000` Ethernet, Red Book CD-DA, baked-in `64 KB` SeaBIOS, audio subsystem, and MiSTer `ascal` framework inside Cyclone V's `41,910` ALMs (`95%–99%`) and `553` M10Ks (`96%–100%`) requires splitting the release builds along clear workload lines: `PentiumPC.rbf` (Workstation AWE32 + Matrox + Ethernet), `PentiumPC_GUS.rbf` (Workstation GUS + SB16 + Matrox + Ethernet), and `PentiumPC_ET6000.rbf` (DOS Performance `ET6000` + `SB16 + OPL3` + Ethernet).
 2. **`PentiumPC_ET6000.rbf` (`DOS_ULTIMATE=1`) Cache & Peripheral Tradeoffs**: To maximize DOS real-mode/protected-mode game frame rates and VESA LFB bandwidth, `PentiumPC_ET6000.rbf` enlarges the CPU caches to `32 KB` L1I + `32 KB` L1D (with hardware page-color `[12]` alias tracking for PIPT residency) and a `1024`-entry BTB — double an authentic `P55C`'s `16 KB` / `16 KB` L1 caches — while adding a hardware next-line L2 stream prefetcher, an extra `M2A/M2B` pipeline stage, and a 5-DSP x87/MMX pipeline. To give the `ET6000`'s `12`-M10K MDRAM engine 100% dedicated `108.0 MHz` 4-bank interleaved external GPIO SDRAM bandwidth and give the `256 KB` L2 cache a direct zero-arbiter connection to HPS DDR3, SDRAM-backed `EMU8000`/`GF1` wavetable synthesis is omitted in `PentiumPC_ET6000.rbf` (while `SB16 DSP v4.05` PnP, `YMF262` OPL3, `MPU-401` external MIDI, Red Book CD-DA, and `RTL8029AS` PCI + ISA `0x300` `NE2000` Ethernet remain active, with single-beat `0x1FF0_0000` NIC mailbox transfers routed through lowest-priority chipset read slot `2'd3` for zero added L2 miss cycles). Use `PentiumPC.rbf` or `PentiumPC_GUS.rbf` when strict `16 KB`/`16 KB` `P55C` L1 sizing, `8 MB` Matrox `MGA-2064W` 3D/GUI acceleration, or `EMU8000`/`GF1` wavetable audio is desired.
 3. **In-Order Single-Issue Pipeline vs. Dual-Issue `U+V`**: Full variable-length x86 `U+V` dual-issue decode and dual-ported L1D would consume `~7,000–9,000` extra ALMs on Cyclone V and roughly halve `fmax`. The single-issue pipeline at `80.0 MHz` (8-stage on Matrox builds; 9-stage `M2A/M2B` retimed on `PentiumPC_ET6000.rbf`) with `0-cycle` load-use forwarding, BTB/RAS, and `256 KB` on-chip L2 achieves higher real-world throughput while fitting alongside the full PCI motherboard.
 4. **SeaBIOS Virtual-8086 `INT 13h` PIO Fallback**: Unmodified SeaBIOS attempts `SFF-8038i` Bus-Master DMA even when `INT 13h` is invoked from Virtual-8086 mode (such as during Windows 95 real-mode/V86 disk accesses), where `ES:BX` is a paged linear address rather than a physical PRDT address. [`fw/build_seabios.sh`](fw/build_seabios.sh) patches SeaBIOS to fall back to PIO whenever `CR0.PE = 1`.
-5. **Overclocked Turbo Presets (`85..100 MHz` Matrox / `85..120 MHz` ET6000)**: Strict 4-corner TimeQuest signoff across all three bitstreams is at `80.0 MHz` `clk_cpu` (`+0.243 ns` Slow 100C / `+0.068 ns` Slow -40C `clk_cpu` setup slack on `PentiumPC_ET6000.rbf`). The `85..100 MHz` (Matrox) and `85..120 MHz` (`PentiumPC_ET6000.rbf`) OSD Turbo presets rely on positive silicon margin on individual DE10-Nano boards; drop back toward `80 MHz` if instability occurs (especially under 32-bit paged OSes such as Windows 95).
+5. **Overclocked Turbo Presets (`85..100 MHz` Matrox / `85..120 MHz` ET6000)**: Strict 4-corner TimeQuest signoff across all three bitstreams is at `80.0 MHz` `clk_cpu` (`+0.195 ns` Slow 100C / `+0.225 ns` Slow -40C `clk_cpu` setup slack on `PentiumPC_ET6000.rbf`). The `85..100 MHz` (Matrox) and `85..120 MHz` (`PentiumPC_ET6000.rbf`) OSD Turbo presets rely on positive silicon margin on individual DE10-Nano boards; drop back toward `80 MHz` if instability occurs (especially under 32-bit paged OSes such as Windows 95).
 6. **Peripheral Stubs & Scope Limits**:
    - `PIIX4` Fn 2 UHCI USB (`00:01.2`) and `LM78` hardware monitor (`0x295/0x296`) are register-level stubs for clean OS Plug-and-Play enumeration; there is no live USB host controller or analog sensor block.
    - Matrox `MGA-2064W` `STORM` implements hardware 2D acceleration and untextured 3D Gouraud/Z-buffer rendering matching original Millennium silicon (hardware texture mapping was not part of the MGA-2064W).

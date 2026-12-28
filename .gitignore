@@ -9,6 +9,7 @@ qmegawiz_errors_log.txt
 *.bak
 *.orig
 *.rbf
+!releases/*.rbf
 *.sof
 *.pof
 *.rpt

@@ -86,31 +86,26 @@ module sio_fifo_m10k #(
     assign rdata = byp_en_q ? byp_data_q : ram_q;
 
     always_ff @(posedge clk) begin
+        if (do_push) byp_data_q <= wdata;
+
         if (rst || clr) begin
-            rptr_q     <= 4'd0;
-            wptr_q     <= 4'd0;
-            cnt_q      <= 5'd0;
-            byp_en_q   <= 1'b0;
-            byp_data_q <= '0;
+            rptr_q   <= 4'd0;
+            wptr_q   <= 4'd0;
+            cnt_q    <= 5'd0;
+            byp_en_q <= 1'b0;
         end else if (single_mode) begin
             rptr_q <= 4'd0;
             if (do_push) begin
-                wptr_q     <= 4'd1;
-                cnt_q      <= 5'd1;
-                byp_en_q   <= 1'b1;
-                byp_data_q <= wdata;
+                wptr_q   <= 4'd1;
+                cnt_q    <= 5'd1;
+                byp_en_q <= 1'b1;
             end else if (do_pop) begin
                 wptr_q   <= 4'd0;
                 cnt_q    <= 5'd0;
                 byp_en_q <= 1'b0;
             end
         end else begin
-            if (do_push && (ram_waddr == ram_raddr)) begin
-                byp_en_q   <= 1'b1;
-                byp_data_q <= wdata;
-            end else begin
-                byp_en_q <= 1'b0;
-            end
+            byp_en_q <= do_push && (ram_waddr == ram_raddr);
 
             if (do_push) begin
                 wptr_q <= wptr_q + 4'd1;

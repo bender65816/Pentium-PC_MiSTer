@@ -1422,11 +1422,17 @@ int main(int argc, char** argv) {
     kbc_aux_cmd(0xF3); kbc_aux_cmd(200);
     kbc_aux_cmd(0xF3); kbc_aux_cmd(100);
     kbc_aux_cmd(0xF3); kbc_aux_cmd(80);
-    // Get Device ID (0xF2) -> expect ACK 0xFA then ID 0x03
+    auto kbc_read_obf = [&]() -> uint8_t {
+        for (int i = 0; i < 4000; ++i) {
+            if (env.io_inb(0x64) & 0x01u) return env.io_inb(0x60);
+            for (int t = 0; t < 20; ++t) env.tick();
+        }
+        return 0;
+    };
+    // Get Device ID (0xF2) -> expect ACK 0xFA then ID 0x03 (OBF inter-byte holdoff = 24000 pci_ce)
     env.io_outb(0x64, 0xD4); env.io_outb(0x60, 0xF2);
-    uint8_t m_ack = 0, m_id = 0;
-    for (int i = 0; i < 400; ++i) { if (env.io_inb(0x64) & 1u) { m_ack = env.io_inb(0x60); break; } env.tick(); }
-    for (int i = 0; i < 400; ++i) { if (env.io_inb(0x64) & 1u) { m_id  = env.io_inb(0x60); break; } env.tick(); }
+    uint8_t m_ack = kbc_read_obf();
+    uint8_t m_id  = kbc_read_obf();
     if (env.dut.sb_intr) { (void)env.host_inta(); env.io_outb(0xA0, 0x20); env.io_outb(0x20, 0x20); }
     env.check(m_ack == 0xFAu && m_id == 0x03u, "T4b: 8042 ImPS/2 IntelliMouse magic knock returns Device ID 0x03");
 
@@ -1441,7 +1447,7 @@ int main(int argc, char** argv) {
     uint8_t m_flags = 0x29u; // bit0=Lbtn, bit3=1, bit5=Ysign(-)
     env.dut.ps2_mouse     = (uint32_t(env.ps2_mouse_tog) << 24) | (uint32_t(uint8_t(-5)) << 16) | (uint32_t(12u) << 8) | m_flags;
     env.dut.ps2_mouse_ext = 0x0003u; // dz = +3
-    for (int i = 0; i < 300 && !env.dut.sb_intr; ++i) env.tick();
+    for (int i = 0; i < 60000 && !env.dut.sb_intr; ++i) env.tick();
 
     env.check(env.dut.sb_intr != 0, "T4b: ImPS/2 mouse packet asserted IRQ12");
     uint8_t mouse_vec = env.host_inta();
@@ -1450,10 +1456,7 @@ int main(int argc, char** argv) {
 
     uint8_t pkt[4] = {};
     for (int b = 0; b < 4; ++b) {
-        for (int i = 0; i < 400; ++i) {
-            if (env.io_inb(0x64) & 0x01u) { pkt[b] = env.io_inb(0x60); break; }
-            env.tick();
-        }
+        pkt[b] = kbc_read_obf();
         if (env.dut.sb_intr) { (void)env.host_inta(); env.io_outb(0xA0, 0x20); env.io_outb(0x20, 0x20); }
     }
     env.check((pkt[0] & 0x09u) == 0x09u && pkt[1] == 12u && int8_t(pkt[2]) == -5 && pkt[3] == 3u,

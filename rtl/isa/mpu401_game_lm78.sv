@@ -510,36 +510,11 @@ module mpu401_game_lm78 #(
         end
     end
 
-    generate
-        if (!USE_MLAB) begin : gen_trk_m10k
-            (* ramstyle = "M10K" *) logic [9:0] trk_ram [0:7];
-            always_ff @(posedge clk_cpu) begin
-                if (trk_we_c) trk_ram[trk_waddr_c] <= trk_wdata_c;
-                trk_ram_q <= trk_ram[trk_raddr_c];
-            end
-        end else begin : gen_trk_mlab
-            (* ramstyle = "MLAB, no_rw_check" *) logic [9:0] trk_ram [0:7];
-            logic       trk_wp_q;
-            logic [2:0] trk_wa_q;
-            logic [9:0] trk_wd_q;
-
-            always_ff @(posedge clk_cpu) begin
-                if (trk_wp_q) trk_ram[trk_wa_q] <= trk_wd_q;
-                if (trk_we_c) begin
-                    trk_wa_q <= trk_waddr_c;
-                    trk_wd_q <= trk_wdata_c;
-                end
-                trk_ram_q <= (trk_we_c && (trk_waddr_c == trk_raddr_c)) ? trk_wdata_c :
-                             (trk_wp_q && (trk_wa_q    == trk_raddr_c)) ? trk_wd_q    :
-                                                                          trk_ram[trk_raddr_c];
-            end
-
-            always_ff @(posedge clk_cpu) begin
-                if (rst) trk_wp_q <= 1'b0;
-                else     trk_wp_q <= trk_we_c;
-            end
-        end
-    endgenerate
+    (* ramstyle = "M10K" *) logic [9:0] trk_ram [0:7];
+    always_ff @(posedge clk_cpu) begin
+        if (trk_we_c) trk_ram[trk_waddr_c] <= trk_wdata_c;
+        trk_ram_q <= trk_ram[trk_raddr_c];
+    end
 
     always_ff @(posedge clk_cpu) begin
         if (rst) begin

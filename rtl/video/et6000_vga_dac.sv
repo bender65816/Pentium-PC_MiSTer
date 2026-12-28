@@ -127,9 +127,7 @@ module et6000_vga_dac
     logic        io_rd_is_clkdac_q;
     logic [7:0]  dac_widx_q, dac_ridx_q, lat_dac_ridx_q, dac_tmp_r_q, dac_tmp_g_q, dac_pixmask_q;
 
-    (* ramstyle = "M10K" *) logic [7:0]  pal_r_ram   [0:255];
-    (* ramstyle = "M10K" *) logic [7:0]  pal_g_ram   [0:255];
-    (* ramstyle = "M10K" *) logic [7:0]  pal_b_ram   [0:255];
+    (* ramstyle = "M10K" *) logic [23:0] pal_vga_ram [0:255];
     (* ramstyle = "M10K" *) logic [23:0] pal_cpu_ram [0:255];
 
     logic        pal_wr_en;
@@ -137,21 +135,18 @@ module et6000_vga_dac
     logic [23:0] pal_cpu_raw_q, pal_cpu_q;
     logic [7:0]  vga_lut_r_q, vga_lut_g_q, vga_lut_b_q;
     wire  [7:0]  pal_m10k_raddr = (io_rd_st_q == 2'd0) ? dac_ridx_q : lat_dac_ridx_q;
+    wire  [1:0]  vga_lut_unused = {^vga_lut_g_addr, ^vga_lut_b_addr};
 
     always_ff @(posedge clk_cpu) begin
         if (pal_wr_en) begin
-            pal_r_ram[pal_wr_addr]   <= pal_wr_r;
-            pal_g_ram[pal_wr_addr]   <= pal_wr_g;
-            pal_b_ram[pal_wr_addr]   <= pal_wr_b;
+            pal_vga_ram[pal_wr_addr] <= {pal_wr_r, pal_wr_g, pal_wr_b};
             pal_cpu_ram[pal_wr_addr] <= {pal_wr_r, pal_wr_g, pal_wr_b};
         end
         pal_cpu_raw_q <= pal_cpu_ram[pal_m10k_raddr];
         pal_cpu_q     <= pal_cpu_raw_q;
     end
     always_ff @(posedge clk_vga) begin
-        vga_lut_r_q <= pal_r_ram[vga_lut_r_addr];
-        vga_lut_g_q <= pal_g_ram[vga_lut_g_addr];
-        vga_lut_b_q <= pal_b_ram[vga_lut_b_addr];
+        {vga_lut_r_q, vga_lut_g_q, vga_lut_b_q} <= pal_vga_ram[vga_lut_r_addr];
     end
     assign vga_lut_r_data = vga_lut_r_q;
     assign vga_lut_g_data = vga_lut_g_q;
@@ -243,33 +238,53 @@ module et6000_vga_dac
     wire dac_mode8 = io_58_i[0] | clkdac_mode8_q | hidden_dac_cmd_q[1];
 
     // -------------------------------------------------------------------------
-    // Zero-DSP 18-Cycle Restoring Divider for 108.0 MHz Fractional Pixel NCO
+    // 1-DSP Reciprocal Multiply for 108.0 MHz Fractional Pixel NCO
     // -------------------------------------------------------------------------
     logic [9:0]  pix_clk_step_q;
     logic        pix_clk_full_q;
     logic [1:0]  pll_rd_st_q;
-    logic        pll_prep_q;
+    logic        pll_prep_q, pll_mul_q, pll_apply_q;
     logic [6:0]  pll_m_lat_q;
     logic [7:0]  pll_n_lat_q;
-    logic        pll_div_busy_q;
-    logic [4:0]  pll_div_cnt_q;
-    logic [5:0]  pll_div_den_q;
-    logic [2:0]  pll_div_sh_q;
-    logic [6:0]  pll_div_rem_q;
-    logic [17:0] pll_div_quot_q;
+    logic [7:0]  pll_m_val_q;
+    logic [20:0] pll_k0_q;
+    logic [2:0]  pll_sh_q;
+    (* multstyle = "dsp" *) logic [28:0] pll_prod_q;
 
-    wire [2:0] active_clk_sel = {cr34_q[1], misc_q[3:2]};
-    logic [17:0] pll_num_init;
-    logic [5:0]  pll_den_init;
-    logic [2:0]  pll_sh_init;
-
-    wire [7:0]  pll_m_val_w = {1'b0, pll_m_lat_q} + 8'd2;
-    (* multstyle = "dsp" *) wire [17:0] pll_m_543_w = pll_m_val_w * 10'd543;
+    wire [2:0]  active_clk_sel = {cr34_q[1], misc_q[3:2]};
+    wire [7:0]  pll_m_val_w    = {1'b0, pll_m_lat_q} + 8'd2;
+    logic [20:0] pll_k0_w;
 
     always_comb begin
-        pll_num_init = {pll_m_543_w[16:0], 1'b0}; // * 2 for pre-shift rounding bit
-        pll_den_init = {1'b0, pll_n_lat_q[4:0]} + 6'd2;
-        pll_sh_init  = 3'd2 + {1'b0, pll_n_lat_q[6:5]} + {2'd0, sr01_q[3]};
+        case (pll_n_lat_q[4:0])
+            5'd0:  pll_k0_w = 21'd1112064; 5'd1:  pll_k0_w = 21'd741376;
+            5'd2:  pll_k0_w = 21'd556032;  5'd3:  pll_k0_w = 21'd444826;
+            5'd4:  pll_k0_w = 21'd370688;  5'd5:  pll_k0_w = 21'd317733;
+            5'd6:  pll_k0_w = 21'd278016;  5'd7:  pll_k0_w = 21'd247126;
+            5'd8:  pll_k0_w = 21'd222413;  5'd9:  pll_k0_w = 21'd202194;
+            5'd10: pll_k0_w = 21'd185344;  5'd11: pll_k0_w = 21'd171087;
+            5'd12: pll_k0_w = 21'd158867;  5'd13: pll_k0_w = 21'd148276;
+            5'd14: pll_k0_w = 21'd139008;  5'd15: pll_k0_w = 21'd130832;
+            5'd16: pll_k0_w = 21'd123563;  5'd17: pll_k0_w = 21'd117060;
+            5'd18: pll_k0_w = 21'd111207;  5'd19: pll_k0_w = 21'd105911;
+            5'd20: pll_k0_w = 21'd101097;  5'd21: pll_k0_w = 21'd96702;
+            5'd22: pll_k0_w = 21'd92672;   5'd23: pll_k0_w = 21'd88966;
+            5'd24: pll_k0_w = 21'd85544;   5'd25: pll_k0_w = 21'd82376;
+            5'd26: pll_k0_w = 21'd79434;   5'd27: pll_k0_w = 21'd76695;
+            5'd28: pll_k0_w = 21'd74138;   5'd29: pll_k0_w = 21'd71747;
+            5'd30: pll_k0_w = 21'd69504;   default: pll_k0_w = 21'd67398;
+        endcase
+    end
+
+    always_ff @(posedge clk_cpu) begin
+        if (pll_prep_q) begin
+            pll_m_val_q <= pll_m_val_w;
+            pll_k0_q    <= pll_k0_w;
+            pll_sh_q    <= {1'b0, pll_n_lat_q[6:5]} + {2'd0, sr01_q[3]};
+        end
+        if (pll_mul_q) begin
+            pll_prod_q <= pll_m_val_q * pll_k0_q;
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -554,8 +569,8 @@ module et6000_vga_dac
             pix_clk_full_q    <= 1'b0;
             pll_rd_st_q       <= 2'd0;
             pll_prep_q        <= 1'b0;
-            pll_div_busy_q    <= 1'b0;
-            pll_div_cnt_q     <= 5'd0;
+            pll_mul_q         <= 1'b0;
+            pll_apply_q       <= 1'b0;
 
             io_rd_st_q        <= 2'd0;
             io_rd_is_clkdac_q <= 1'b0;
@@ -576,8 +591,11 @@ module et6000_vga_dac
                 vblank_irq_pend_q <= 1'b1;
             end
 
-            // 18-cycle 0-DSP restoring divider for programmable CLKDAC NCO
+            // Registered 1-DSP reciprocal multiply for programmable CLKDAC NCO
             if (pll_rd_st_q != 2'd0) begin
+                pll_prep_q  <= 1'b0;
+                pll_mul_q   <= 1'b0;
+                pll_apply_q <= 1'b0;
                 if (io_busy) begin
                     pll_rd_st_q <= 2'd1;
                 end else if (pll_rd_st_q == 2'd1) begin
@@ -591,40 +609,28 @@ module et6000_vga_dac
                     pll_rd_st_q <= 2'd0;
                 end
             end else if (pll_prep_q) begin
-                pll_prep_q      <= 1'b0;
-                pll_div_busy_q  <= 1'b1;
-                pll_div_cnt_q   <= 5'd18;
-                pll_div_den_q   <= pll_den_init;
-                pll_div_sh_q    <= pll_sh_init;
-                pll_div_rem_q   <= 7'd0;
-                pll_div_quot_q  <= pll_num_init;
-            end else if (pll_div_busy_q) begin
-                logic [7:0]  rem_s;
-                logic [17:0] next_q;
-                rem_s = {pll_div_rem_q, pll_div_quot_q[17]};
-                if (rem_s >= {2'b00, pll_div_den_q}) begin
-                    pll_div_rem_q  <= rem_s[6:0] - {1'b0, pll_div_den_q};
-                    next_q         = {pll_div_quot_q[16:0], 1'b1};
+                pll_prep_q <= 1'b0;
+                pll_mul_q  <= 1'b1;
+            end else if (pll_mul_q) begin
+                pll_mul_q   <= 1'b0;
+                pll_apply_q <= 1'b1;
+            end else if (pll_apply_q) begin
+                logic [17:0] sh_v, rnd_v;
+                pll_apply_q <= 1'b0;
+                case (pll_sh_q)
+                    3'd0:    sh_v = {2'd0, pll_prod_q[28:13]};
+                    3'd1:    sh_v = {3'd0, pll_prod_q[28:14]};
+                    3'd2:    sh_v = {4'd0, pll_prod_q[28:15]};
+                    3'd3:    sh_v = {5'd0, pll_prod_q[28:16]};
+                    default: sh_v = {6'd0, pll_prod_q[28:17]};
+                endcase
+                rnd_v = (sh_v + 18'd1) >> 1;
+                if (|rnd_v[17:10]) begin
+                    pix_clk_full_q <= 1'b1;
+                    pix_clk_step_q <= 10'h3FF;
                 end else begin
-                    pll_div_rem_q  <= rem_s[6:0];
-                    next_q         = {pll_div_quot_q[16:0], 1'b0};
-                end
-                pll_div_quot_q <= next_q;
-                if (pll_div_cnt_q == 5'd1) begin
-                    logic [17:0] sh_v;
-                    logic [17:0] rnd_v;
-                    pll_div_busy_q <= 1'b0;
-                    sh_v  = next_q >> pll_div_sh_q;
-                    rnd_v = (sh_v + 18'd1) >> 1;
-                    if (|rnd_v[17:10]) begin
-                        pix_clk_full_q <= 1'b1;
-                        pix_clk_step_q <= 10'h3FF;
-                    end else begin
-                        pix_clk_full_q <= 1'b0;
-                        pix_clk_step_q <= (rnd_v[9:0] == 10'd0) ? 10'd1 : rnd_v[9:0];
-                    end
-                end else begin
-                    pll_div_cnt_q <= pll_div_cnt_q - 5'd1;
+                    pix_clk_full_q <= 1'b0;
+                    pix_clk_step_q <= (rnd_v[9:0] == 10'd0) ? 10'd1 : rnd_v[9:0];
                 end
             end
 

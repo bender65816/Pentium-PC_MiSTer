@@ -1,0 +1,39 @@
+# Line-ending policy for Pentium-PC_MiSTer
+*.sv          text eol=lf
+*.qsf         text eol=lf
+*.qpf         text eol=lf
+*.sdc         text eol=lf
+*.qip         text eol=lf
+*.sh          text eol=lf
+*.py          text eol=lf
+*.tcl         text eol=lf
+Makefile      text eol=lf
+*.mk          text eol=lf
+*.md          text eol=lf
+*.S           text eol=lf
+*.ld          text eol=lf
+*.cpp         text eol=lf
+*.h           text eol=lf
+
+# Binaries: never convert, never diff as text
+*.rbf         binary
+*.sof         binary
+*.rom         binary
+*.bin         binary
+*.BIN         binary
+*.vhd         binary
+*.VHD         binary
+*.img         binary
+*.ima         binary
+*.iso         binary
+*.chd         binary
+*.tgz         binary
+*.gz          binary
+*.zip         binary
+*.pdf         binary
+*.png         binary
+*.jpg         binary
+
+# Keep Template_MiSTer sys/** and Windows batch scripts byte-exact as committed
+*.bat         -text
+sys/**        -text

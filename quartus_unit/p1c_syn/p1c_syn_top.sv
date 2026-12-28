@@ -14,7 +14,7 @@ module p1c_syn_top #(
 );
     import host_bus_pkg::*, pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*, et6000_pkg::*;
 
-    localparam int IN_W  = 3 + 1 + 3 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
+    localparam int IN_W  = 3 + 1 + 3 + 1 + 65 + $bits(rom_ioctl_t) + 4*$bits(blk_hps_i_t) +
                            $bits(host_req_t) + $bits(snoop_rsp_t) + $bits(pci_t2m_t) +
                            $bits(pci_bm_req_t) + 4 + $bits(isa_rsp_t) + $bits(ddr3_rsp_t) + 3;
     localparam int OUT_W = 1 + 4*$bits(blk_hps_o_t) + $bits(host_rsp_t) + $bits(snoop_req_t) +
@@ -25,6 +25,7 @@ module p1c_syn_top #(
     logic [2:0]        cfg_cpu_freq;
     logic              cfg_id_440fx;
     logic [2:0]        cfg_ram_sz;
+    logic              cfg_sharefs_en;
     logic [64:0]       hps_rtc;
     rom_ioctl_t        bios_ioctl;
     blk_hps_i_t [3:0]  ide_blk_i;
@@ -61,7 +62,7 @@ module p1c_syn_top #(
         end
     end
 
-    assign {cfg_cpu_freq, cfg_id_440fx, cfg_ram_sz, hps_rtc, bios_ioctl, ide_blk_i,
+    assign {cfg_cpu_freq, cfg_id_440fx, cfg_ram_sz, cfg_sharefs_en, hps_rtc, bios_ioctl, ide_blk_i,
             host_req, snoop_rsp, pci_t2m, pci_bm_req, pirq_n, isa_rsp, ddr3_rsp,
             kbc_a20_gate, kbc_a20_we, kbc_rc_pulse} = in_sr_q;
 
@@ -76,6 +77,7 @@ module p1c_syn_top #(
         .cfg_cpu_freq  (cfg_cpu_freq),
         .cfg_id_440fx  (cfg_id_440fx),
         .cfg_ram_sz    (cfg_ram_sz),
+        .cfg_sharefs_en(cfg_sharefs_en),
         .hps_rtc       (hps_rtc),
         .bios_ioctl    (bios_ioctl),
         .bios_wait     (bios_wait),

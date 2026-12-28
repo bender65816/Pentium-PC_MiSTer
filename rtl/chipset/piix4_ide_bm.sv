@@ -91,20 +91,27 @@ module piix4_ide_bm
     // 2. Reset-Free M10Ks: Primary FIFO (256x16), Secondary FIFO (1024x16),
     //    Shared IDENTIFY/ATAPI ROM (512x16), and Dual-Channel Context (32x32)
     // -------------------------------------------------------------------------
-    (* ramstyle = "M10K" *) logic [15:0] fifo_pri [0:255];
-    (* ramstyle = "M10K" *) logic [15:0] fifo_sec [0:1023];
+    // Pack Primary FIFO (256x16 R/W at [0..255], Port A) + folded Command Decode ROM
+    // (256x20 RO at [256..511], Port B) in a single 512x20 TDP M10K.
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] pri_cmd_ram [0:511];
+    (* ramstyle = "M10K" *)              logic [15:0] fifo_sec    [0:1023];
     logic [7:0]  fpri_addr;
     logic        fpri_we;
-    logic [15:0] fpri_wdata, fpri_rdata_q;
+    logic [15:0] fpri_wdata;
+    logic [19:0] fpri_raw_q, cmd_dec_q;
+    wire  [15:0] fpri_rdata_q = fpri_raw_q[15:0];
+    logic [7:0]  cmd_dec_b;
     logic [9:0]  fsec_addr;
     logic        fsec_we;
-    logic [15:0] fsec_wdata, fsec_rdata_q;
+    logic [15:0] fsec_wdata, fsec_rdata_q, sec_lat_q;
 
     always_ff @(posedge clk_cpu) begin
-        if (fpri_we) fifo_pri[fpri_addr] <= fpri_wdata;
-        fpri_rdata_q <= fifo_pri[fpri_addr];
+        if (fpri_we) pri_cmd_ram[{1'b0, fpri_addr}] <= {4'd0, fpri_wdata};
+        fpri_raw_q <= pri_cmd_ram[{1'b0, fpri_addr}];
+        cmd_dec_q  <= pri_cmd_ram[{1'b1, cmd_dec_b}];
         if (fsec_we) fifo_sec[fsec_addr] <= fsec_wdata;
         fsec_rdata_q <= fifo_sec[fsec_addr];
+        sec_lat_q    <= fsec_rdata_q;
     end
 
     (* romstyle = "M10K" *) logic [15:0] id_rom [0:511];
@@ -147,9 +154,6 @@ module piix4_ide_bm
         id_rom[9'h1F2] = 16'h0E0E; id_rom[9'h1F3] = 16'h0004; id_rom[9'h1F5] = 16'h4B00;
     end
 
-    (* romstyle = "M10K" *) logic [11:0] cmd_dec_rom [0:511];
-    logic [11:0] cmd_dec_q;
-
     localparam logic [2:0]
         ATA_ERR  = 3'd0, ATA_ID   = 3'd1, ATA_XFER = 3'd2, ATA_MULT = 3'd3,
         ATA_INIT = 3'd4, ATA_DIAG = 3'd5, ATA_NOP  = 3'd6;
@@ -162,7 +166,8 @@ module piix4_ide_bm
     initial begin
         for (int i = 0; i < 256; i = i + 1) begin
             logic [7:0] b;
-            logic [2:0] aa, pa, sa, tbl;
+            logic [2:0] aa, pa, sa;
+            logic [1:0] tbl2;
             logic       wr, dma, l48, is_inq;
             logic [4:0] lim;
             b = i[7:0];
@@ -190,23 +195,23 @@ module piix4_ide_bm
                 8'hEF, 8'hE7: pa = AP_NOP;
                 default: ;
             endcase
-            cmd_dec_rom[{1'b0, b}] = {3'd0, pa, l48, dma, wr, aa};
 
-            sa = SC_ERR; tbl = 3'd0; lim = 5'd0; is_inq = 1'b0;
+            sa = SC_ERR; tbl2 = 2'd0; lim = 5'd0; is_inq = 1'b0;
             case (b)
                 8'h00, 8'h1E, 8'hBB:               sa = SC_NOP;
                 8'h1B, 8'h2B, 8'h45, 8'h47, 8'h48,
                 8'h4B, 8'h4E, 8'hA5:               sa = SC_AUDIO;
-                8'h12: begin sa = SC_TBL; tbl = 3'd0; lim = 5'd18; is_inq = 1'b1; end
-                8'h25: begin sa = SC_TBL; tbl = 3'd1; lim = 5'd4;  end
-                8'h03: begin sa = SC_TBL; tbl = 3'd3; lim = 5'd9;  end
+                8'h12: begin sa = SC_TBL; tbl2 = 2'd0; lim = 5'd18; is_inq = 1'b1; end
+                8'h25: begin sa = SC_TBL; tbl2 = 2'd1; lim = 5'd4;  end
+                8'h03: begin sa = SC_TBL; tbl2 = 2'd3; lim = 5'd9;  end
                 8'h1A, 8'h5A, 8'h42, 8'h43:        sa = SC_DYN;
                 8'h15, 8'h55:                      sa = SC_MSEL;
                 8'h28: sa = SC_RD10;
                 8'hA8: sa = SC_RD12;
                 default: ;
             endcase
-            cmd_dec_rom[{1'b1, b}] = {is_inq, lim, tbl, sa};
+            pri_cmd_ram[{1'b0, b}] = 20'd0;
+            pri_cmd_ram[{1'b1, b}] = {is_inq, lim, tbl2, sa, pa, l48, dma, wr, aa};
         end
     end
 
@@ -323,7 +328,7 @@ module piix4_ide_bm
     logic        bm_is32_q;
 
     // Transient registers (only live inside non-swappable atomic states)
-    logic        fill_phase_q;
+    logic [1:0]  fill_phase_q;
     logic        pio_is32_q;
     logic [15:0] tmp16_q;
     logic [23:0] mul_a_q;
@@ -454,23 +459,18 @@ module piix4_ide_bm
     wire [3:0] bm_be     = io_be;
     wire [31:0] bm_wdata = io_wdata;
 
-    wire       cmd_wr_cyc   = tf_valid && tf_we && !tf_is_ctl && (tf_reg == 3'd7);
-    wire [8:0] cmd_dec_addr = cmd_wr_cyc ? {1'b0, tf_wbyte} :
-                              cmd_pend_q ? {1'b0, cmd_byte_q} :
-                                           {1'b1, cdb_sr_q[7:0]};
-    always_ff @(posedge clk_cpu) begin
-        cmd_dec_q <= cmd_dec_rom[cmd_dec_addr];
-    end
+    wire       cmd_wr_cyc = tf_valid && tf_we && !tf_is_ctl && (tf_reg == 3'd7);
+    assign     cmd_dec_b  = cmd_wr_cyc ? tf_wbyte : (cmd_pend_q ? cmd_byte_q : cdb_sr_q[7:0]);
 
     wire [2:0] dec_ata_act = cmd_dec_q[2:0];
     wire       dec_ata_wr  = cmd_dec_q[3];
     wire       dec_ata_dma = cmd_dec_q[4];
     wire       dec_ata_l48 = cmd_dec_q[5];
     wire [2:0] dec_ap_act  = cmd_dec_q[8:6];
-    wire [2:0] dec_sc_act  = cmd_dec_q[2:0];
-    wire [2:0] dec_sc_tbl  = cmd_dec_q[5:3];
-    wire [4:0] dec_sc_lim  = cmd_dec_q[10:6];
-    wire       dec_sc_inq  = cmd_dec_q[11];
+    wire [2:0] dec_sc_act  = cmd_dec_q[11:9];
+    wire [2:0] dec_sc_tbl  = {1'b0, cmd_dec_q[13:12]};
+    wire [4:0] dec_sc_lim  = cmd_dec_q[18:14];
+    wire       dec_sc_inq  = cmd_dec_q[19];
 
     // Swap & background CD-DA arbitration
     wire atapi_cdb_wait  = act_ch_q && (fsm_q == ST_PIO_WAIT) && op_is_atapi_q && bsy_q && !atapi_cdb_phase_q;
@@ -697,20 +697,19 @@ module piix4_ide_bm
         eng_fifo_we   = 1'b0;
 
         case (fsm_q)
-            ST_ID_FILL, ST_ATAPI_FILL: eng_fifo_wdata = fill_rom_word;
-            ST_WIN_POST:               eng_fifo_wdata = {ast, 8'h00};
-            ST_PIO_WAIT:               eng_fifo_wdata = tf_wdata[15:0];
-            ST_PIO_WR1, ST_BM_WR_F1:   eng_fifo_wdata = tmp16_q;
-            default:                   eng_fifo_wdata = bm_is32_q ? dma_rdata[15:0] : (buf_addr_q[1] ? dma_rdata[31:16] : dma_rdata[15:0]);
+            ST_WIN_POST:                                     eng_fifo_wdata = {ast, 8'h00};
+            ST_PIO_WAIT:                                     eng_fifo_wdata = tf_wdata[15:0];
+            ST_ID_FILL, ST_ATAPI_FILL, ST_PIO_WR1, ST_BM_WR_F1: eng_fifo_wdata = tmp16_q;
+            default:                                         eng_fifo_wdata = buf_addr_q[1] ? dma_rdata[31:16] : dma_rdata[15:0];
         endcase
 
         if (eng_run) begin
             case (fsm_q)
                 ST_ID_FILL, ST_ATAPI_FILL: begin
-                    eng_fifo_we = fill_phase_q;
+                    eng_fifo_we = fill_phase_q[1];
                 end
                 ST_WIN_POST: begin
-                    if ((win_op_q == 2'd2) && (dyn_step_q == 3'd2)) begin
+                    if ((win_op_q == 2'd2) && (dyn_step_q == 3'd2) && fill_phase_q[0]) begin
                         eng_fifo_we = 1'b1;
                     end
                 end
@@ -769,14 +768,9 @@ module piix4_ide_bm
 
         if (eng_run && !start_swap_now) begin
             case (fsm_q)
-                ST_BM_PRD0: begin
+                ST_BM_PRD0, ST_BM_PRD1: begin
                     dma_valid = 1'b1;
                     dma_addr  = {4'd0, prd_ptr_q, 2'b00};
-                    dma_be    = 4'b1111;
-                end
-                ST_BM_PRD1: begin
-                    dma_valid = 1'b1;
-                    dma_addr  = {4'd0, prd_ptr_q, 2'b00} + 32'd4;
                     dma_be    = 4'b1111;
                 end
                 ST_BM_MEM_WR: begin
@@ -810,13 +804,13 @@ module piix4_ide_bm
     logic        bm_brem_zero;
 
     always_comb begin
-        bm_step_is32  = (fsm_q == ST_BM_WR_F1) ? 1'b1 : bm_is32_q;
+        bm_step_is32  = bm_is32_q;
         bm_next_fidx  = (fsm_q == ST_BM_WR_F1) ? fifo_idx_p1 : (bm_step_is32 ? fifo_idx_p2 : fifo_idx_p1);
         bm_next_brem  = buf_rem_q  - (bm_step_is32 ? 17'd4 : 17'd2);
         bm_next_badr  = buf_addr_q + (bm_step_is32 ? 27'd2 : 27'd1);
         bm_fidx_done  = (bm_next_fidx >= fifo_lim_q);
         bm_brem_zero  = (bm_next_brem == 17'd0);
-        bm_next_can32 = !bm_next_badr[1] && (bm_next_brem >= 17'd4) && ((bm_next_fidx + 11'd1) < fifo_lim_q);
+        bm_next_can32 = !bm_next_badr[1] && (|bm_next_brem[16:2]) && ((bm_next_fidx + 11'd1) < fifo_lim_q);
     end
 
     // -------------------------------------------------------------------------
@@ -929,8 +923,6 @@ module piix4_ide_bm
             sense_asc_q       <= 8'h00;
             atapi_tbl_q       <= 3'd0;
             toc_msf_q         <= 1'b0;
-            msf_min_q         <= 8'd0;
-            msf_sec_q         <= 8'd0;
 
             bm_cmd_q     <= 8'h00; bm_cmd_oth_q  <= 8'h00;
             bm_sts_q     <= 8'h60; bm_sts_oth_q  <= 8'h60;
@@ -940,27 +932,21 @@ module piix4_ide_bm
             op_is_dma_q   <= 1'b0;
             op_is_wr_q    <= 1'b0;
             op_is_atapi_q <= 1'b0;
-            cur_lba_q     <= 32'd0;
             rem_blks_q    <= 17'd0;
             hps_sub_q     <= 3'd0;
             hps_tgt4_q    <= 1'b0;
             fifo_idx_q    <= 11'd0;
             fifo_lim_q    <= 11'd256;
-            fill_phase_q  <= 1'b0;
+            fill_phase_q  <= 2'd0;
             pio_is32_q    <= 1'b0;
             cmd_pend_q    <= 1'b0;
-            cmd_byte_q    <= 8'h00;
 
-            prd_ptr_q    <= 26'd0;
-            buf_addr_q   <= 27'd0;
-            buf_rem_q    <= 17'd0;
             prd_eot_q    <= 1'b0;
             prd_loaded_q <= 1'b0;
             bm_is32_q    <= 1'b0;
 
             cdda_state_q      <= CDDA_IDLE;
             cdda_cur_lba_q    <= 24'd0;
-            cdda_end_lba_q    <= 24'd0;
             cdda_sub_q        <= 3'd0;
             cdda_fetch_done_q <= 1'b0;
             cdda_flush_q      <= 1'b1;
@@ -1253,7 +1239,7 @@ module piix4_ide_bm
                                         AP_ID: begin
                                             bsy_q <= 1'b1; op_is_wr_q <= 1'b0; op_is_dma_q <= 1'b0;
                                             rem_blks_q <= 17'd0; fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd256;
-                                            fill_phase_q <= 1'b0; fsm_q <= ST_ID_FILL;
+                                            fill_phase_q <= 2'd0; fsm_q <= ST_ID_FILL;
                                         end
                                         AP_PKT: begin
                                             bsy_q <= 1'b0; drq_q <= 1'b1; scnt_q <= 8'h01;
@@ -1273,7 +1259,7 @@ module piix4_ide_bm
                                         ATA_ID: begin
                                             bsy_q <= 1'b1; op_is_wr_q <= 1'b0; op_is_dma_q <= 1'b0;
                                             rem_blks_q <= 17'd0; fifo_idx_q <= 11'd0; fifo_lim_q <= 11'd256;
-                                            fill_phase_q <= 1'b0; fsm_q <= ST_ID_FILL;
+                                            fill_phase_q <= 2'd0; fsm_q <= ST_ID_FILL;
                                         end
                                         ATA_XFER: begin
                                             op_is_wr_q   <= dec_ata_wr;
@@ -1339,10 +1325,13 @@ module piix4_ide_bm
                             ST_IDLE: ;
 
                             ST_ID_FILL: begin
-                                if (!fill_phase_q) begin
-                                    fill_phase_q <= 1'b1;
+                                if (fill_phase_q == 2'd0) begin
+                                    fill_phase_q <= 2'd1;
+                                end else if (fill_phase_q == 2'd1) begin
+                                    tmp16_q      <= fill_rom_word;
+                                    fill_phase_q <= 2'd2;
                                 end else begin
-                                    fill_phase_q <= 1'b0;
+                                    fill_phase_q <= 2'd0;
                                     if (fifo_idx_q == 11'd255) begin
                                         fifo_idx_q <= 11'd0; bsy_q <= 1'b0; drdy_q <= 1'b1;
                                         drq_q <= 1'b1; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_PIO_WAIT;
@@ -1359,7 +1348,7 @@ module piix4_ide_bm
                                     else            msf_sec_q <= msf_sec_q + 8'd1;
                                 end else begin
                                     fifo_idx_q   <= 11'd0;
-                                    fill_phase_q <= 1'b0;
+                                    fill_phase_q <= 2'd0;
                                     fsm_q        <= ST_ATAPI_FILL;
                                 end
                             end
@@ -1367,80 +1356,86 @@ module piix4_ide_bm
                             ST_WIN_POST: begin
                                 case (dyn_step_q)
                                     3'd0: begin
-                                        fifo_idx_q <= fifo_idx_p1;
-                                        dyn_step_q <= 3'd1;
+                                        fifo_idx_q   <= fifo_idx_p1;
+                                        fill_phase_q <= 2'd0;
+                                        dyn_step_q   <= 3'd1;
                                     end
                                     3'd1: begin
-                                        tmp16_q    <= eng_fifo_rdata_q;
+                                        tmp16_q    <= fsec_rdata_q;
                                         fifo_idx_q <= 11'd0;
                                         dyn_step_q <= 3'd2;
                                     end
                                     3'd2: begin
-                                        automatic logic        has_win = (eng_fifo_rdata_q == 16'hA55A);
-                                        automatic logic [10:0] full_w  = has_win ? tmp16_q[10:0]
-                                                                                 : ((win_op_q == 2'd1) ? 11'd10 : 11'd8);
-                                        automatic logic [10:0] lim_w   = (dyn_alloc_w_q < full_w) ? dyn_alloc_w_q : full_w;
-                                        if (win_op_q == 2'd3) begin
-                                            if (!has_win) begin
-                                                win_op_q       <= 2'd0;
-                                                cdda_cur_lba_q <= 24'd0;
-                                                cdda_end_lba_q <= cd_total_blks[23:0];
-                                                dyn_step_q     <= 3'd4;
-                                                fsm_q          <= ST_PLAY_TRK;
-                                            end else begin
-                                                fifo_idx_q <= fifo_idx_p1;
-                                                dyn_step_q <= 3'd3;
-                                            end
-                                        end else if ((win_op_q == 2'd1) && has_win && (tmp16_q == 16'hFFFF)) begin
-                                            win_op_q    <= 2'd0;
-                                            sense_key_q <= 4'h5; sense_asc_q <= 8'h24;
-                                            bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1; err_bit_q <= 1'b1; err_reg_q <= 8'h50;
-                                            scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
-                                        end else if ((win_op_q == 2'd1) && !has_win && (lim_w != 11'd0)) begin
-                                            win_op_q     <= 2'd0;
-                                            atapi_tbl_q  <= 3'd2;
-                                            fifo_lim_q   <= lim_w;
-                                            fill_phase_q <= 1'b0;
-                                            if (toc_msf_q) begin
-                                                mul_a_q   <= alu_lo25[23:0];
-                                                msf_min_q <= 8'd0;
-                                                msf_sec_q <= 8'd0;
-                                                fsm_q     <= ST_TOC_MSF;
-                                            end else begin
-                                                fsm_q <= ST_ATAPI_FILL;
-                                            end
+                                        if (!fill_phase_q[0]) begin
+                                            fill_phase_q[0] <= 1'b1;
                                         end else begin
-                                            if ((win_op_q == 2'd2) && (cdda_state_q == CDDA_DONE))
-                                                cdda_state_q <= CDDA_IDLE;
-                                            win_op_q <= 2'd0;
-                                            if (lim_w == 11'd0) begin
-                                                bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1;
+                                            automatic logic        has_win = (sec_lat_q == 16'hA55A);
+                                            automatic logic [10:0] full_w  = has_win ? tmp16_q[10:0]
+                                                                                     : ((win_op_q == 2'd1) ? 11'd10 : 11'd8);
+                                            automatic logic [10:0] lim_w   = (dyn_alloc_w_q < full_w) ? dyn_alloc_w_q : full_w;
+                                            fill_phase_q[0] <= 1'b0;
+                                            if (win_op_q == 2'd3) begin
+                                                if (!has_win) begin
+                                                    win_op_q       <= 2'd0;
+                                                    cdda_cur_lba_q <= 24'd0;
+                                                    cdda_end_lba_q <= cd_total_blks[23:0];
+                                                    dyn_step_q     <= 3'd4;
+                                                    fsm_q          <= ST_PLAY_TRK;
+                                                end else begin
+                                                    fifo_idx_q <= fifo_idx_p1;
+                                                    dyn_step_q <= 3'd3;
+                                                end
+                                            end else if ((win_op_q == 2'd1) && has_win && (tmp16_q == 16'hFFFF)) begin
+                                                win_op_q    <= 2'd0;
+                                                sense_key_q <= 4'h5; sense_asc_q <= 8'h24;
+                                                bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1; err_bit_q <= 1'b1; err_reg_q <= 8'h50;
                                                 scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
+                                            end else if ((win_op_q == 2'd1) && !has_win && (lim_w != 11'd0)) begin
+                                                win_op_q     <= 2'd0;
+                                                atapi_tbl_q  <= 3'd2;
+                                                fifo_lim_q   <= lim_w;
+                                                fill_phase_q <= 2'd0;
+                                                if (toc_msf_q) begin
+                                                    mul_a_q   <= alu_lo25[23:0];
+                                                    msf_min_q <= 8'd0;
+                                                    msf_sec_q <= 8'd0;
+                                                    fsm_q     <= ST_TOC_MSF;
+                                                end else begin
+                                                    fsm_q <= ST_ATAPI_FILL;
+                                                end
                                             end else begin
-                                                fifo_lim_q <= lim_w;
-                                                bsy_q <= 1'b0; drq_q <= 1'b1; scnt_q <= 8'h02;
-                                                lba1_q <= {lim_w[6:0], 1'b0}; lba2_q <= {4'd0, lim_w[10:7]};
-                                                irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_PIO_WAIT;
+                                                if ((win_op_q == 2'd2) && (cdda_state_q == CDDA_DONE))
+                                                    cdda_state_q <= CDDA_IDLE;
+                                                win_op_q <= 2'd0;
+                                                if (lim_w == 11'd0) begin
+                                                    bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1;
+                                                    scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
+                                                end else begin
+                                                    fifo_lim_q <= lim_w;
+                                                    bsy_q <= 1'b0; drq_q <= 1'b1; scnt_q <= 8'h02;
+                                                    lba1_q <= {lim_w[6:0], 1'b0}; lba2_q <= {4'd0, lim_w[10:7]};
+                                                    irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_PIO_WAIT;
+                                                end
                                             end
                                         end
                                     end
                                     3'd3: begin
-                                        cdda_cur_lba_q[15:0] <= eng_fifo_rdata_q;
+                                        cdda_cur_lba_q[15:0] <= fsec_rdata_q;
                                         fifo_idx_q           <= fifo_idx_p1;
                                         dyn_step_q           <= 3'd4;
                                     end
                                     3'd4: begin
-                                        cdda_cur_lba_q[23:16] <= eng_fifo_rdata_q[7:0];
+                                        cdda_cur_lba_q[23:16] <= fsec_rdata_q[7:0];
                                         fifo_idx_q            <= fifo_idx_p1;
                                         dyn_step_q            <= 3'd5;
                                     end
                                     3'd5: begin
-                                        cdda_end_lba_q[15:0] <= eng_fifo_rdata_q;
+                                        cdda_end_lba_q[15:0] <= fsec_rdata_q;
                                         fifo_idx_q           <= 11'd0;
                                         dyn_step_q           <= 3'd6;
                                     end
                                     default: begin
-                                        cdda_end_lba_q[23:16] <= eng_fifo_rdata_q[7:0];
+                                        cdda_end_lba_q[23:16] <= fsec_rdata_q[7:0];
                                         win_op_q              <= 2'd0;
                                         dyn_step_q            <= 3'd4;
                                         fsm_q                 <= ST_PLAY_TRK;
@@ -1482,33 +1477,44 @@ module piix4_ide_bm
 
                             ST_MSEL_PARSE: begin
                                 automatic logic [10:0] bdw = msel_is10_q
-                                    ? {eng_fifo_rdata_q[3:0], eng_fifo_rdata_q[15:9]}
-                                    : {4'd0, eng_fifo_rdata_q[15:9]};
+                                    ? {sec_lat_q[3:0], sec_lat_q[15:9]}
+                                    : {4'd0, sec_lat_q[15:9]};
                                 automatic logic [10:0] msel_jump = fifo_idx_q + ((dyn_step_q == 3'd2) ? bdw : 11'd4);
                                 case (dyn_step_q)
                                     3'd0: begin
-                                        fifo_idx_q <= msel_is10_q ? 11'd3 : 11'd1;
-                                        dyn_step_q <= 3'd1;
+                                        fifo_idx_q   <= msel_is10_q ? 11'd3 : 11'd1;
+                                        fill_phase_q <= 2'd0;
+                                        dyn_step_q   <= 3'd1;
                                     end
                                     3'd1: begin
                                         fifo_idx_q <= fifo_idx_p1;
                                         dyn_step_q <= 3'd2;
                                     end
                                     3'd2: begin
-                                        fifo_idx_q <= msel_jump;
-                                        dyn_step_q <= 3'd3;
+                                        if (!fill_phase_q[0]) begin
+                                            fill_phase_q[0] <= 1'b1;
+                                        end else begin
+                                            fill_phase_q[0] <= 1'b0;
+                                            fifo_idx_q      <= msel_jump;
+                                            dyn_step_q      <= 3'd3;
+                                        end
                                     end
                                     3'd3: dyn_step_q <= 3'd4;
                                     3'd4: begin
-                                        if (((fifo_idx_q + 11'd5) < fifo_lim_q) &&
-                                            ((eng_fifo_rdata_q[7:0] & 8'h3F) == 8'h0E) &&
-                                            (eng_fifo_rdata_q[15:8] == 8'h0E)) begin
-                                            fifo_idx_q <= msel_jump;
-                                            dyn_step_q <= 3'd5;
+                                        if (!fill_phase_q[0]) begin
+                                            fill_phase_q[0] <= 1'b1;
                                         end else begin
-                                            op_is_msel_q <= 1'b0;
-                                            bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1;
-                                            scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
+                                            fill_phase_q[0] <= 1'b0;
+                                            if (((fifo_idx_q + 11'd5) < fifo_lim_q) &&
+                                                ((sec_lat_q[7:0] & 8'h3F) == 8'h0E) &&
+                                                (sec_lat_q[15:8] == 8'h0E)) begin
+                                                fifo_idx_q <= msel_jump;
+                                                dyn_step_q <= 3'd5;
+                                            end else begin
+                                                op_is_msel_q <= 1'b0;
+                                                bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1;
+                                                scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
+                                            end
                                         end
                                     end
                                     3'd5: begin
@@ -1516,13 +1522,18 @@ module piix4_ide_bm
                                         dyn_step_q <= 3'd6;
                                     end
                                     3'd6: begin
-                                        cdda_ch_l_q  <= eng_fifo_rdata_q[3:0];
-                                        cdda_vol_l_q <= (eng_fifo_rdata_q[3:0] == 4'd0) ? 8'h00 : eng_fifo_rdata_q[15:8];
-                                        dyn_step_q   <= 3'd7;
+                                        if (!fill_phase_q[0]) begin
+                                            fill_phase_q[0] <= 1'b1;
+                                        end else begin
+                                            fill_phase_q[0] <= 1'b0;
+                                            cdda_ch_l_q     <= sec_lat_q[3:0];
+                                            cdda_vol_l_q    <= (sec_lat_q[3:0] == 4'd0) ? 8'h00 : sec_lat_q[15:8];
+                                            dyn_step_q      <= 3'd7;
+                                        end
                                     end
                                     default: begin
-                                        cdda_ch_r_q  <= eng_fifo_rdata_q[3:0];
-                                        cdda_vol_r_q <= (eng_fifo_rdata_q[3:0] == 4'd0) ? 8'h00 : eng_fifo_rdata_q[15:8];
+                                        cdda_ch_r_q  <= sec_lat_q[3:0];
+                                        cdda_vol_r_q <= (sec_lat_q[3:0] == 4'd0) ? 8'h00 : sec_lat_q[15:8];
                                         op_is_msel_q <= 1'b0;
                                         bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1;
                                         scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
@@ -1531,10 +1542,13 @@ module piix4_ide_bm
                             end
 
                             ST_ATAPI_FILL: begin
-                                if (!fill_phase_q) begin
-                                    fill_phase_q <= 1'b1;
+                                if (fill_phase_q == 2'd0) begin
+                                    fill_phase_q <= 2'd1;
+                                end else if (fill_phase_q == 2'd1) begin
+                                    tmp16_q      <= fill_rom_word;
+                                    fill_phase_q <= 2'd2;
                                 end else begin
-                                    fill_phase_q <= 1'b0;
+                                    fill_phase_q <= 2'd0;
                                     if (fifo_idx_p1 >= fifo_lim_q) begin
                                         fifo_idx_q <= 11'd0; bsy_q <= 1'b0; drq_q <= 1'b1;
                                         scnt_q <= 8'h02; lba1_q <= {fifo_lim_q[6:0], 1'b0};
@@ -1615,7 +1629,7 @@ module piix4_ide_bm
                                             end else if (!prd_loaded_q) begin
                                                 fsm_q <= ST_BM_PRD0;
                                             end else begin
-                                                bm_is32_q <= !buf_addr_q[1] && (buf_rem_q >= 17'd4);
+                                                bm_is32_q <= !buf_addr_q[1] && (|buf_rem_q[16:2]);
                                                 fsm_q     <= ST_BM_RD_F0;
                                             end
                                         end else begin
@@ -1661,7 +1675,7 @@ module piix4_ide_bm
                                                     fsm_q <= ST_BM_PRD0;
                                                 end
                                             end else begin
-                                                bm_is32_q <= !buf_addr_q[1] && (buf_rem_q >= 17'd4);
+                                                bm_is32_q <= !buf_addr_q[1] && (|buf_rem_q[16:2]);
                                                 fsm_q     <= ST_BM_MEM_RD;
                                             end
                                         end else begin
@@ -1823,7 +1837,7 @@ module piix4_ide_bm
                                                         msf_min_q <= {6'd0, cdb_b2[7:6]};
                                                     end
                                                     fifo_lim_q   <= (sc_alloc_w < full_w) ? sc_alloc_w : full_w;
-                                                    fill_phase_q <= 1'b0;
+                                                    fill_phase_q <= 2'd0;
                                                     fsm_q        <= ST_ATAPI_FILL;
                                                 end
                                             end
@@ -1834,7 +1848,7 @@ module piix4_ide_bm
                                             fifo_idx_q               <= 11'd0;
                                             rem_blks_q               <= 17'd0;
                                             op_is_dma_q              <= 1'b0;
-                                            fill_phase_q             <= 1'b0;
+                                            fill_phase_q             <= 2'd0;
                                             fifo_lim_q               <= (dec_sc_inq && (cdb_sr_q[39:32] != 8'd0) && (cdb_sr_q[39:32] < 8'd36))
                                                                         ? {4'd0, cdb_sr_q[39:33]} : {6'd0, dec_sc_lim};
                                             fsm_q                    <= ST_ATAPI_FILL;
@@ -1905,7 +1919,7 @@ module piix4_ide_bm
                             end
 
                             ST_BM_PRD0:   if (dma_ready)  fsm_q <= ST_BM_PRD0_W;
-                            ST_BM_PRD0_W: if (dma_rvalid) begin buf_addr_q <= dma_rdata[27:1]; fsm_q <= ST_BM_PRD1; end
+                            ST_BM_PRD0_W: if (dma_rvalid) begin buf_addr_q <= dma_rdata[27:1]; prd_ptr_q <= prd_ptr_q + 26'd1; fsm_q <= ST_BM_PRD1; end
                             ST_BM_PRD1:   if (dma_ready)  fsm_q <= ST_BM_PRD1_W;
 
                             ST_BM_PRD1_W: begin
@@ -1913,9 +1927,9 @@ module piix4_ide_bm
                                     automatic logic [16:0] cnt = (dma_rdata[15:0] == 16'h0000) ? 17'd65536 : {1'b0, dma_rdata[15:0]};
                                     buf_rem_q    <= cnt;
                                     prd_eot_q    <= dma_rdata[31];
-                                    prd_ptr_q    <= prd_ptr_q + 26'd2;
+                                    prd_ptr_q    <= prd_ptr_q + 26'd1;
                                     prd_loaded_q <= 1'b1;
-                                    bm_is32_q    <= !buf_addr_q[1] && (cnt >= 17'd4) && (fifo_idx_p1 < fifo_lim_q);
+                                    bm_is32_q    <= !buf_addr_q[1] && (|cnt[16:2]) && (fifo_idx_p1 < fifo_lim_q);
                                     fsm_q        <= op_is_wr_q ? ST_BM_MEM_RD : ST_BM_RD_F0;
                                 end
                             end
@@ -1955,9 +1969,9 @@ module piix4_ide_bm
 
                             ST_BM_MEM_RD: if (dma_ready) fsm_q <= ST_BM_MEM_RDW;
 
-                            ST_BM_MEM_RDW: begin
-                                if (dma_rvalid) begin
-                                    if (bm_is32_q) begin
+                            ST_BM_MEM_RDW, ST_BM_WR_F1: begin
+                                if ((fsm_q == ST_BM_WR_F1) || dma_rvalid) begin
+                                    if ((fsm_q == ST_BM_MEM_RDW) && bm_is32_q) begin
                                         tmp16_q    <= dma_rdata[31:16];
                                         fifo_idx_q <= fifo_idx_p1;
                                         fsm_q      <= ST_BM_WR_F1;
@@ -1974,20 +1988,6 @@ module piix4_ide_bm
                                             fsm_q <= ST_BM_MEM_RD;
                                         end
                                     end
-                                end
-                            end
-
-                            ST_BM_WR_F1: begin
-                                fifo_idx_q <= bm_fidx_done ? 11'd0 : bm_next_fidx;
-                                buf_rem_q  <= bm_next_brem;
-                                buf_addr_q <= bm_next_badr;
-                                bm_is32_q  <= bm_next_can32;
-                                if (bm_fidx_done || (bm_brem_zero && prd_eot_q)) begin
-                                    fifo_idx_q <= 11'd0; fsm_q <= ST_HPS_WR;
-                                end else if (bm_brem_zero) begin
-                                    prd_loaded_q <= 1'b0; fsm_q <= ST_BM_PRD0;
-                                end else begin
-                                    fsm_q <= ST_BM_MEM_RD;
                                 end
                             end
 

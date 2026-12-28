@@ -402,7 +402,7 @@ int main(int argc, char** argv) {
            sys.smiack_cnt, sys.smiact_low, sys.inta_cnt, sys.halt_cnt, sys.wb_cnt, sys.flush_cnt);
     printf("CMPXCHG8B #UD lock violations: %u\n", sys.lock_seen_during_ud_cx8);
 
-    if (sys.failed || !sys.done || sys.passed_tests.size() != 12 ||
+    if (sys.failed || !sys.done || sys.passed_tests.size() != 13 ||
         sys.lock_seen_during_ud_cx8 != 0 ||
         sys.smiack_cnt < 2 || sys.smiact_low == 0 || sys.inta_cnt < 1 || sys.wb_cnt < 1) {
         fprintf(stderr, "RESULT: FAIL (done=%d failed=%d suites=%zu)\n",
@@ -410,6 +410,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    printf("RESULT: 100%% PASS (%zu/11 test suites)\n", sys.passed_tests.size() - 1);
+    printf("RESULT: 100%% PASS (%zu/12 test suites)\n", sys.passed_tests.size() - 1);
     return 0;
 }

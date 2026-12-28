@@ -47,7 +47,7 @@ real_boot:
     movw %ax, %ds
     movw $0x2000, %si
     movw $0x2000, %di
-    movw $0x0800, %cx
+    movw $0x1000, %cx
     cld
     rep cs movsl
 
@@ -346,8 +346,129 @@ test3_start:
     xorw %ax, %ax
     movw %ax, %es
 
+    /* Real-mode pre-memory #UD priority & 0F 20..23 mod!=11 3-byte decode checks */
+    movw $rm_isr_db, 0x0004
+    movw $0x0000,    0x0006
+    movw $rm_isr_ud, 0x0018
+    movw $0x0000,    0x001A
+    movw $rm_isr_ss, 0x0030
+    movw $0x0000,    0x0032
+    movw $rm_isr_gp, 0x0034
+    movw $0x0000,    0x0036
+
+    /* ARPL [BX+SI], DI at 0xFFFF word limit boundary -> #UD (6), not #GP (13) */
+    movw $0xFFFF, %bx
+    xorw %si, %si
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x63, 0x38
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    /* 0F 00 /0..5 (SLDT/STR/LLDT/LTR/VERR/VERW) and 0F 02/03 (LAR/LSL) in Real Mode -> #UD */
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x00, 0xC0          /* SLDT AX */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x00, 0x0E, 0xFF, 0xFF /* STR [0xFFFF] */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    xorw %ax, %ax
+    .byte 0x0F, 0x00, 0xD0          /* LLDT AX */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x00, 0x1E, 0xFF, 0xFF /* LTR [0xFFFF] */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x00, 0x26, 0xFF, 0xFF /* VERR [0xFFFF] */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x00, 0x2E, 0xFF, 0xFF /* VERW [0xFFFF] */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x02, 0x06, 0xFF, 0xFF /* LAR AX, [0xFFFF] */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x03, 0x06, 0xFF, 0xFF /* LSL AX, [0xFFFF] */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+
+    /* 0F 20 06 (MOV CR0 with mod=00, rm=110) must be 3 bytes and never consume disp16 */
+    xorw %cx, %cx
+    .byte 0x0F, 0x20, 0x06
+    incw %cx
+    incw %cx
+    cmpw $2, %cx
+    jne fail_t3
+
+    /* 0F 21 (MOV DRx) with CR4.DE=1 and DR7.GD=1: #UD on DR4 beats #DB; DR0 triggers #DB */
+    movl $0x00000008, %eax
+    movl %eax, %cr4
+    movl $0x00002400, %eax
+    movl %eax, %dr7
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x21, 0x26          /* MOV DR4 with mod=00, rm=110 -> #UD */
+1:  cmpb $6, rm_exc_vec
+    jne fail_t3
+    movb $0xFF, rm_exc_vec
+    movw $1f, rm_exc_ip
+    .byte 0x0F, 0x21, 0x06          /* MOV DR0 with mod=00, rm=110 -> #DB (DR7.GD=1) */
+1:  cmpb $1, rm_exc_vec
+    jne fail_t3
+    xorl %eax, %eax
+    movl %eax, %cr4
+    movl $0xFFFF0FF0, %eax
+    movl %eax, %dr6
+    movl $0x00000400, %eax
+    movl %eax, %dr7
+
     PASS 3
     jmp enter_pmode
+
+rm_isr_db:
+    movb $1, %cs:rm_exc_vec
+    jmp rm_isr_fixip
+rm_isr_ud:
+    movb $6, %cs:rm_exc_vec
+    jmp rm_isr_fixip
+rm_isr_ss:
+    movb $12, %cs:rm_exc_vec
+    jmp rm_isr_fixip
+rm_isr_gp:
+    movb $13, %cs:rm_exc_vec
+rm_isr_fixip:
+    pushw %bp
+    movw %sp, %bp
+    movw %cs:rm_exc_ip, %ax
+    movw %ax, 2(%bp)
+    popw %bp
+    iret
+
+rm_exc_vec: .byte 0xFF
+rm_exc_ip:  .word 0
 
 sub_ret_imm:
     enter $8, $0
@@ -1633,12 +1754,727 @@ test11_start:
     movl %eax, %cr0
 
     PASS 11
+    jmp test12_start
+
+fail_t11:
+    FAIL 0x000B
+
+    /* ------------------------------------------------------------------------
+     * Test 12: V86 / Ring-3 Pre-Memory Exception Priority, 0F 20..23 Decode &
+     *          #UD > #GP(0) > #DB Priority, Mixed 16/32-bit SS.d_b Stack-Width
+     *          Preservation, and Hardware Task Switch to V86 + Expand-Down SS0
+     * ------------------------------------------------------------------------ */
+test12_start:
+    POST 0x0C
+
+    /* Install Test-12 IDT handlers for #DB(1), #UD(6), #SS(12), #GP(13), #PF(14), INT 0x40 */
+    movl $1, %ebx;    movl $t12_isr_db, %eax; movw $0x8E00, %dx; call set_idt_gate
+    movl $6, %ebx;    movl $t12_isr_ud, %eax; movw $0x8E00, %dx; call set_idt_gate
+    movl $12, %ebx;   movl $t12_isr_ss, %eax; movw $0x8E00, %dx; call set_idt_gate
+    movl $13, %ebx;   movl $t12_isr_gp, %eax; movw $0x8E00, %dx; call set_idt_gate
+    movl $14, %ebx;   movl $t12_isr_pf, %eax; movw $0x8E00, %dx; call set_idt_gate
+    movl $0x40, %ebx; movl $t12_isr_40, %eax; movw $0xEE00, %dx; call set_idt_gate
+
+    /* Configure PT0 (0x00029000): unmap page 0x00080000 (PTE 0x80 = 0),
+     * and mark page 0x0000F000 (PTE 0x0F) Supervisor-Only (U/S=0 -> 0x0000F003) */
+    movl $0x00000000, (0x00029000 + 0x80 * 4)
+    movl $0x0000F003, (0x00029000 + 0x0F * 4)
+    movl $0x55AA1234, 0x0000F000
+    /* Place ARPL [BX+SI], DI (63 38) at FCC5:2EC7 (linear 0x000FFB17) */
+    movb $0x63, 0x000FFB17
+    movb $0x38, 0x000FFB18
+
+    /* Enable 4 KB paging (PD[0]->PT0, PD[1]->PT1; clear PSE so 0..4 MB uses PT0) */
+    xorl %eax, %eax
+    movl %eax, %cr4
+    movl $0x00028000, %eax
+    movl %eax, %cr3
+    movl %cr0, %eax
+    orl  $0x80010000, %eax
+    movl %eax, %cr0
+    jmp  1f
+1:
+
+.macro T12_RUN_V86 cs_val, eip_val, ds_val, ss_val, sp_val, cr4_val, ret_lbl
+    movl $\cr4_val, %eax
+    movl %eax, %cr4
+    movl $0x11223344, %eax
+    movl %eax, %cr2
+    movb $0xFF, t12_last_vec
+    movl $\ret_lbl, t12_abort_r0
+    pushl $0x0000
+    pushl $0x0000
+    pushl $\ds_val
+    pushl $0x0000
+    pushl $\ss_val
+    pushl $\sp_val
+    pushl $0x00020002
+    pushl $\cs_val
+    pushl $\eip_val
+    iretl
+.endm
+
+    /* (A1) V86 ARPL [BX+SI], DI at FCC5:2EC7 with BX+SI=0xFFFF -> #UD (6), not #GP (13) */
+    movl $0x0000FFFF, %ebx
+    xorl %esi, %esi
+    T12_RUN_V86 0xFCC5, 0x2EC7, 0x0000, 0x0000, 0x1C00, 0x00000000, t12_v1
+t12_v1:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    /* (A2) V86 ARPL, 0F 00 /0..5, 0F 02, 0F 03 on unmapped DS=0x8000 -> #UD (6), CR2 intact */
+    T12_RUN_V86 0x0000, t12_v86_arpl, 0x8000, 0x0000, 0x1C00, 0x00000000, t12_v2
+t12_v2:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+    movl %cr2, %eax
+    cmpl $0x11223344, %eax
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_sldt, 0x8000, 0x0000, 0x1C00, 0x00000000, t12_v3
+t12_v3:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_str,  0x8000, 0x0000, 0x1C00, 0x00000000, t12_v4
+t12_v4:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_lldt, 0x8000, 0x0000, 0x1C00, 0x00000000, t12_v5
+t12_v5:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_ltr,  0x8000, 0x0000, 0x1C00, 0x00000000, t12_v6
+t12_v6:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_verr, 0x8000, 0x0000, 0x1C00, 0x00000000, t12_v7
+t12_v7:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_verw, 0x8000, 0x0000, 0x1C00, 0x00000000, t12_v8
+t12_v8:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_lar,  0x8000, 0x0000, 0x1C00, 0x00000000, t12_v9
+t12_v9:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    T12_RUN_V86 0x0000, t12_v86_lsl,  0x8000, 0x0000, 0x1C00, 0x00000000, t12_v10
+t12_v10:
+    cmpb $6, t12_last_vec
+    jne fail_t12
+
+    /* (A3) V86 LGDT [0] on unmapped DS=0x8000 -> #GP(0) (13), not #PF, CR2 intact */
+    T12_RUN_V86 0x0000, t12_v86_lgdt, 0x8000, 0x0000, 0x1C00, 0x00000000, t12_v11
+t12_v11:
+    cmpb $13, t12_last_vec
+    jne fail_t12
+    movl %cr2, %eax
+    cmpl $0x11223344, %eax
+    jne fail_t12
+
+    /* (A4) V86 POPFD (VME=1, IOPL=0, SP=0xFFFE) -> #GP(0) (13), not #SS (12) */
+    T12_RUN_V86 0x0000, t12_v86_popfd, 0x0000, 0x0000, 0xFFFE, 0x00000001, t12_v12
+t12_v12:
+    cmpb $13, t12_last_vec
+    jne fail_t12
+
+    /* (A5) V86 POPF (VME=0, IOPL=0) on unmapped SS=0x8000 -> #GP(0) (13), not #PF (14) */
+    T12_RUN_V86 0x0000, t12_v86_popf,  0x0000, 0x8000, 0x0100, 0x00000000, t12_v13
+t12_v13:
+    cmpb $13, t12_last_vec
+    jne fail_t12
+    movl %cr2, %eax
+    cmpl $0x11223344, %eax
+    jne fail_t12
+
+    /* (B) Ring-3 CPL=3 pre-memory #GP(0) vs #PF & 0F 20..23 #UD > #GP(0) > #DB + mod!=11 3B decode */
+    movl $0x00000008, %eax          /* CR4.DE = 1 */
+    movl %eax, %cr4
+    movl $0x00002400, %eax          /* DR7.GD = 1 */
+    movl %eax, %dr7
+    movl $0x55667788, %eax
+    movl %eax, %cr2
+    movl $0, t12_abort_r0
+    movl $t12_r0_after_r3, t12_r3_exit_ptr
+
+    pushl $0x33
+    pushl $0x0001C000
+    pushl $0x00000002
+    pushl $0x1B
+    pushl $t12_r3_entry
+    iretl
+
+t12_r3_entry:
+    movw $0x33, %ax
+    movw %ax, %ds
+    movw %ax, %es
+
+    /* LGDT/LIDT/LMSW/LLDT/LTR at CPL=3 on unmapped [0x00080000] -> #GP(0), CR2 untouched */
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    lgdt 0x00080000
+1:  cmpb $13, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    lidt 0x00080000
+1:  cmpb $13, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    lmsw 0x00080000
+1:  cmpb $13, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    lldt 0x00080000
+1:  cmpb $13, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    ltr  0x00080000
+1:  cmpb $13, t12_last_vec
+    jne t12_r3_fail
+
+    /* LGDT %eax (0F 01 D0) at CPL=3 -> #UD (6) beats #GP(0) */
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x01, 0xD0
+1:  cmpb $6, t12_last_vec
+    jne t12_r3_fail
+
+    /* 0F 20..23 at CPL=3 with CR4.DE=1, DR7.GD=1, and mod=00 rm=100/101 (SIB/disp32 encodings):
+     * CR1/CR5 and DR4/DR5 must raise #UD (6) ahead of #GP(0) and #DB; DR0 must raise #GP(0) ahead of #DB */
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x20, 0x0C          /* MOV CR1, mod=00 rm=100 -> #UD */
+1:  cmpb $6, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x22, 0x2D          /* MOV to CR5, mod=00 rm=101 -> #UD */
+1:  cmpb $6, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x21, 0x24          /* MOV from DR4, mod=00 rm=100 -> #UD */
+1:  cmpb $6, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x23, 0x2D          /* MOV to DR5, mod=00 rm=101 -> #UD */
+1:  cmpb $6, t12_last_vec
+    jne t12_r3_fail
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x21, 0x04          /* MOV from DR0, mod=00 rm=100 -> #GP(0) beats #DB */
+1:  cmpb $13, t12_last_vec
+    jne t12_r3_fail
+
+    movl $1, t12_r3_ok
+t12_r3_fail:
+    int $0x40
+
+t12_r0_after_r3:
+    cmpl $1, t12_r3_ok
+    jne fail_t12
+    movl %cr2, %eax
+    cmpl $0x55667788, %eax
+    jne fail_t12
+    /* DR7.GD (bit 13) must still be 1 because #UD and #GP(0) took priority over #DB in Ring 3:
+     * in Ring 0 with CR4.DE=1, DR4 still raises #UD ahead of #DB, then DR0 triggers #DB(1)! */
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x23, 0x24          /* Ring-0 MOV DR4 (mod=00 rm=100) -> #UD beats #DB */
+1:  cmpb $6, t12_last_vec
+    jne fail_t12
+
+    movb $0xFF, t12_last_vec
+    movl $1f, t12_resume_eip
+    .byte 0x0F, 0x21, 0x05          /* Ring-0 MOV DR0 (mod=00 rm=101) -> #DB(1) */
+1:  cmpb $1, t12_last_vec
+    jne fail_t12
+
+    xorl %eax, %eax
+    movl %eax, %cr4
+    movl $0xFFFF0FF0, %eax
+    movl %eax, %dr6
+    movl $0x00000400, %eax
+    movl %eax, %dr7
+
+    /* 32-bit 0F 20 with mod=00 rm=100 (SIB), mod=00 rm=101 (disp32), mod=01, mod=10 must all be 3 bytes */
+    movl %esp, %esi
+    movl %ebp, %edi
+    xorl %ecx, %ecx
+    .byte 0x0F, 0x20, 0x04          /* mod=00 rm=100 -> writes ESP, 3 bytes (no SIB!) */
+    incl %ecx
+    .byte 0x0F, 0x20, 0x05          /* mod=00 rm=101 -> writes EBP, 3 bytes (no disp32!) */
+    incl %ecx
+    .byte 0x0F, 0x20, 0x40          /* mod=01 rm=000 -> writes EAX, 3 bytes (no disp8!) */
+    incl %ecx
+    .byte 0x0F, 0x20, 0x80          /* mod=10 rm=000 -> writes EAX, 3 bytes (no disp32!) */
+    incl %ecx
+    movl %esi, %esp
+    movl %edi, %ebp
+    cmpl $4, %ecx
+    jne fail_t12
+
+    /* (C1) Mixed stack width: 16-bit CS (0x58, D/B=0) on 32-bit SS (0x10, D/B=1)
+     * ENTER / LEAVE / RETF imm16 must update full 32-bit ESP across 64 KB boundary */
+    movl %esp, %edi
+    movl $0x00020004, %esp
+    movl $0x0002BEEF, %ebp
+    movw $t12_c1_after_retf1, 0x0001FFF8
+    movw $0x0008,             0x0001FFFA
+    ljmpl $0x58, $t12_code16_on_ss32
+t12_c1_after_retf1:
+    cmpl $0x0002000C, %esp
+    jne fail_t12
+    cmpl $0x0002BEEF, %ebp
+    jne fail_t12
+    /* Unsigned imm16 >= 0x8000 on RETF imm16 with SS.d_b=1 must zero-extend (+0x8000, not -0x8000) */
+    movl $0x00014000, %esp
+    movw $t12_c1_after_retf2, 0x00014000
+    movw $0x0008,             0x00014002
+    ljmpl $0x58, $t12_code16_retf_8000
+t12_c1_after_retf2:
+    cmpl $0x0001C004, %esp
+    jne fail_t12
+    movl %edi, %esp
+
+    /* (C2) Mixed stack width: 32-bit CS (0x1B, D/B=1) on 16-bit SS (0x63, D/B=0, base=0x00010000)
+     * iret_outer must restore full 32-bit outer ESP (never leaking Ring-0 ESP[31:16]), while
+     * same-ring ENTER, LEAVE, and RETF imm16 preserve ESP[31:16] and wrap 16-bit SP */
+    movl $t12_c2_after_r3, t12_r3_exit_ptr
+    movl $t12_r3_c2_retf_done, 0x0001FFF8
+    movl $0x001B,              0x0001FFFC
+    movl $0x0004D000, %esp          /* Ring-0 ESP[31:16] = 0x0004 (must NOT leak to Ring-3!) */
+    pushl $0x0063                   /* Ring-3 16-bit SS (D/B=0, base=0x00010000) */
+    pushl $0x0077FFF0               /* outer ESP = 0x0077FFF0 saved in Ring-0 frame */
+    pushl $0x00000002
+    pushl $0x001B                   /* Ring-3 32-bit CS */
+    pushl $t12_r3_c2_entry
+    iretl
+
+t12_r3_c2_entry:
+    movw $0x33, %ax
+    movw %ax, %ds
+    /* iret_outer to SS.d_b=0 must restore full 32-bit outer ESP == 0x0077FFF0 */
+    movl %esp, %ebx
+    /* 32-bit ENTER $0x20, $0 + LEAVE on SS.d_b=0 must preserve ESP[31:16] == 0x0064 */
+    movl $0x00640100, %esp
+    movl $0xDEAD0200, %ebp
+    enter $0x20, $0
+    movl %esp, %ecx                 /* Expect 0x006400DC (0x0100 - 4 - 0x20) */
+    movl $0xCAFE0200, 0x00010200    /* Value for LEAVE to pop into 32-bit EBP from SS:0x0200 */
+    movw $0x0200, %bp               /* EBP = 0x00640200 (BP = 0x0200) */
+    leave
+    movl %esp, %edx                 /* Expect 0x00640204, EBP == 0xCAFE0200 */
+    movl %ebp, %esi
+    /* 32-bit RETF $0x10 at SP=0xFFF8 must wrap SP -> 0x0010 while preserving ESP[31:16] == 0x0064 */
+    movl $0x0064FFF8, %esp
+    lret $0x10
+t12_r3_c2_retf_done:
+    movl %esp, %edi                 /* Expect 0x00640010 */
+    int $0x40
+
+t12_c2_after_r3:
+    cmpl $0x0077FFF0, %ebx
+    jne fail_t12
+    cmpl $0x006400DC, %ecx
+    jne fail_t12
+    cmpl $0x00640204, %edx
+    jne fail_t12
+    cmpl $0xCAFE0200, %esi
+    jne fail_t12
+    cmpl $0x00640010, %edi
+    jne fail_t12
+
+    /* (D) Hardware Task Switch to V86 (EFLAGS.VM=1, CPL=3) via LTR + IRETD (NT=1),
+     *     V86 -> Ring-0 #PF & #GP delivery onto 16-bit Expand-Down TSS.SS0 (AR=0x96, limit=0,
+     *     D/B=0, ESP0=0x0300), Ring-0 32-bit POPAD on Expand-Down SS0, and 2nd LTR + IRETD (NT=1) */
+    movl $0x0002C000, %edi          /* Clear TSS_V86 (0x2C000) & TSS_HELPER (0x2C800) */
+    xorl %eax, %eax
+    movl $64, %ecx
+    cld
+    rep stosl
+    movl $0x0002C800, %edi
+    movl $64, %ecx
+    rep stosl
+    movl $0x0002D000, %edi          /* Clear LDT_JEMM (0x2D000, 32 B) */
+    movl $8, %ecx
+    rep stosl
+
+    /* Populate TSS_V86 at 0x0002C000 (GDT 0x70, statically Busy 0x8B) */
+    movl $0x00000300, (0x0002C000 + 4)  /* ESP0 = 0x0300 */
+    movw $0x0068,     (0x0002C000 + 8)  /* SS0  = 0x68 (16-bit Expand-Down, AR=0x96, lim=0, D/B=0) */
+    movl $0x00028000, (0x0002C000 + 28) /* CR3  = 0x00028000 */
+    movl $(0x00010000 + t12_jemm_v86_p1), (0x0002C000 + 32) /* EIP with dirty high word to test 16b mask */
+    movl $0x00020002, (0x0002C000 + 36) /* EFLAGS: VM=1, IOPL=0 */
+    movl $0x1111AAAA, (0x0002C000 + 40) /* EAX */
+    movl $0x2222BBBB, (0x0002C000 + 44) /* ECX */
+    movl $0x3333CCCC, (0x0002C000 + 48) /* EDX */
+    movl $0x4444DDDD, (0x0002C000 + 52) /* EBX */
+    movl $0x00001B00, (0x0002C000 + 56) /* ESP */
+    movl $0x5555EEEE, (0x0002C000 + 60) /* EBP */
+    movl $0x66667777, (0x0002C000 + 64) /* ESI */
+    movl $0x88889999, (0x0002C000 + 68) /* EDI */
+    movw $0x2345,     (0x0002C000 + 72) /* ES */
+    movw $0x0000,     (0x0002C000 + 76) /* CS */
+    movw $0x0000,     (0x0002C000 + 80) /* SS */
+    movw $0x1234,     (0x0002C000 + 84) /* DS */
+    movw $0x3456,     (0x0002C000 + 88) /* FS */
+    movw $0x4567,     (0x0002C000 + 92) /* GS */
+    movw $0x0080,     (0x0002C000 + 96) /* LDTR = 0x80 */
+    movw $0x0088,     (0x0002C000 + 102)/* IOBP */
+    movb $0xFE,       (0x0002C000 + 0x88 + 0x0C) /* Port 0x60 untrapped (0), ports 0x61..0x67 trapped (1) */
+    movb $0xFF,       (0x0002C000 + 0xFF)
+
+    /* Populate TSS_HELPER at 0x0002C800 (GDT 0x78, Avail 0x89, backlink = 0x0070) */
+    movw $0x0070,     (0x0002C800 + 0)
+    movl $0x0001D000, (0x0002C800 + 4)
+    movw $0x0010,     (0x0002C800 + 8)
+    movl $0x00028000, (0x0002C800 + 28)
+    movw $0x0088,     (0x0002C800 + 102)
+
+    /* Prepare 8 dwords at SS0:0x0016..0x0032 (phys 0x0002B016) for Ring-0 Expand-Down POPAD check */
+    movl $0xA1A10001, 0x0002B016    /* EDI */
+    movl $0xA2A20002, 0x0002B01A    /* ESI */
+    movl $0xA3A30003, 0x0002B01E    /* EBP */
+    movl $0xDEADBEEF, 0x0002B022    /* (ignored ESP slot) */
+    movl $0xA4A40004, 0x0002B026    /* EBX */
+    movl $0xA5A50005, 0x0002B02A    /* EDX */
+    movl $0xA6A60006, 0x0002B02E    /* ECX */
+    movl $0xA7A70007, 0x0002B032    /* EAX */
+
+    movl $1, t12_jemm_mode
+    movl $0, t12_jemm_pf_ok
+    movl $0, t12_jemm_gp_ok
+    movl $0, t12_jemm_p2_ok
+    movl $t12_jemm_finished, t12_r3_exit_ptr
+
+    /* Switch 1: LTR 0x78 (marks 0x78 Busy, keeps 0x70 Busy) + IRETD with NT=1 -> TSS_V86! */
+    movw $0x0078, %ax
+    ltr  %ax
+    pushfl
+    orl  $0x00004000, (%esp)
+    popfl
+    iretl
+
+t12_jemm_finished:
+    movl $0, t12_jemm_mode
+    /* Clear TSS1 (0x38) busy bit in GDT and restore TR = 0x38 */
+    andl $0xFFFFFDFF, gdt_table + 0x38 + 4
+    movw $0x0038, %ax
+    ltr  %ax
+    xorl %eax, %eax
+    lldt %ax
+    clts
+
+    cmpl $1, t12_jemm_pf_ok
+    jne fail_t12
+    cmpl $1, t12_jemm_gp_ok
+    jne fail_t12
+    cmpl $0x4A454D4D, t12_jemm_p2_ok
+    jne fail_t12
+
+    /* Restore PT0 and disable paging cleanly */
+    movl $0x00080007, (0x00029000 + 0x80 * 4)
+    movl $0x0000F007, (0x00029000 + 0x0F * 4)
+    movl %cr0, %eax
+    andl $0x7FFEFFFF, %eax
+    movl %eax, %cr0
+
+    PASS 12
     /* Signal all tests complete! */
     PASS 0xFFFF
 4:  jmp 4b
 
-fail_t11:
-    FAIL 0x000B
+fail_t12:
+    FAIL 0x000C
+
+/* 16-bit Protected-Mode & V86 helpers for Test 12 */
+.code16
+t12_code16_on_ss32:
+    enter $0x10, $0                 /* ESP: 0x00020004 -> push BP (0x00020002) -> sub 0x10 = 0x0001FFF2 */
+    cmpl $0x0001FFF2, %esp
+    jne 1f
+    leave                           /* ESP: 0x00020004 */
+    cmpl $0x00020004, %esp
+    jne 1f
+    movl $0x0001FFF8, %esp
+    lret $0x10                      /* Pops 4 B + 0x10 -> ESP = 0x0002000C */
+1:  FAIL 0x00C1
+
+t12_code16_retf_8000:
+    lret $0x8000
+
+t12_v86_arpl:
+    .byte 0x63, 0x06, 0x00, 0x00
+    int $0x40
+t12_v86_sldt:
+    .byte 0x0F, 0x00, 0x06, 0x00, 0x00
+    int $0x40
+t12_v86_str:
+    .byte 0x0F, 0x00, 0x0E, 0x00, 0x00
+    int $0x40
+t12_v86_lldt:
+    .byte 0x0F, 0x00, 0x16, 0x00, 0x00
+    int $0x40
+t12_v86_ltr:
+    .byte 0x0F, 0x00, 0x1E, 0x00, 0x00
+    int $0x40
+t12_v86_verr:
+    .byte 0x0F, 0x00, 0x26, 0x00, 0x00
+    int $0x40
+t12_v86_verw:
+    .byte 0x0F, 0x00, 0x2E, 0x00, 0x00
+    int $0x40
+t12_v86_lar:
+    .byte 0x0F, 0x02, 0x06, 0x00, 0x00
+    int $0x40
+t12_v86_lsl:
+    .byte 0x0F, 0x03, 0x06, 0x00, 0x00
+    int $0x40
+t12_v86_lgdt:
+    .byte 0x0F, 0x01, 0x16, 0x00, 0x00
+    int $0x40
+t12_v86_popfd:
+    .byte 0x66, 0x9D
+    int $0x40
+t12_v86_popf:
+    .byte 0x9D
+    int $0x40
+
+t12_jemm_v86_p1:
+    /* Verify V86 registers & real-mode segment selectors loaded by UROM_TASK_SWITCH */
+    cmpl $0x1111AAAA, %eax
+    jne t12_jemm_v86_fail
+    cmpl $0x4444DDDD, %ebx
+    jne t12_jemm_v86_fail
+    cmpl $0x88889999, %edi
+    jne t12_jemm_v86_fail
+    movw %ds, %ax
+    cmpw $0x1234, %ax
+    jne t12_jemm_v86_fail
+    movw %es, %ax
+    cmpw $0x2345, %ax
+    jne t12_jemm_v86_fail
+    movw %fs, %ax
+    cmpw $0x3456, %ax
+    jne t12_jemm_v86_fail
+    movw %gs, %ax
+    cmpw $0x4567, %ax
+    jne t12_jemm_v86_fail
+    cmpw $0x1B00, %sp
+    jne t12_jemm_v86_fail
+
+    /* Read Supervisor-Only page 0x0000F000 (DS=0x0F00:0x0000) -> MUST fault with user #PF (err=5)
+     * onto Expand-Down SS0=0x68 (proving CPL==3 / dtlb_cpl_user_q==1 after task switch to V86!) */
+    movw $0x0F00, %ax
+    movw %ax, %ds
+t12_jemm_pf_inst:
+    movw 0x0000, %ax                /* 3-byte A1 00 00 -> skipped by Ring-0 #PF monitor */
+t12_jemm_after_pf:
+    /* Verify iret_to_v86 off Expand-Down SS0 restored V86 ES/FS/GS selectors */
+    movw %es, %ax
+    cmpw $0x2345, %ax
+    jne t12_jemm_v86_fail
+    movw %fs, %ax
+    cmpw $0x3456, %ax
+    jne t12_jemm_v86_fail
+    movw %gs, %ax
+    cmpw $0x4567, %ax
+    jne t12_jemm_v86_fail
+    /* 8-bit V86 IN/OUT on port 0x60 must NOT check adjacent trapped port 0x61 in TSS IOBP */
+    movw $0x0060, %dx
+    inb  %dx, %al
+    outb %al, %dx
+    /* Now trigger V86 INT 0x67 (#GP(0) onto Expand-Down SS0 -> Ring-0 POPAD + 2nd LTR/IRETD!) */
+    int $0x67
+t12_jemm_v86_fail:
+    FAIL 0x00C2
+
+t12_jemm_v86_p2:
+    xorw %ax, %ax
+    movw %ax, %ds
+    movl $0x4A454D4D, t12_jemm_p2_ok
+    int $0x40
+
+.code32
+t12_isr_db:
+    pushl $0
+    pushw %ds
+    pushl %eax
+    movw $0x10, %ax
+    movw %ax, %ds
+    movb $1, t12_last_vec
+    jmp t12_isr_common
+
+t12_isr_ud:
+    pushl $0
+    pushw %ds
+    pushl %eax
+    movw $0x10, %ax
+    movw %ax, %ds
+    movb $6, t12_last_vec
+    jmp t12_isr_common
+
+t12_isr_ss:
+    pushw %ds
+    pushl %eax
+    movw $0x10, %ax
+    movw %ax, %ds
+    movb $12, t12_last_vec
+    jmp t12_isr_common
+
+t12_isr_gp:
+    pushw %ds
+    pushl %eax
+    movw $0x10, %ax
+    movw %ax, %ds
+    cmpl $0, t12_jemm_mode
+    jne t12_jemm_gp_monitor
+    movb $13, t12_last_vec
+    jmp t12_isr_common
+
+t12_isr_pf:
+    pushw %ds
+    pushl %eax
+    movw $0x10, %ax
+    movw %ax, %ds
+    cmpl $0, t12_jemm_mode
+    jne t12_jemm_pf_monitor
+    movb $14, t12_last_vec
+    jmp t12_isr_common
+
+t12_isr_common:
+    movl t12_abort_r0, %eax
+    testl %eax, %eax
+    jz 1f
+    movw %ds, %bx
+    movw %bx, %es
+    movw %bx, %ss
+    movl $0x0001F000, %esp
+    jmp *%eax
+1:  movl t12_resume_eip, %eax
+    movl %eax, 10(%esp)
+    popl %eax
+    popw %ds
+    addl $4, %esp
+    iretl
+
+t12_jemm_pf_monitor:
+    popl %eax
+    popw %ds                        /* Saved V86 DS was zeroed on V86->R0 entry; reload Ring-0 DS=0x10 */
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ss, %ax
+    cmpw $0x0068, %ax
+    jne fail_t12
+    cmpl $0x000002D8, %esp
+    jne fail_t12
+    cmpl $5, (%esp)                 /* User-mode read #PF error code (U=1, W=0, P=1) */
+    jne fail_t12
+    movl %cr2, %eax
+    cmpl $0x0000F000, %eax
+    jne fail_t12
+    xorl %eax, %eax
+    sldt %ax
+    cmpw $0x0080, %ax
+    jne fail_t12
+    str  %ax
+    cmpw $0x0070, %ax
+    jne fail_t12
+    movw %es, %ax
+    testw %ax, %ax
+    jnz fail_t12
+    cmpl $0x00004567, 36(%esp)      /* Pushed V86 GS */
+    jne fail_t12
+    cmpl $0x00003456, 32(%esp)      /* Pushed V86 FS */
+    jne fail_t12
+    cmpl $0x00002345, 24(%esp)      /* Pushed V86 ES */
+    jne fail_t12
+    movl $t12_jemm_after_pf, 4(%esp)
+    movl $1, t12_jemm_pf_ok
+    addl $4, %esp                   /* Pop #PF error code (SP: 0x02D8 -> 0x02DC) */
+    iretl                           /* iret_to_v86 off 16-bit Expand-Down SS0=0x68! */
+
+t12_jemm_gp_monitor:
+    popl %eax
+    popw %ds
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ss, %ax
+    cmpw $0x0068, %ax
+    jne fail_t12
+    cmpl $0x000002D8, %esp
+    jne fail_t12
+    cmpl $0, (%esp)                 /* V86 INT 0x67 w/ IOPL=0 -> #GP(0) */
+    jne fail_t12
+
+    /* Test 32-bit POPAD on 16-bit Expand-Down SS0=0x68 (AR=0x96, limit=0, D/B=0) at ESP=0x0016 -> 0x0036 */
+    movl $0x00000016, %esp
+    popal
+    cmpl $0x00000036, %esp
+    jne fail_t12
+    cmpl $0xA7A70007, %eax
+    jne fail_t12
+    cmpl $0xA6A60006, %ecx
+    jne fail_t12
+    cmpl $0xA5A50005, %edx
+    jne fail_t12
+    cmpl $0xA4A40004, %ebx
+    jne fail_t12
+    cmpl $0xA3A30003, %ebp
+    jne fail_t12
+    cmpl $0xA2A20002, %esi
+    jne fail_t12
+    cmpl $0xA1A10001, %edi
+    jne fail_t12
+
+    movl $1, t12_jemm_gp_ok
+    /* Switch 2: patch TSS_V86.EIP -> t12_jemm_v86_p2, LTR 0x78 (leaving TSS_V86 Busy 0x8B!) + IRETD (NT=1)! */
+    movw $0x10, %ax
+    movw %ax, %ss
+    movl $0x0001F000, %esp
+    movl $t12_jemm_v86_p2, (0x0002C000 + 32)
+    movl $0x00023002,      (0x0002C000 + 36) /* EFLAGS: VM=1, IOPL=3 so V86 INT 0x40 exits via gate 0x40 */
+    movw $0x0070,          (0x0002C800 + 0)
+    movw $0x0078, %ax
+    ltr  %ax
+    pushfl
+    orl  $0x00004000, (%esp)
+    popfl
+    iretl
+
+t12_isr_40:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $0x0001F000, %esp
+    movl t12_abort_r0, %eax
+    testl %eax, %eax
+    jz 1f
+    jmp *%eax
+1:  jmp *t12_r3_exit_ptr
 
 /* ============================================================================
  * Protected-Mode Setup Helpers, GDT, IDT & Exception/IRQ Handlers
@@ -1839,6 +2675,12 @@ gdt_table:
     .word 0xEC00
     .word 0x0000
     .quad 0x0000E9025800007F        /* 0x50: TSS3 (base=0x00025800, lim=0x7F, DPL=3 avail 32b) */
+    .quad 0x00009A000000FFFF        /* 0x58: Ring-0 16-bit Code (base=0, lim=64KB, D/B=0) */
+    .quad 0x0000F2010000FFFF        /* 0x60: Ring-3 16-bit Stack/Data (base=0x00010000, lim=64KB, D/B=0, DPL=3) */
+    .quad 0x00009602B0000000        /* 0x68: Ring-0 16-bit Expand-Down Stack SS0 (base=0x0002B000, lim=0, D/B=0, AR=0x96) */
+    .quad 0x00008B02C00000FF        /* 0x70: TSS_V86 (base=0x0002C000, lim=0xFF, statically Busy 0x8B) */
+    .quad 0x00008902C80000FF        /* 0x78: TSS_HELPER (base=0x0002C800, lim=0xFF, Avail 0x89) */
+    .quad 0x00008202D000001F        /* 0x80: LDT_JEMM (base=0x0002D000, lim=0x1F, Present LDT 0x82) */
 gdt_end:
 
 gdt_desc:
@@ -1860,6 +2702,15 @@ irq20_ran:       .long 0
 v86_int30_ran:   .long 0
 v86_monitor_hit: .long 0
 v86_exit_ptr:    .long 0
+t12_abort_r0:    .long 0
+t12_resume_eip:  .long 0
+t12_r3_exit_ptr: .long 0
+t12_r3_ok:       .long 0
+t12_jemm_mode:   .long 0
+t12_jemm_pf_ok:  .long 0
+t12_jemm_gp_ok:  .long 0
+t12_jemm_p2_ok:  .long 0
+t12_last_vec:    .byte 0xFF
 
 /* ============================================================================
  * Reset Vector at 0xFFFF_FFF0 (CS.base = 0xFFFF_0000, EIP = 0xFFF0)

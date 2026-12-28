@@ -394,7 +394,8 @@ module superio_w83977tf
         endcase
     end
     wire  [14:0] uart_std_dds_next = {1'b0, uart_std_dds_q} + uart_std_inc;
-    wire         uart_18432_ovf    = (uart_std_dds_next >= 15'd15625);
+    wire  [15:0] uart_std_dds_sub  = {1'b0, uart_std_dds_next} - 16'd15625;
+    wire         uart_18432_ovf    = ~uart_std_dds_sub[15];
     logic        uart_18432_tick;
 
     always_ff @(posedge clk_cpu) begin
@@ -402,14 +403,15 @@ module superio_w83977tf
             uart_std_dds_q  <= 14'd0;
             uart_18432_tick <= 1'b0;
         end else if (pci_ce) begin
-            uart_std_dds_q  <= uart_18432_ovf ? (uart_std_dds_next[13:0] - 14'd15625) : uart_std_dds_next[13:0];
+            uart_std_dds_q  <= uart_18432_ovf ? uart_std_dds_sub[13:0] : uart_std_dds_next[13:0];
             uart_18432_tick <= uart_18432_ovf;
         end
     end
 
     uart_16550a #(
         .USE_EXT_SPEED (1'b1),
-        .USE_MLAB      (USE_MLAB)
+        .USE_MLAB      (1'b0),
+        .RX_USE_MLAB   (1'b0)
     ) u_com1 (
         .clk_cpu        (clk_cpu),
         .pci_ce         (pci_ce),
@@ -438,7 +440,8 @@ module superio_w83977tf
 
     uart_16550a #(
         .USE_EXT_SPEED (1'b0),
-        .USE_MLAB      (USE_MLAB)
+        .USE_MLAB      (USE_MLAB),
+        .RX_USE_MLAB   (USE_MLAB)
     ) u_com2 (
         .clk_cpu        (!USE_MLAB ? clk_cpu         : 1'b0),
         .pci_ce         (!USE_MLAB ? pci_ce          : 1'b0),
@@ -569,19 +572,12 @@ module superio_w83977tf
         end
     end
 
-    wire [31:0] packed_rdata = {
-        isa_req.be[3] ? mux_rbyte : 8'd0,
-        isa_req.be[2] ? mux_rbyte : 8'd0,
-        isa_req.be[1] ? mux_rbyte : 8'd0,
-        (isa_req.be[0] || !(|isa_req.be)) ? mux_rbyte : 8'd0
-    };
-
     always_comb begin
         isa_rsp         = isa_rsp_idle();
         isa_rsp.claim   = any_claim;
         isa_rsp.iochrdy = 1'b1;
         isa_rsp.iochk_n = mpu_iochk_n;
-        isa_rsp.rdata   = any_claim ? packed_rdata : 32'h0;
+        isa_rsp.rdata   = any_claim ? {4{mux_rbyte}} : 32'h0;
 
         if (ldn0_en_q && fdc_irq && (ldn0_irq_q != 4'd0))       isa_rsp.irq[ldn0_irq_q]     = 1'b1;
         if (ldn1_en_q && lpt_irq && (ldn1_irq_q != 4'd0))       isa_rsp.irq[ldn1_irq_q]     = 1'b1;

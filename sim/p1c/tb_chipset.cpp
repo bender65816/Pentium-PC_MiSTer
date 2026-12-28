@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <vector>
 #include <unordered_map>
 #include <deque>
@@ -34,6 +35,9 @@ struct ChipsetEnv {
     std::unordered_map<uint32_t, uint64_t> ddr3;
     std::deque<DdrBeat> ddr_rd_q;
     int ddr_rd_delay = 0;
+    uint64_t ddr_req_cnt = 0;
+    uint32_t last_ddr_addr = 0;
+    bool last_ddr_we = false;
 
     // Virtual disk images: HDD 0 (.vhd 512B sectors) & CD-ROM 2 (.iso 2048B blocks = 4x512B)
     std::vector<uint8_t> hdd0;
@@ -75,7 +79,7 @@ struct ChipsetEnv {
 
     ChipsetEnv() {
         dut.clk_cpu = 0; dut.pci_ce = 0; dut.rst = 0; dut.por_rst = 0; dut.fdd0_present = 1;
-        dut.cfg_id_440fx = 0; dut.cfg_ram_sz = 0;
+        dut.cfg_id_440fx = 0; dut.cfg_ram_sz = 0; dut.cfg_sharefs_en = 1;
         dut.hps_rtc[0] = 0; dut.hps_rtc[1] = 0; dut.hps_rtc[2] = 0;
         dut.bio_download = 0; dut.bio_index = 0; dut.bio_wr = 0; dut.bio_addr = 0; dut.bio_dout = 0;
         dut.ide_img_mounted = 0; dut.ide_img_readonly = 0;
@@ -494,6 +498,9 @@ struct ChipsetEnv {
         if (ddr_rd_delay > 0) ddr_rd_delay--;
 
         if (ddr_v_lat) {
+            ddr_req_cnt++;
+            last_ddr_addr = ddr_a_lat;
+            last_ddr_we   = ddr_we_lat;
             // Hard invariant: never touch ascal forbidden DDR3 range
             if (ddr_a_lat >= DDR3_ASCAL_LO && ddr_a_lat <= DDR3_ASCAL_HI) {
                 check(false, "DDR3 accessed forbidden ascal framebuffer range!");
@@ -2353,9 +2360,9 @@ int main(int argc, char** argv) {
     }
 
     // =========================================================================
-    // TEST 18: Baked-in 256 KB Socket 7 SeaBIOS fallback & external boot0.rom override
+    // TEST 18: Baked-in 64 KB Socket 7 SeaBIOS fallback & 128 KB / 256 KB boot0.rom override
     // =========================================================================
-    std::printf("[T18] Baked-in 256 KB SeaBIOS POR unpack & external boot0.rom override\n");
+    std::printf("[T18] Baked-in 64 KB SeaBIOS POR unpack & 128 KB / 256 KB external boot0.rom override\n");
     {
         env.dut.bio_download = 0;
         env.dut.bio_wr       = 0;
@@ -2368,41 +2375,306 @@ int main(int argc, char** argv) {
         }
         for (int i = 0; i < 32; ++i) env.tick();
 
-        uint32_t fnv = 0x811C9DC5u;
+        uint32_t fnv32 = 0x811C9DC5u;
+        uint64_t fnv64 = 0xCBF29CE484222325ULL;
+        uint32_t crc32 = 0xFFFFFFFFu;
+        bool     lo192k_zero = true;
+        bool     e000_zero   = true;
+        std::vector<uint8_t> unpacked(262144u, 0);
+
         for (uint32_t qw = 0; qw < 0x8000u; ++qw) {
             uint64_t w = env.ddr_peek64(DDR3_BIOS_BASE + qw);
+            if (qw < 0x6000u && w != 0ULL) lo192k_zero = false;
+            if (qw >= 0x4000u && qw < 0x6000u && w != 0ULL) e000_zero = false;
             for (int b = 0; b < 8; ++b) {
                 uint8_t byte_v = static_cast<uint8_t>((w >> (b * 8)) & 0xFFu);
-                fnv = (fnv ^ byte_v) * 0x01000193u;
+                unpacked[qw * 8u + uint32_t(b)] = byte_v;
+                fnv32 = (fnv32 ^ byte_v) * 0x01000193u;
+                fnv64 = (fnv64 ^ byte_v) * 0x00000100000001B3ULL;
+                crc32 ^= byte_v;
+                for (int bit = 0; bit < 8; ++bit) {
+                    crc32 = (crc32 & 1u) ? ((crc32 >> 1) ^ 0xEDB88320u) : (crc32 >> 1);
+                }
             }
         }
+        crc32 ^= 0xFFFFFFFFu;
+
+        // If fw/roms/boot0.rom is present locally, compare all 262,144 bytes directly
+        bool file_match_ok = true;
+        {
+            std::ifstream bf("../fw/roms/boot0.rom", std::ios::binary);
+            if (!bf.is_open()) bf.open("fw/roms/boot0.rom", std::ios::binary);
+            if (bf.is_open()) {
+                std::vector<uint8_t> ref_rom((std::istreambuf_iterator<char>(bf)),
+                                             std::istreambuf_iterator<char>());
+                file_match_ok = (ref_rom.size() == 262144u) && (ref_rom == unpacked);
+            }
+        }
+
+        uint64_t sb_e000 = env.mem_read64(0xFFFE0000u);
+        uint64_t sb_efff = env.mem_read64(0xFFFEFFF8u);
+        uint64_t sb_act0 = env.ddr_peek64(DDR3_BIOS_BASE + (0x30780u >> 3));
         uint64_t sb_rst0 = env.mem_read64(0xFFFFFFF0u);
         uint64_t sb_rst1 = env.mem_read64(0xFFFFFFF8u);
-        env.check(up_guard < 1000000 && fnv == 0xDEE4181Du &&
+        env.check(up_guard < 1000000 && lo192k_zero && e000_zero &&
+                  sb_e000 == 0ULL && sb_efff == 0ULL && file_match_ok &&
+                  fnv32 == 0x3ECADB32u && fnv64 == 0xD1F549C4E4EDBE72ULL && crc32 == 0xDA7A94B4u &&
+                  sb_act0 == 0x000000C80000008EULL &&
                   sb_rst0 == 0x2F3630F000E05BEAULL && sb_rst1 == 0x00FC0039392F3332ULL,
-                  "T18a: Cold boot without boot0.rom unpacks exact 256 KB Socket 7 SeaBIOS into DDR3_BIOS_BASE");
+                  "T18a: Cold boot unpacks exact 64 KB Socket 7 SeaBIOS (0x30780..0x3FFFF) with 0x00000..0x2FFFF (C000-EFFF) 100% zero");
 
         // Warm reset (por_rst=0) must preserve unpacked SeaBIOS without re-unpacking
         env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ false);
-        env.check(env.mem_read64(0xFFFFFFF0u) == 0x2F3630F000E05BEAULL,
-                  "T18b: Warm reset preserves unpacked SeaBIOS in DDR3_BIOS_BASE");
+        env.check(env.mem_read64(0xFFFFFFF0u) == 0x2F3630F000E05BEAULL &&
+                  env.mem_read64(0xFFFEFFF8u) == 0ULL,
+                  "T18b: Warm reset preserves unpacked 64 KB SeaBIOS & zeroed E000-EFFF window in DDR3_BIOS_BASE");
 
-        // Cold boot WITH external boot0.rom (Award BIOS override) must abort SeaBIOS and boot external ROM
+        // 128 KB (29EE010) external boot0.rom download must write 0x00000..0x1FFFF AND mirror
+        // every word to 0x20000..0x3FFFF, overriding baked-in SeaBIOS across 0x20000..0x3FFFF & 0x3FFF0!
+        auto rom128_word = [](uint32_t byte_off) -> uint16_t {
+            switch (byte_off) {
+                case 0x1FFF0u: return 0xE0EAu;
+                case 0x1FFF2u: return 0x00F0u;
+                case 0x1FFF4u: return 0x31F0u;
+                case 0x1FFF6u: return 0x2F32u;
+                default:       return static_cast<uint16_t>(((byte_off >> 1) * 0x6B45u + 0xA55Au) & 0xFFFFu);
+            }
+        };
+        env.dut.bio_download = 1;
+        env.dut.bio_index    = 0x00;
+        for (uint32_t off = 0; off < 0x20000u; off += 2u) {
+            bio_put16(off, rom128_word(off));
+        }
+        env.dut.bio_download = 0;
+        for (int i = 0; i < 16; ++i) env.tick();
+
+        bool mir_lo_ok = true;
+        bool mir_hi_ok = true;
+        for (uint32_t qw = 0; qw < 0x4000u; ++qw) {
+            uint64_t exp_qw = 0ULL;
+            for (int w = 0; w < 4; ++w) {
+                exp_qw |= uint64_t(rom128_word(qw * 8u + uint32_t(w * 2))) << (w * 16);
+            }
+            if (env.ddr_peek64(DDR3_BIOS_BASE + qw) != exp_qw) mir_lo_ok = false;
+            if (env.ddr_peek64(DDR3_BIOS_BASE + 0x4000u + qw) != exp_qw) mir_hi_ok = false;
+        }
+        uint64_t aw128_cold = env.mem_read64(0xFFFFFFF0u);
+        uint64_t aw128_e000 = env.mem_read64(0xFFFE0000u);
+        uint64_t aw128_c000 = env.mem_read64(0xFFFC0000u);
+        env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ false);
+        uint64_t aw128_warm = env.mem_read64(0xFFFFFFF0u);
+        env.check(mir_lo_ok && mir_hi_ok && aw128_e000 == aw128_c000 &&
+                  aw128_cold == 0x2F3231F000F0E0EAULL && aw128_warm == 0x2F3231F000F0E0EAULL,
+                  "T18c: 128 KB external boot0.rom mirrors cleanly to 0x20000..0x3FFFF, overriding baked-in SeaBIOS at 0x3FFF0");
+
+        // 256 KB (29EE020) external boot0.rom download during cold POR must abort SeaBIOS unpack and
+        // preserve exact distinct lower 128 KB (0x00000..0x1FFFF) and upper 128 KB (0x20000..0x3FFFF)!
+        auto rom256_word = [](uint32_t byte_off) -> uint16_t {
+            if (byte_off < 0x20000u) {
+                return static_cast<uint16_t>(((byte_off >> 1) * 0x1357u + 0x1234u) & 0xFFFFu);
+            }
+            switch (byte_off) {
+                case 0x3FFF0u: return 0x70EAu;
+                case 0x3FFF2u: return 0x00E0u;
+                case 0x3FFF4u: return 0x37F0u;
+                case 0x3FFF6u: return 0x2F39u;
+                default:       return static_cast<uint16_t>(((byte_off >> 1) * 0x9E37u + 0xBEEFu) & 0xFFFFu);
+            }
+        };
         env.ddr3.clear();
         env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ true);
         env.dut.bio_download = 1;
         env.dut.bio_index    = 0x00;
-        bio_put16(0x3FFF0u, 0xE0EAu);
-        bio_put16(0x3FFF2u, 0x00F0u);
-        bio_put16(0x3FFF4u, 0x31F0u);
-        bio_put16(0x3FFF6u, 0x2F32u);
+        for (uint32_t off = 0; off < 0x40000u; off += 2u) {
+            bio_put16(off, rom256_word(off));
+        }
         env.dut.bio_download = 0;
         for (int i = 0; i < 16; ++i) env.tick();
-        uint64_t aw_cold = env.mem_read64(0xFFFFFFF0u);
-        env.reset(/*ram_sz=3*/ 3, /*id_440fx=*/ 0, seed_rtc, /*is_por=*/ false);
-        uint64_t aw_warm = env.mem_read64(0xFFFFFFF0u);
-        env.check(aw_cold == 0x2F3231F000F0E0EAULL && aw_warm == 0x2F3231F000F0E0EAULL,
-                  "T18c: External boot0.rom download overrides baked-in SeaBIOS and persists across warm reset");
+
+        bool full256_lo_ok = true;
+        bool full256_hi_ok = true;
+        bool full256_distinct = false;
+        for (uint32_t qw = 0; qw < 0x4000u; ++qw) {
+            uint64_t exp_lo = 0ULL;
+            uint64_t exp_hi = 0ULL;
+            for (int w = 0; w < 4; ++w) {
+                exp_lo |= uint64_t(rom256_word(qw * 8u + uint32_t(w * 2))) << (w * 16);
+                exp_hi |= uint64_t(rom256_word(0x20000u + qw * 8u + uint32_t(w * 2))) << (w * 16);
+            }
+            uint64_t got_lo = env.ddr_peek64(DDR3_BIOS_BASE + qw);
+            uint64_t got_hi = env.ddr_peek64(DDR3_BIOS_BASE + 0x4000u + qw);
+            if (got_lo != exp_lo) full256_lo_ok = false;
+            if (got_hi != exp_hi) full256_hi_ok = false;
+            if (got_lo != got_hi) full256_distinct = true;
+        }
+        uint64_t full256_rst = env.mem_read64(0xFFFFFFF0u);
+        env.check(full256_lo_ok && full256_hi_ok && full256_distinct &&
+                  env.mem_read64(0xFFFC0000u) != env.mem_read64(0xFFFE0000u) &&
+                  full256_rst == 0x2F3937F000E070EAULL,
+                  "T18d: 256 KB external boot0.rom preserves exact distinct lower 128 KB (0x00000..0x1FFFF) & upper 128 KB (0x20000..0x3FFFF)");
+    }
+
+    // TEST 19: Shared-folder 8 KB UMA mailbox (0x000CE000..0x000CFFFF -> DDR3 0x300CE000..0x300CFFFF)
+    std::printf("[T19] Shared-folder 8 KB UMA mailbox (0x000CE000..0x000CFFFF -> DDR3 0x300CE000..0x300CFFFF)\n");
+    {
+        auto burst4_read = [&](uint32_t addr, uint64_t out_beats[4], bool* out_all_ken_n) -> int {
+            env.wait_host_ready();
+            env.dut.h_valid    = 1;
+            env.dut.h_is_io    = 0;
+            env.dut.h_is_code  = 0;
+            env.dut.h_smiact_n = 1;
+            env.dut.h_we       = 0;
+            env.dut.h_burst4   = 1;
+            env.dut.h_addr     = addr;
+            env.dut.h_be       = 0xFF;
+            env.tick();
+            env.host_idle();
+            int got = 0;
+            bool all_ken = true;
+            for (int i = 0; i < 60 && got < 4; ++i) {
+                if (env.dut.h_rvalid) {
+                    out_beats[got++] = env.dut.h_rdata;
+                    if (!env.dut.h_ken_n) all_ken = false;
+                }
+                env.tick();
+            }
+            if (out_all_ken_n) *out_all_ken_n = all_ken;
+            return got;
+        };
+
+        // DDR3 64-bit word addresses corresponding to physical byte 0x300CC000..0x300D0000
+        constexpr uint32_t W_300CC000 = 0x300CC000u >> 3; // 0x06019800 (DDR3_DRAM_BASE + 0x19800)
+        constexpr uint32_t W_300CDFF8 = 0x300CDFF8u >> 3; // 0x06019BFF
+        constexpr uint32_t W_300CE000 = 0x300CE000u >> 3; // 0x06019C00 (SHMEM_ADDR = 0x300CE000)
+        constexpr uint32_t W_300CFFF8 = 0x300CFFF8u >> 3; // 0x06019FFF (SHMEM_ADDR + 0x1FF8)
+        constexpr uint32_t W_300D0000 = 0x300D0000u >> 3; // 0x0601A000
+
+        env.dut.cfg_sharefs_en = 1;
+        env.pci_cfg_wr8(0, 0, 0, 0x5B, 0x00u); // PAM2 = 8'h00
+        env.pci_cfg_wr8(0, 0, 0, 0x5C, 0x00u); // PAM3 = 8'h00
+        env.check(env.pci_cfg_rd8(0, 0, 0, 0x5B) == 0x00u, "T19a: PAM2 defaults/resets to 8'h00");
+
+        // Seed HPS DDR3 directly (as ARM Main_MiSTer x86_share writes SHMEM_ADDR 0x300CE000..0x300CFFFF)
+        env.ddr_poke64(W_300CC000,     0x1111222233334444ULL);
+        env.ddr_poke64(W_300CDFF8,     0x5555666677778888ULL);
+        env.ddr_poke64(W_300CE000 + 0, 0xA1A2A3A4A5A6A7A8ULL);
+        env.ddr_poke64(W_300CE000 + 1, 0xB1B2B3B4B5B6B7B8ULL);
+        env.ddr_poke64(W_300CE000 + 2, 0xC1C2C3C4C5C6C7C8ULL);
+        env.ddr_poke64(W_300CE000 + 3, 0xD1D2D3D4D5D6D7D8ULL);
+        env.ddr_poke64(W_300CFFF8,     0xE1E2E3E4E5E6E7E8ULL);
+        env.ddr_poke64(W_300D0000,     0x9999AAAABBBBCCCCULL);
+
+        // (a) cfg_sharefs_en == 1, PAM2 == 8'h00: reads & writes in 0x000CE000..0x000CFFFF hit DDR3 0x300CE000..0x300CFFFF with ken_n == 1
+        bool ken_lo = false, ken_hi = false;
+        uint64_t rd_ce000 = env.mem_read64(0x000CE000u, 0xFF, false, false, &ken_lo);
+        uint32_t addr_lo  = env.last_ddr_addr;
+        uint64_t rd_cfff8 = env.mem_read64(0x000CFFF8u, 0xFF, false, false, &ken_hi);
+        uint32_t addr_hi  = env.last_ddr_addr;
+        env.check(rd_ce000 == 0xA1A2A3A4A5A6A7A8ULL && addr_lo == W_300CE000 && ken_lo &&
+                  rd_cfff8 == 0xE1E2E3E4E5E6E7E8ULL && addr_hi == W_300CFFF8 && ken_hi,
+                  "T19a-1: cfg_sharefs_en=1, PAM2=0x00 reads 0x000CE000..0x000CFFF8 from DDR3 0x300CE000..0x300CFFF8 with ken_n=1");
+
+        uint64_t b4_ce[4] = {};
+        bool b4_ken = false;
+        int b4_cnt = burst4_read(0x000CE000u, b4_ce, &b4_ken);
+        env.check(b4_cnt == 4 && b4_ken &&
+                  b4_ce[0] == 0xA1A2A3A4A5A6A7A8ULL && b4_ce[1] == 0xB1B2B3B4B5B6B7B8ULL &&
+                  b4_ce[2] == 0xC1C2C3C4C5C6C7C8ULL && b4_ce[3] == 0xD1D2D3D4D5D6D7D8ULL,
+                  "T19a-2: cfg_sharefs_en=1, PAM2=0x00 burst4 linefill read at 0x000CE000 forces ken_n=1 on all beats");
+
+        env.mem_write32(0x000CE000u, 0x6271734Du);
+        bool wr0_ok = (env.last_ddr_we && env.last_ddr_addr == W_300CE000);
+        env.mem_write8(0x000CFFFFu, 0x5Au);
+        bool wr1_ok = (env.last_ddr_we && env.last_ddr_addr == W_300CFFF8);
+        bool ken_rb = false;
+        uint32_t rb_ce000 = env.mem_read32(0x000CE000u, false, false, &ken_rb);
+        env.check(wr0_ok && wr1_ok && rb_ce000 == 0x6271734Du && ken_rb &&
+                  (env.ddr_peek64(W_300CE000) & 0xFFFFFFFFULL) == 0x6271734DULL &&
+                  ((env.ddr_peek64(W_300CFFF8) >> 56) & 0xFFULL) == 0x5AULL,
+                  "T19a-3: cfg_sharefs_en=1, PAM2=0x00 writes 0x000CE000..0x000CFFFF directly to DDR3 0x300CE000..0x300CFFFF");
+
+        // Adjacent 0x000CC000..0x000CDFFF (and 0x000D0000) must still obey PAM2=0x00 / PAM3=0x00 (PCI/ISA, no DDR3 access)
+        uint64_t reqs_before = env.ddr_req_cnt;
+        env.mem_write64(0x000CC000u, 0xDEADBEEFCAFEBABEULL);
+        env.mem_write64(0x000CDFF8u, 0x0123456789ABCDEFULL);
+        bool ken_cc = false, ken_cd = false, ken_d0 = false;
+        uint64_t rd_cc000 = env.mem_read64(0x000CC000u, 0xFF, false, false, &ken_cc);
+        uint64_t rd_cdff8 = env.mem_read64(0x000CDFF8u, 0xFF, false, false, &ken_cd);
+        uint64_t rd_d0000 = env.mem_read64(0x000D0000u, 0xFF, false, false, &ken_d0);
+        env.check(env.ddr_req_cnt == reqs_before &&
+                  rd_cc000 == 0xFFFFFFFFFFFFFFFFULL && rd_cdff8 == 0xFFFFFFFFFFFFFFFFULL &&
+                  rd_d0000 == 0xFFFFFFFFFFFFFFFFULL && ken_cc && ken_cd && ken_d0 &&
+                  env.ddr_peek64(W_300CC000) == 0x1111222233334444ULL &&
+                  env.ddr_peek64(W_300CDFF8) == 0x5555666677778888ULL,
+                  "T19a-4: 0x000CC000..0x000CDFFF & 0x000D0000 still obey PAM2/PAM3=0x00 without touching DDR3");
+
+        // (b) cfg_sharefs_en == 1, PAM2 == 8'h77 (cacheable R/W UMB) & PAM2 == 8'h55 (cacheable RO UMB)
+        env.pci_cfg_wr8(0, 0, 0, 0x5B, 0x77u);
+        env.check(env.pci_cfg_rd8(0, 0, 0, 0x5B) == 0x77u, "T19b-0: PAM2 programmed to 8'h77 (RE=1,WE=1,CE=1)");
+
+        // 0x000CC000..0x000CDFFF must obey PAM2=0x77 (DRAM R/W with ken_n == 0)
+        env.mem_write64(0x000CC000u, 0xCAFE0000CC001234ULL);
+        env.mem_write64(0x000CDFF8u, 0xCAFE0000CDFF5678ULL);
+        bool ken_cc77 = true, ken_cd77 = true;
+        uint64_t rd_cc77 = env.mem_read64(0x000CC000u, 0xFF, false, false, &ken_cc77);
+        uint64_t rd_cd77 = env.mem_read64(0x000CDFF8u, 0xFF, false, false, &ken_cd77);
+        env.check(rd_cc77 == 0xCAFE0000CC001234ULL && !ken_cc77 &&
+                  rd_cd77 == 0xCAFE0000CDFF5678ULL && !ken_cd77 &&
+                  env.ddr_peek64(W_300CC000) == 0xCAFE0000CC001234ULL &&
+                  env.ddr_peek64(W_300CDFF8) == 0xCAFE0000CDFF5678ULL,
+                  "T19b-1: With PAM2=0x77, 0x000CC000..0x000CDFFF accesses DDR3 0x300CC000..0x300CDFFF as cacheable UMB (ken_n=0)");
+
+        // 0x000CE000..0x000CFFFF must STILL force TGT_DRAM + ken_n == 1 despite PAM2=0x77
+        env.mem_write64(0x000CE000u, 0xF00DFACE12345678ULL);
+        env.mem_write64(0x000CFFF8u, 0x87654321BAADF00DULL);
+        bool ken_ce77 = false, ken_cf77 = false, b4_ken77 = false;
+        uint64_t rd_ce77 = env.mem_read64(0x000CE000u, 0xFF, false, false, &ken_ce77);
+        uint64_t rd_cf77 = env.mem_read64(0x000CFFF8u, 0xFF, false, false, &ken_cf77);
+        uint64_t b4_ce77[4] = {};
+        int b4_cnt77 = burst4_read(0x000CE008u, b4_ce77, &b4_ken77);
+        env.check(rd_ce77 == 0xF00DFACE12345678ULL && ken_ce77 &&
+                  rd_cf77 == 0x87654321BAADF00DULL && ken_cf77 &&
+                  b4_cnt77 == 4 && b4_ken77 && b4_ce77[1] == 0xF00DFACE12345678ULL &&
+                  env.ddr_peek64(W_300CE000) == 0xF00DFACE12345678ULL &&
+                  env.ddr_peek64(W_300CFFF8) == 0x87654321BAADF00DULL,
+                  "T19b-2: With PAM2=0x77, 0x000CE000..0x000CFFFF still hits DDR3 0x300CE000..0x300CFFFF with forced uncacheable ken_n=1");
+
+        // Even with PAM2=0x55 (WE=0, RE=1, CE=1), 0x000CE000..0x000CFFFF remains R/W uncacheable while 0x000CC000 is write-protected
+        env.pci_cfg_wr8(0, 0, 0, 0x5B, 0x55u);
+        env.mem_write64(0x000CC000u, 0x0000000000000000ULL);
+        env.mem_write64(0x000CE000u, 0x55AA55AA33CC33CCULL);
+        bool ken_ce55 = false;
+        uint64_t rd_ce55 = env.mem_read64(0x000CE000u, 0xFF, false, false, &ken_ce55);
+        env.check(env.mem_read64(0x000CC000u) == 0xCAFE0000CC001234ULL &&
+                  rd_ce55 == 0x55AA55AA33CC33CCULL && ken_ce55 &&
+                  env.ddr_peek64(W_300CE000) == 0x55AA55AA33CC33CCULL,
+                  "T19b-3: With PAM2=0x55 (WE=0), 0x000CE000 remains writable & uncacheable while 0x000CC000 is write-protected");
+
+        // (c) cfg_sharefs_en == 0: 0x000CE000..0x000CFFFF reverts completely to normal PAM2 decode
+        env.dut.cfg_sharefs_en = 0;
+        env.pci_cfg_wr8(0, 0, 0, 0x5B, 0x77u);
+        env.mem_write64(0x000CE000u, 0x13579BDF2468ACE0ULL);
+        bool ken_off77 = true;
+        uint64_t rd_off77 = env.mem_read64(0x000CE000u, 0xFF, false, false, &ken_off77);
+        env.check(rd_off77 == 0x13579BDF2468ACE0ULL && !ken_off77 &&
+                  env.ddr_peek64(W_300CE000) == 0x13579BDF2468ACE0ULL,
+                  "T19c-1: cfg_sharefs_en=0 with PAM2=0x77 reverts 0x000CE000 to normal cacheable PAM2 UMB (ken_n=0)");
+
+        env.pci_cfg_wr8(0, 0, 0, 0x5B, 0x00u);
+        uint64_t reqs_off0 = env.ddr_req_cnt;
+        env.mem_write64(0x000CE000u, 0xFFFFFFFF00000000ULL);
+        env.mem_write64(0x000CFFF8u, 0x00000000FFFFFFFFULL);
+        bool ken_off0_lo = false, ken_off0_hi = false;
+        uint64_t rd_off0_lo = env.mem_read64(0x000CE000u, 0xFF, false, false, &ken_off0_lo);
+        uint64_t rd_off0_hi = env.mem_read64(0x000CFFF8u, 0xFF, false, false, &ken_off0_hi);
+        env.check(env.ddr_req_cnt == reqs_off0 &&
+                  rd_off0_lo == 0xFFFFFFFFFFFFFFFFULL && ken_off0_lo &&
+                  rd_off0_hi == 0xFFFFFFFFFFFFFFFFULL && ken_off0_hi &&
+                  env.ddr_peek64(W_300CE000) == 0x13579BDF2468ACE0ULL &&
+                  env.ddr_peek64(W_300CFFF8) == 0x87654321BAADF00DULL,
+                  "T19c-2: cfg_sharefs_en=0 with PAM2=0x00 forwards 0x000CE000..0x000CFFFF to PCI/ISA without touching DDR3");
+
+        env.dut.cfg_sharefs_en = 1;
     }
 
     std::printf("\n=== Track P1C Verilator Summary: %d PASSED, %d FAILED (%llu cycles) ===\n",

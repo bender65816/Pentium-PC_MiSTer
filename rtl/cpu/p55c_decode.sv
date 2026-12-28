@@ -182,7 +182,7 @@ module p55c_decode
     logic [15:0] s1_imm_seg_val;
 
     wire  [2:0]  m_len0 = calc_modrm_len(s1_ad32, win[1], win[2]);
-    wire  [2:0]  m_len1 = calc_modrm_len(s1_ad32, win[2], win[3]);
+    wire  [2:0]  m_len1 = (win[1][7:2] == 6'b0010_00) ? 3'd1 : calc_modrm_len(s1_ad32, win[2], win[3]);
 
     always_comb begin
         logic       nm0, nm1, ptr0;
@@ -307,7 +307,7 @@ module p55c_decode
         s1_scale      = 2'd0;
         s1_def_ss     = 1'b0;
 
-        if (s1_need_modrm && s1_modrm[7:6] != 2'b11) begin
+        if (s1_need_modrm && s1_modrm[7:6] != 2'b11 && !(s1_is_0f && (s1_op1[7:2] == 6'b0010_00))) begin
             s1_is_mem = 1'b1;
             if (s1_ad32) begin
                 if (s1_modrm[2:0] == 3'b100) begin

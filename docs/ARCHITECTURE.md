@@ -15,7 +15,7 @@
 - **Super I/O & Legacy ISA (`P1D`)**: Winbond `W83977TF` (`0x3F0/0x3F1` PnP `LDN`, `82077AA` dual FDC, IEEE-1284 `LPT1`, dual `16550A` UARTs, `8042` KBC + ImPS/2 4-byte wheel), bidirectional 31,250-baud Intelligent-mode + UART-mode `MPU-401` (`0x330`, `MFBEN` `IOCHK#->NMI`, routed to `hps_io` `MidiLink` when `uart_mode == 3` and to `sys/mt32pi.sv` on `USER_IO`), dual gameport (`0x201`), `LM78` stub (`0x295/0x296`), CD-DA FIFO.
 - **PCI Graphics (`P1E` / `ET6000`)**:
   - Matrox builds (`ENABLE_ET6000=0`): Matrox Millennium `MGA-2064W` (`00:09.0`, `102B:0519`, `8 MB` WRAM in HPS DDR3) + TI `TVP3026` 220 MHz RAMDAC (`8/15/16/packed-24/32bpp`, `64x64x2` HW cursor, `STORM` 64-bit 2D + untextured 3D Gouraud/Z-buffer engine).
-  - `PentiumPC_ET6000` (`ENABLE_ET6000=1`): Tseng Labs `ET6000` (`00:09.0`, `100C:3208`, `4 MB` MDRAM in dedicated `108.0 MHz` 4-bank 64-byte interleaved GPIO SDRAM fronted by `et6000_mdram_ctrl`'s `12`-M10K MoSys MD908-style multi-bank cache/WC/scanout engine, `ACL` 2D ROP3/BitBLT/color-expansion/line accelerator, integrated `135 MHz` TrueColor CLKDAC, `64x64x2` HW sprite, and baked `16`-M10K LZSS-packed `32 KB` VBE 2.0 Option ROM unpacked at POR into SDRAM `0x40_0000..0x40_FFFF`).
+  - `PentiumPC_ET6000` (`ENABLE_ET6000=1`): Tseng Labs `ET6000` (`00:09.0`, `100C:3208`, `4 MB` MDRAM in dedicated `108.0 MHz` 4-bank 64-byte interleaved GPIO SDRAM fronted by `et6000_mdram_ctrl`'s `12`-M10K MoSys MD908-style multi-bank cache/WC/scanout engine, `ACL` 2D ROP3/BitBLT/color-expansion/line accelerator, integrated `135 MHz` TrueColor CLKDAC, and `64x64x2` HW sprite).
 - **PCI & ISA Networking (`P2B`, `ENABLE_NIC=1`)**: Realtek `RTL8029AS` (`00:0B.0`, `10EC:8029`, DP8390 core, `16 KB` M10K ring + `0x1FF0_0000` DDR3 ring mailbox) plus OSD-selectable legacy ISA `0x300..0x31F` `NE2000` alias across all 3 revisions (routed via lowest-priority single-beat chipset DDR3 port when `DIRECT_L2_DDR3=1`).
 - **Audio (`P1F`)**: Creative Sound Blaster AWE32 PnP (`CTL0044`: `SB16 DSP v4.05`, `YMF262` OPL3, 32-voice `EMU8000` with `1 MB` ROM + `28 MB` RAM + `32 KB` FX tank in GPIO SDRAM) on `PentiumPC`, Gravis UltraSound Classic (`ICS GF1`, 32 voices, `1 MB` RAM in GPIO SDRAM) + `SB16` + `OPL3` on `PentiumPC_GUS`, and standalone `SB16 DSP v4.05` + `YMF262` OPL3 PnP (`CTL0028`, zero SDRAM ports) on `PentiumPC_ET6000`.
 
@@ -71,7 +71,7 @@
 | Byte Range | Qword Range (`[22:3]`) | Size | Allocation |
 |---|---|---:|---|
 | `0x0000_0000..0x003F_FFFF` | `20'h0_0000..20'h7_FFFF` | `4 MB` | Tseng Labs `ET6000` linear/banked MDRAM (`12`-M10K on-chip MoSys row/prefetch cache + WC ring + dual-clock scanout FIFO) |
-| `0x0040_0000..0x0040_FFFF` | `20'h8_0000..20'h8_1FFF` | `64 KB` (`32 KB` image) | Unpacked `ET6000` VBE 2.0 Option ROM (`100C:3208`, served via PCI Expansion ROM BAR `0x30` and `PCI_CMD.MEM_EN`-gated `0xC0000..0xC7FFF` shadow) |
+| `0x0040_0000..0x0040_FFFF` | `20'h8_0000..20'h8_1FFF` | `64 KB` | Reserved `ET6000` PCI Expansion ROM BAR `0x30` window (`PCI_CMD.MEM_EN`-gated `0xC0000..0xC7FFF` shadow) |
 
 ---
 

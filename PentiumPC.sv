@@ -93,10 +93,10 @@ localparam CONF_STR = {
     "-;",
     "SC0,IMGIMAFLP,Floppy A:;",
     "SC1,IMGIMAFLP,Floppy B:;",
-    "SC2,VHDIMG,IDE 0 Master (HDD);",
-    "SC3,VHDIMG,IDE 0 Slave (HDD);",
-    "SC4,ISOCUEBINCHD,IDE 1 Master (CD-ROM);",
-    "SC5,VHDIMG,IDE 1 Slave (HDD);",
+    "SC2,VHDIMG,IDE 0-0:;",
+    "SC3,VHDIMG,IDE 0-1:;",
+    "SC4,ISOCUEBINCHD,IDE 1-0:;",
+    "SC5,VHDIMG,IDE 1-1:;",
     "-;",
 `ifdef PENTIUM_VIDEO_ET6000
     "O[1],Audio Card,SB16 + OPL3,Off;",
@@ -689,7 +689,9 @@ mt32pi u_mt32pi (
     .mt32_lcd_update ()
 );
 
-audio_out_resampler u_audio_out_resampler (
+audio_out_resampler #(
+    .MONO_AUX (1'b1)
+) u_audio_out_resampler (
     .clk_aud     (clk_aud),
     .clk_cpu     (clk_cpu),
     .clk_audio   (CLK_AUDIO),

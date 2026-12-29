@@ -98,7 +98,9 @@ module kbc_8042 #(
     wire kbd_push_ev = (kbd_stg_cnt_q != 2'd0) && !kbd_full;
     wire aux_push_ev = (aux_stg_cnt_q != 3'd0) && !aux_full;
     wire obf_pop_kbd = !obf_q && !data_rd_ev && (obf_hold_q == 15'd0) && !kbd_empty;
-    wire obf_pop_aux = !obf_q && !data_rd_ev && (obf_hold_q == 15'd0) &&  kbd_empty && !aux_empty;
+    wire obf_pop_aux = !obf_q && !data_rd_ev && (obf_hold_q == 15'd0) &&  kbd_empty &&
+                       (kbd_stg_cnt_q == 2'd0) && !ccb_q[5] && !aux_empty;
+    logic aux_fifo_clr;
 
     sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_kbd_fifo (
         .clk         (clk_cpu),
@@ -117,7 +119,7 @@ module kbc_8042 #(
     sio_fifo_m10k #(.WIDTH(8), .USE_MLAB(USE_MLAB)) u_aux_fifo (
         .clk         (clk_cpu),
         .rst         (rst),
-        .clr         (1'b0),
+        .clr         (aux_fifo_clr),
         .single_mode (1'b0),
         .push        (aux_push_ev),
         .wdata       (aux_stg_q[0]),
@@ -253,6 +255,8 @@ module kbc_8042 #(
     wire [7:0] mouse_id_byte = (mouse_id_q == 2'd1) ? 8'h03 : (mouse_id_q == 2'd2) ? 8'h04 : 8'h00;
 
     wire [7:0] status_val = {1'b0, 1'b0, auxb_q, 1'b1, status_a2_q, ccb_q[2], 1'b0, obf_q};
+    assign aux_fifo_clr   = data_wr_ev && (host_pend_q == PEND_WR_AUX_D) && (mouse_arg_q == 2'd0) &&
+                            ((dec_a_act == AA_RST) || (dec_a_act == AA_DEF) || (dec_a_act == AA_REP0));
 
     always_comb begin
         if (io_sel_cmd)       io_rdata = status_val;
@@ -353,7 +357,7 @@ module kbc_8042 #(
             end
 
             // 2. Output buffer pop/refill.
-            if (data_rd_ev) begin
+            if (data_rd_ev || (aux_fifo_clr && auxb_q)) begin
                 obf_q <= 1'b0;
             end else if (obf_pop_kbd) begin
                 out_data_q <= kbd_head;
@@ -459,6 +463,8 @@ module kbc_8042 #(
                                 AA_REP1:  mouse_report_en_q <= 1'b1;
                                 AA_REP0:  mouse_report_en_q <= 1'b0;
                                 AA_DEF:   begin
+                                    mouse_id_q        <= 2'd0;
+                                    mouse_knock_q     <= 2'd0;
                                     mouse_rate_q      <= 8'd100;
                                     mouse_res_q       <= 2'd2;
                                     mouse_scale21_q   <= 1'b0;

@@ -341,6 +341,8 @@ module piix4_ide_bm
     logic        atapi_cdb_phase_q;
     logic [3:0]  sense_key_q;
     logic [7:0]  sense_asc_q;
+    logic        cd_seen_host_q;
+    logic        cd_ua_q;
     (* syn_encoding = "user" *) logic [2:0] atapi_tbl_q;
     logic        toc_msf_q;
     logic [7:0]  msf_min_q, msf_sec_q;
@@ -552,7 +554,7 @@ module piix4_ide_bm
 
     always_ff @(posedge clk_cpu) begin
         if (por_rst) begin
-            drv_present_q <= 4'b0000;
+            drv_present_q <= 4'b0100;
             cd_mount_ev_q <= 1'b0;
             cd_blks_q     <= 30'd0;
             cap_dirty_q   <= 3'b111;
@@ -566,10 +568,11 @@ module piix4_ide_bm
             cap_dirty_q   <= nxt_dirty;
             cd_mount_ev_q <= ide_blk_i[2].img_mounted;
             for (int d = 0; d < 4; d = d + 1) begin
-                if (ide_blk_i[d].img_mounted) begin
+                if ((d != 2) && ide_blk_i[d].img_mounted) begin
                     drv_present_q[d] <= (ide_blk_i[d].img_size != 64'd0);
                 end
             end
+            drv_present_q[2] <= 1'b1;
             if (ide_blk_i[2].img_mounted) cd_blks_q <= ide_blk_i[2].img_size[40:11];
         end
     end
@@ -921,6 +924,8 @@ module piix4_ide_bm
             atapi_cdb_phase_q <= 1'b0;
             sense_key_q       <= 4'h0;
             sense_asc_q       <= 8'h00;
+            cd_seen_host_q    <= 1'b0;
+            cd_ua_q           <= 1'b0;
             atapi_tbl_q       <= 3'd0;
             toc_msf_q         <= 1'b0;
 
@@ -970,6 +975,15 @@ module piix4_ide_bm
                 cdda_cur_lba_q    <= 24'd0;
                 cdda_fetch_done_q <= 1'b0;
                 cdda_flush_q      <= 1'b1;
+                if (cd_seen_host_q && (cd_blks_q != 30'd0)) begin
+                    cd_ua_q     <= 1'b1;
+                    sense_key_q <= 4'h6;
+                    sense_asc_q <= 8'h28;
+                end else if (cd_blks_q == 30'd0) begin
+                    cd_ua_q     <= 1'b0;
+                    sense_key_q <= 4'h2;
+                    sense_asc_q <= 8'h3A;
+                end
             end else if ((cdda_state_q == CDDA_PLAY) && cdda_fetch_done_q &&
                          (bg4_st_q == BG4_IDLE) && cdda_fifo_empty) begin
                 cdda_state_q <= CDDA_DONE;
@@ -1550,6 +1564,11 @@ module piix4_ide_bm
                                 end else begin
                                     fill_phase_q <= 2'd0;
                                     if (fifo_idx_p1 >= fifo_lim_q) begin
+                                        if (atapi_tbl_q == 3'd3) begin
+                                            cd_ua_q     <= 1'b0;
+                                            sense_key_q <= 4'h0;
+                                            sense_asc_q <= 8'h00;
+                                        end
                                         fifo_idx_q <= 11'd0; bsy_q <= 1'b0; drq_q <= 1'b1;
                                         scnt_q <= 8'h02; lba1_q <= {fifo_lim_q[6:0], 1'b0};
                                         lba2_q <= {4'd0, fifo_lim_q[10:7]}; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_PIO_WAIT;
@@ -1714,8 +1733,25 @@ module piix4_ide_bm
                                     end
                                 end else if (act_ch_q && op_is_atapi_q && bsy_q && !atapi_cdb_phase_q &&
                                              (bg4_st_q == BG4_IDLE)) begin
-                                    op_is_wr_q <= 1'b0;
-                                    case (dec_sc_act)
+                                    automatic logic sc_exempt_ua  = (cdb_b0 == 8'h12) || (cdb_b0 == 8'h03);
+                                    automatic logic sc_needs_disc = (cdb_b0 == 8'h00) || (cdb_b0 == 8'h25) ||
+                                                                    (cdb_b0 == 8'h42) || (cdb_b0 == 8'h43) ||
+                                                                    (dec_sc_act == SC_RD10) || (dec_sc_act == SC_RD12) ||
+                                                                    ((dec_sc_act == SC_AUDIO) && (cdb_b0 != 8'h1B) && (cdb_b0 != 8'h4E));
+                                    cd_seen_host_q <= 1'b1;
+                                    op_is_wr_q     <= 1'b0;
+                                    if (!sc_exempt_ua && cd_ua_q) begin
+                                        cd_ua_q     <= 1'b0;
+                                        sense_key_q <= 4'h6;
+                                        sense_asc_q <= 8'h28;
+                                        bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1; err_bit_q <= 1'b1; err_reg_q <= 8'h60;
+                                        scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
+                                    end else if (!sc_exempt_ua && sc_needs_disc && (cd_total_blks == 30'd0)) begin
+                                        sense_key_q <= 4'h2;
+                                        sense_asc_q <= 8'h3A;
+                                        bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1; err_bit_q <= 1'b1; err_reg_q <= 8'h20;
+                                        scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
+                                    end else case (dec_sc_act)
                                         SC_NOP: begin
                                             bsy_q <= 1'b0; drq_q <= 1'b0; drdy_q <= 1'b1; scnt_q <= 8'h03; irq_ch_q[act_ch_q] <= 1'b1; fsm_q <= ST_IDLE;
                                         end

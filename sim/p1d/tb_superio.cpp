@@ -1246,7 +1246,17 @@ void test_mpu401_game_lm78(TestBench& sim) {
     sim.tick_pci(1);
     check_eq("MFBEN disabled -> iochk_n == 1", sim.dut.isa_iochk_n, 1);
 
-    // 5. Dual Gameport (0x201): 4 buttons + 4 microsecond RC analog/digital axes.
+    // 5. Dual Gameport (0x201): unplugged open-circuit timeout before controller activity,
+    //    then 4 buttons + 4 microsecond RC analog/digital axes once connected.
+    sim.dut.joy0   = 0;
+    sim.dut.joy1   = 0;
+    sim.dut.joy_a0 = 0;
+    sim.dut.joy_a1 = 0;
+    sim.tick_pci(2);
+    sim.isa_outb(0x201, 0xFF);
+    for (int us = 0; us < 1200; us++) sim.tick_pci(40);
+    check_eq("Unplugged Gameport 0x201 keeps RC bits high (open circuit)", sim.isa_inb(0x201) & 0x0F, 0x0F);
+
     // joy0: btn0=1 (bit4), btn1=0 (bit5); joy1: btn0=0 (bit4), btn1=1 (bit5), D-pad Right (bit0) + Up (bit3)
     // joy_a0: X = -64 (u=64 -> 24+256=280 us), Y = +64 (u=192 -> 24+768=792 us)
     // joy_a1: 0 (digital fallback: X=Right -> 255 -> 1044 us, Y=Up -> 0 -> 24 us)

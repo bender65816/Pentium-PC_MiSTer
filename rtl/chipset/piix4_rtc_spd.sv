@@ -6,11 +6,14 @@
 // Reference: Intel PIIX4 Datasheet (290562-001) §7.4, MC146818A Datasheet,
 //            and JEDEC SDRAM SPD Rev 1.2.
 
-module piix4_rtc_spd (
+module piix4_rtc_spd #(
+    parameter bit DOS_ULTIMATE = 1'b0
+) (
     input  logic        clk_cpu,
     input  logic        rst,
     input  logic        por_rst,
     input  logic        fdd0_present,
+    input  logic        fdd1_present,
     input  logic [2:0]  cfg_ram_sz,   // 0=256MB, 1=128MB, 2=64MB, 3=32MB, 4=16MB
     input  logic [64:0] hps_rtc,
     input  logic        pit_tick,     // 1.193182 MHz tick for 1 Hz / periodic IRQ
@@ -77,6 +80,7 @@ module piix4_rtc_spd (
     logic        por_swept_q;
     logic [2:0]  swept_ram_sz_q;
     logic        swept_fdd0_q;
+    logic        swept_fdd1_q;
     logic        sweep_act_q;
     logic        sweep_cold_q;
     logic        sweep_wr_ph_q;
@@ -109,19 +113,19 @@ module piix4_rtc_spd (
     logic [7:0] sweep_wdata;
     always_comb begin
         case (sweep_idx_q)
-            9'h010:         cold_val = fdd0_present ? 8'h40 : 8'h00;
-            9'h014:         cold_val = fdd0_present ? 8'h0D : 8'h0C;
+            9'h010:         cold_val = {fdd0_present ? 4'h4 : 4'h0, fdd1_present ? 4'h4 : 4'h0};
+            9'h014:         cold_val = {(fdd0_present && fdd1_present) ? 2'b01 : 2'b00, 5'b00_110, (fdd0_present || fdd1_present)};
             9'h017, 9'h030: cold_val = ext_mem_kb[7:0];
             9'h018, 9'h031: cold_val = ext_mem_kb[15:8];
             9'h02E:         cold_val = cmos_sum_q[15:8];
             9'h02F:         cold_val = cmos_sum_q[7:0];
             9'h034:         cold_val = ext_mem2_64k[7:0];
             9'h035:         cold_val = ext_mem2_64k[15:8];
-            9'h103, 9'h183: cold_val = spd_rows;
-            9'h104, 9'h184: cold_val = spd_cols;
-            9'h105, 9'h185: cold_val = spd_banks;
-            9'h11F, 9'h19F: cold_val = spd_dens;
-            9'h13F, 9'h1BF: cold_val = spd_sum_q;
+            9'h103, 9'h183: cold_val = DOS_ULTIMATE ? def_rom_q : spd_rows;
+            9'h104, 9'h184: cold_val = DOS_ULTIMATE ? def_rom_q : spd_cols;
+            9'h105, 9'h185: cold_val = DOS_ULTIMATE ? def_rom_q : spd_banks;
+            9'h11F, 9'h19F: cold_val = DOS_ULTIMATE ? def_rom_q : spd_dens;
+            9'h13F, 9'h1BF: cold_val = DOS_ULTIMATE ? def_rom_q : spd_sum_q;
             default:        cold_val = def_rom_q;
         endcase
 
@@ -130,13 +134,13 @@ module piix4_rtc_spd (
             sweep_wdata = cold_val;
         end else begin
             automatic logic strap_ram_chg = (cfg_ram_sz != swept_ram_sz_q);
-            automatic logic strap_fdd_chg = (fdd0_present != swept_fdd0_q);
+            automatic logic strap_fdd_chg = (fdd0_present != swept_fdd0_q) || (fdd1_present != swept_fdd1_q);
             if (strap_fdd_chg && (sweep_idx_q == 9'h010)) begin
                 sweep_do_wr = 1'b1;
-                sweep_wdata = {fdd0_present ? 4'h4 : 4'h0, mem_rdata_q[3:0]};
+                sweep_wdata = {fdd0_present ? 4'h4 : 4'h0, fdd1_present ? 4'h4 : 4'h0};
             end else if (strap_fdd_chg && (sweep_idx_q == 9'h014)) begin
                 sweep_do_wr = 1'b1;
-                sweep_wdata = {mem_rdata_q[7:1], fdd0_present};
+                sweep_wdata = {(fdd0_present && fdd1_present) ? 2'b01 : 2'b00, mem_rdata_q[5:1], (fdd0_present || fdd1_present)};
             end else if (strap_ram_chg &&
                          ((sweep_idx_q == 9'h017) || (sweep_idx_q == 9'h018) ||
                           (sweep_idx_q == 9'h030) || (sweep_idx_q == 9'h031) ||
@@ -226,8 +230,8 @@ module piix4_rtc_spd (
     logic cmos_rd_wait_q;
     logic spd_rd_d1_q;
 
-    assign spd_rd_valid = spd_rd_d1_q;
-    assign spd_rd_data  = mem_rdata_q;
+    assign spd_rd_valid = !DOS_ULTIMATE && spd_rd_d1_q;
+    assign spd_rd_data  = DOS_ULTIMATE ? 8'h00 : mem_rdata_q;
 
     // Shared M10K address/data mux for hps_seed & 1-Hz inc FSM
     logic [7:0] hps_seed_addr, hps_seed_wdata;
@@ -263,7 +267,7 @@ module piix4_rtc_spd (
 
     wire bg_mem_busy = sweep_act_q || hps_seed_act_q || inc_act_q;
     wire host_mem_op = !bg_mem_busy && io_valid && io_claim && is_data_port && !is_rtc_ff_reg;
-    wire spd_mem_op  = !sweep_act_q && spd_rd_req && !host_mem_op;
+    wire spd_mem_op  = !DOS_ULTIMATE && !sweep_act_q && spd_rd_req && !host_mem_op;
 
     always_comb begin
         mem_addr  = 9'd0;
@@ -355,6 +359,7 @@ module piix4_rtc_spd (
             por_swept_q    <= 1'b0;
             swept_ram_sz_q <= 3'd0;
             swept_fdd0_q   <= 1'b0;
+            swept_fdd1_q   <= 1'b0;
         end
         if (rst) begin
             sweep_act_q     <= 1'b1;
@@ -398,14 +403,15 @@ module piix4_rtc_spd (
                     if (!sweep_idx_q[8] && (sweep_idx_q[7:0] >= 8'h10) && (sweep_idx_q[7:0] <= 8'h2D)) begin
                         cmos_sum_q <= cmos_sum_q + {8'd0, sweep_wdata};
                     end
-                    if (sweep_idx_q[8] && (sweep_idx_q[6:0] <= 7'd62)) begin
+                    if (!DOS_ULTIMATE && sweep_idx_q[8] && (sweep_idx_q[6:0] <= 7'd62)) begin
                         spd_sum_q <= spd_sum_q + sweep_wdata;
                     end
-                    if (sweep_idx_q == 9'd383) begin
+                    if (sweep_idx_q == (DOS_ULTIMATE ? 9'd255 : 9'd383)) begin
                         sweep_act_q    <= 1'b0;
                         por_swept_q    <= 1'b1;
                         swept_ram_sz_q <= cfg_ram_sz;
                         swept_fdd0_q   <= fdd0_present;
+                        swept_fdd1_q   <= fdd1_present;
                     end else begin
                         sweep_idx_q   <= sweep_idx_q + 9'd1;
                         sweep_wr_ph_q <= 1'b0;

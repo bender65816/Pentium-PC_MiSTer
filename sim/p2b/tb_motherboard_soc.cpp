@@ -1166,9 +1166,9 @@ int main(int argc, char** argv) {
 
     // Verify RTL8029AS Page 0/2/3 ID & registers
     env.nic_w8(0x00, 0x21); // Page 0, STOP
-    env.check(env.nic_r8(0x0A) == 0x43u && env.nic_r8(0x0B) == 0x50u, "T2: RTL8029AS Page 0 8029ID0=0x43, 8029ID1=0x50");
+    env.check(env.nic_r8(0x0A) == 0x50u && env.nic_r8(0x0B) == 0x43u, "T2: RTL8029AS Page 0 8029ID0=0x50 ('P'), 8029ID1=0x43 ('C')");
     env.nic_w8(0x00, 0xE1); // Page 3, STOP
-    env.check(env.nic_r8(0x0A) == 0x43u && env.nic_r8(0x0B) == 0x50u, "T2: RTL8029AS Page 3 8029ID0=0x43, 8029ID1=0x50");
+    env.check(env.nic_r8(0x0E) == 0x29u && env.nic_r8(0x0F) == 0x08u, "T2: RTL8029AS Page 3 8029ASID0=0x29, 8029ASID1=0x08");
     env.nic_w8(0x01, 0xC0); // 9346CR
     env.check(env.nic_r8(0x01) == 0xC0u && env.nic_r8(0x04) == 0x80u, "T2: RTL8029AS Page 3 9346CR & CONFIG1 readback");
 
@@ -1631,13 +1631,15 @@ int main(int argc, char** argv) {
               "T6a: 0x1FF0_0008 word 1 GEN >= 1");
     env.check(env.ddr.peek64(DDR3_ENET_BASE + 2) == 0ULL && env.ddr.peek64(DDR3_ENET_BASE + 5) == 0ULL,
               "T6a: TX_WPTR & RX_RPTR initialized to 0");
+    env.check((env.ddr.peek64(DDR3_ENET_BASE + 6) >> 63) == 0ULL,
+              "T6a: GUEST_MAC valid bit stays 0 before HOST_PMAC / hps_rtc arrives");
 
-    // 6b) Populate HOST_PMAC (word 7) from simulated ARM HPS and verify NIC polls & adopts MAC
+    // 6b) Populate HOST_PMAC (word 7) from simulated ARM HPS and verify NIC polls, adopts MAC, & syncs GUEST_MAC
     const uint8_t host_mac[6] = {0x02, 0x50, 0x35, 0x43, 0xAA, 0xBB};
     uint64_t pmac_word = (1ULL << 63) | (1ULL << 62);
     for (int i = 0; i < 6; ++i) pmac_word |= (uint64_t(host_mac[i]) << (i * 8));
     env.ddr.poke64(DDR3_ENET_BASE + 7, pmac_word);
-    for (int i = 0; i < 600; ++i) env.tick(); // allow periodic poll
+    for (int i = 0; i < 600; ++i) env.tick(); // allow periodic poll + MB_WR_GMAC
 
     env.nic_w8(0x00, 0x61); // Page 1, STOP
     bool par_ok = true;
@@ -1645,6 +1647,50 @@ int main(int argc, char** argv) {
         if (env.nic_r8(uint8_t(1 + i)) != host_mac[i]) par_ok = false;
     }
     env.check(par_ok, "T6b: RTL8029AS polled HOST_PMAC & updated PAR0..5");
+    {
+        uint64_t gmac_w = env.ddr.peek64(DDR3_ENET_BASE + 6);
+        bool gmac_ok = ((gmac_w >> 63) == 1ULL);
+        for (int i = 0; i < 6; ++i) {
+            if (uint8_t((gmac_w >> (i * 8)) & 0xFFu) != host_mac[i]) gmac_ok = false;
+        }
+        env.check(gmac_ok, "T6b-gmac: MB_POLL_PMAC automatically published valid GUEST_MAC to 0x1FF0_0030");
+    }
+
+    // Verify RTL8029AS Chip IDs (Page 0 'P','C' + Page 3 0x29,0x08) and 93C46 serial EEPROM bit-bang
+    {
+        env.nic_w8(0x00, 0x21); // Page 0
+        bool id0_ok = (env.nic_r8(0x0A) == 0x50u && env.nic_r8(0x0B) == 0x43u);
+        env.nic_w8(0x00, 0xE1); // Page 3
+        bool id3_ok = (env.nic_r8(0x0E) == 0x29u && env.nic_r8(0x0F) == 0x08u);
+        auto ee_read16 = [&](uint8_t word_addr) -> uint16_t {
+            env.nic_w8(0x01, 0x80u); // EEM=10, CS=0
+            env.nic_w8(0x01, 0x88u); // EEM=10, CS=1, SK=0
+            uint16_t cmd = uint16_t((0x6u << 6) | (word_addr & 0x3Fu)); // SB=1, OP=10, A5..A0
+            for (int b = 8; b >= 0; --b) {
+                uint8_t di = ((cmd >> b) & 1u) ? 0x02u : 0x00u;
+                env.nic_w8(0x01, uint8_t(0x88u | di));
+                env.nic_w8(0x01, uint8_t(0x8Cu | di)); // rising SK
+                env.nic_w8(0x01, uint8_t(0x88u | di));
+            }
+            uint16_t val = 0;
+            for (int b = 15; b >= 0; --b) {
+                env.nic_w8(0x01, 0x8Cu); // rising SK shifts D[b] onto EEDO
+                if (env.nic_r8(0x01) & 0x01u) val |= uint16_t(1u << b);
+                env.nic_w8(0x01, 0x88u);
+            }
+            env.nic_w8(0x01, 0x00u); // EEM=00
+            return val;
+        };
+        uint16_t ee1 = ee_read16(1), ee2 = ee_read16(2), ee3 = ee_read16(3);
+        uint16_t ee4 = ee_read16(4), ee5 = ee_read16(5);
+        bool ee_ok = (ee1 == (uint16_t(host_mac[0]) | (uint16_t(host_mac[1]) << 8))) &&
+                     (ee2 == (uint16_t(host_mac[2]) | (uint16_t(host_mac[3]) << 8))) &&
+                     (ee3 == (uint16_t(host_mac[4]) | (uint16_t(host_mac[5]) << 8))) &&
+                     (ee4 == 0x10ECu) && (ee5 == 0x8029u);
+        env.nic_w8(0x00, 0x21); // Back to Page 0
+        env.check(id0_ok && id3_ok && ee_ok,
+                  "T6b-9346: RTL8029AS ID0/1 ('P','C'), ASID (0x29,0x08), & 93C46 EEPROM MAC/VID:DID verified");
+    }
 
     // Verify stopped-NIC DDR3 poll backoff (~1.6 ms = 65,535 pci_ce cycles once pmac_ready_q==1 && cr_stp_q==1)
     {
@@ -1684,6 +1730,31 @@ int main(int argc, char** argv) {
               prom8[3] == host_mac[3] && prom8[4] == host_mac[4] && prom8[5] == host_mac[5] &&
               prom8[14] == 0x57u && prom8[15] == 0x57u && ((env.nic_r8(0x07) & 0x40u) != 0),
               "T6b: NE2000 PROM 8-bit RDMA w/ DCR.WTS=1 steps by 2 (undoubled MAC + 0x5757 + ISR.RDC)");
+
+    // Verify unmapped SRAM ranges (0x0400 and 0x8000) return 0xFFFFFFFF instead of aliasing 0x4000..0x7FFF
+    {
+        env.nic_w8(0x00, 0x21);
+        env.nic_w8(0x0E, 0x49);
+        env.nic_w8(0x08, 0x00); env.nic_w8(0x09, 0x40); // RSAR = 0x4000
+        env.nic_w8(0x0A, 4);    env.nic_w8(0x0B, 0);
+        env.nic_w8(0x00, 0x12); // Remote Write 0x00FF55AA to 0x4000
+        env.nic_w32(0x10, 0x00FF55AAu);
+        env.nic_w8(0x08, 0x00); env.nic_w8(0x09, 0x80); // RSAR = 0x8000 (unmapped above 16 KB!)
+        env.nic_w8(0x0A, 4);    env.nic_w8(0x0B, 0);
+        env.nic_w8(0x00, 0x12); // Ignored write to 0x8000
+        env.nic_w32(0x10, 0x00FF55AAu);
+        env.nic_w8(0x08, 0x00); env.nic_w8(0x09, 0x40);
+        env.nic_w8(0x0A, 4);    env.nic_w8(0x0B, 0);
+        env.nic_w8(0x00, 0x0A);
+        uint32_t r4000 = env.nic_r32(0x10);
+        env.nic_w8(0x08, 0x00); env.nic_w8(0x09, 0x80);
+        env.nic_w8(0x0A, 4);    env.nic_w8(0x0B, 0);
+        env.nic_w8(0x00, 0x0A);
+        uint32_t r8000 = env.nic_r32(0x10);
+        env.nic_w8(0x07, 0x7Fu);
+        env.check(r4000 == 0x00FF55AAu && r8000 == 0xFFFFFFFFu,
+                  "T6b-ramtest: 16 KB SRAM maps strictly at 0x4000..0x7FFF (0x8000 returns 0xFFFFFFFF for Win95 RTL8029.SYS)");
+    }
 
     // 6c) Route PIIX4 PIRQD# (00:01.0 reg 0x63) -> IRQ10 (level-triggered in ELCR2 0x4D1 bit 2)
     env.pci_cfg_wr8(1, 0, 0x63, 0x0Au); // PIRQD# -> IRQ10
@@ -1792,11 +1863,11 @@ int main(int argc, char** argv) {
         rx_rd[i + 0] = uint8_t(dw);       rx_rd[i + 1] = uint8_t(dw >> 8);
         rx_rd[i + 2] = uint8_t(dw >> 16); rx_rd[i + 3] = uint8_t(dw >> 24);
     }
-    bool rx_hdr_ok = (rx_rd[0] == 0x01u && rx_rd[1] == 0x48u && rx_rd[2] == 76u && rx_rd[3] == 0u);
+    bool rx_hdr_ok = (rx_rd[0] == 0x01u && rx_rd[1] == 0x48u && rx_rd[2] == 72u && rx_rd[3] == 0u);
     bool rx_pay_ok = true;
     for (int i = 0; i < 72; ++i) if (rx_rd[4 + i] != rx_frame[i]) rx_pay_ok = false;
     env.check(rx_hdr_ok && rx_pay_ok,
-              "T6d: DP8390 ring header {RSR=0x01, next=0x48, len=76} & all 72 RX bytes match");
+              "T6d: DP8390 ring header {RSR=0x01, next=0x48, len=72} & all 72 RX bytes match");
     env.nic_w8(0x03, 0x47); // Advance BNRY
 
     // 6f) Multicast CRC-32 MAR0..7 Filter Test (slot 1 = matching MC, slot 2 = non-matching MC)
@@ -1826,6 +1897,42 @@ int main(int argc, char** argv) {
         (void)env.host_inta();
         env.nic_w8(0x07, 0x7F);
         env.io_outb(0xA0, 0x20); env.io_outb(0x20, 0x20);
+    }
+
+    // 6f-mtu) Full-MTU 1514-byte frame + 4-byte FCS = 1518-byte DDR3 RX slot test (6 pages: 0x49 -> 0x4F)
+    {
+        uint32_t mtu_slot = DDR3_ENET_BASE + 0x0A00u + 3u * 256u;
+        uint8_t mtu_frm[1520] = {};
+        for (int i = 0; i < 6; ++i) mtu_frm[i] = host_mac[i];
+        for (int i = 6; i < 1518; ++i) mtu_frm[i] = uint8_t((i * 7 + 0x29) & 0xFF);
+        env.ddr.poke64(mtu_slot, 1518ULL);
+        for (int w = 0; w < 190; ++w) {
+            uint64_t q = 0;
+            for (int b = 0; b < 8; ++b) q |= (uint64_t(mtu_frm[w * 8 + b]) << (b * 8));
+            env.ddr.poke64(mtu_slot + 1u + uint32_t(w), q);
+        }
+        env.ddr.poke64(DDR3_ENET_BASE + 4, 4ULL); // RX_WPTR = 4
+        for (int i = 0; i < 20000 && !env.dut.sb_intr; ++i) env.tick();
+        if (env.dut.sb_intr) {
+            (void)env.host_inta();
+            env.nic_w8(0x07, 0x7Fu);
+            env.io_outb(0xA0, 0x20u); env.io_outb(0x20, 0x20u);
+        }
+        env.nic_w8(0x08, 0x00u); env.nic_w8(0x09, 0x49u); // Page 0x49
+        env.nic_w8(0x0A, uint8_t(1522u & 0xFFu)); env.nic_w8(0x0B, uint8_t(1522u >> 8));
+        env.nic_w8(0x00, 0x0Au);
+        uint8_t mtu_rd[1524] = {};
+        for (int i = 0; i < 1524; i += 4) {
+            uint32_t dw = env.nic_r32(0x10);
+            mtu_rd[i + 0] = uint8_t(dw);       mtu_rd[i + 1] = uint8_t(dw >> 8);
+            mtu_rd[i + 2] = uint8_t(dw >> 16); mtu_rd[i + 3] = uint8_t(dw >> 24);
+        }
+        uint16_t mtu_hdr_len = uint16_t(mtu_rd[2]) | (uint16_t(mtu_rd[3]) << 8);
+        bool mtu_ok = (mtu_rd[0] == 0x01u && mtu_rd[1] == 0x4Fu && mtu_hdr_len == 1518u);
+        for (int i = 0; i < 1518; ++i) if (mtu_rd[4 + i] != mtu_frm[i]) mtu_ok = false;
+        env.nic_w8(0x03, 0x4Eu); // Advance BNRY
+        env.check(mtu_ok,
+                  "T6e-mtu: Full-MTU 1514B+4B FCS RX wrote DP8390 count=1518 (1518-4=1514<=1514), next=0x4F, & intact payload");
     }
 
     // 6g) Internal NIC Loopback Test (TCR[2:1] = 01)
@@ -1883,8 +1990,8 @@ int main(int argc, char** argv) {
 
     env.check(env.nic_r8(0x0A) == 0xFFu, "T7a: PCI BAR0 disabled (IO_EN=0 -> 0xFF)");
     env.io_outb(0x0300, 0x21u); // Page 0, STOP via ISA 0x300
-    env.check(env.io_inb(0x030A) == 0x43u && env.io_inb(0x030B) == 0x50u,
-              "T7a: ISA 0x300..0x30F responds with RTL8029AS/NE2000 registers");
+    env.check(env.io_inb(0x030A) == 0x50u && env.io_inb(0x030B) == 0x43u,
+              "T7a: ISA 0x300..0x30F responds with RTL8029AS/NE2000 registers ('P','C')");
 
     // 7b) ISA NE2000 Reset port (0x318..0x31F) & PROM 0x57 signature across even/odd/upper 8-bit & 16-bit lanes
     uint8_t isa_rst_v = env.io_inb(0x031F);
@@ -2015,9 +2122,9 @@ int main(int argc, char** argv) {
         isa_rx_rd[i]     = uint8_t(w & 0xFFu);
         isa_rx_rd[i + 1] = uint8_t(w >> 8);
     }
-    bool isa_rx_ok = (isa_rx_rd[0] == 0x01u && isa_rx_rd[1] == 0x48u && isa_rx_rd[2] == 68u && isa_rx_rd[3] == 0u);
+    bool isa_rx_ok = (isa_rx_rd[0] == 0x01u && isa_rx_rd[1] == 0x48u && isa_rx_rd[2] == 64u && isa_rx_rd[3] == 0u);
     for (int i = 0; i < 64; ++i) if (isa_rx_rd[4 + i] != isa_rx_frm[i]) isa_rx_ok = false;
-    env.check(isa_rx_ok, "T7d: ISA NE2000 16-bit PIO RDMA readback matched 4B header + 64B RX payload");
+    env.check(isa_rx_ok, "T7d: ISA NE2000 16-bit PIO RDMA readback matched 4B header (len=64) + 64B RX payload");
 
     // 7e) Verify OSD IRQ 9 (cfg_isa_ne2k=2 -> vector 0x29) & IRQ 3 (cfg_isa_ne2k=3 -> vector 0x23)
     env.io_outb(0x21, uint8_t(~((1u << 2) | (1u << 3)))); // Unmask IRQ2 (cascade) & IRQ3
@@ -2047,6 +2154,33 @@ int main(int argc, char** argv) {
     env.check(vec_irq9 == 0x29u && vec_irq3 == 0x23u,
               "T7e: OSD cfg_isa_ne2k=2 (IRQ 9 -> 0x29) & cfg_isa_ne2k=3 (IRQ 3 -> 0x23) verified");
     env.dut.cfg_isa_ne2k = 0;
+
+    // 7f) Verify hps_rtc semi-random MAC seeding overrides static 00:E0:4C:50:35:43 fallback & syncs GUEST_MAC
+    {
+        env.dut.cfg_isa_ne2k = 1;
+        for (int i = 0; i < 37; ++i) env.tick(); // advance free-running LFSR before first hps_rtc arrival
+        env.dut.hps_rtc[0] = 0x28153045u;
+        env.dut.hps_rtc[1] = 0x00261228u;
+        env.dut.hps_rtc[2] = 1u;
+        uint64_t fb_pmac = (1ULL << 63) | (1ULL << 62) | 0x4335504CE000ULL; // fallback 00:E0:4C:50:35:43
+        env.ddr.poke64(DDR3_ENET_BASE + 7, fb_pmac);
+        (void)env.io_inb(0x031F); // NIC soft reset -> re-polls HOST_PMAC
+        for (int i = 0; i < 800; ++i) env.tick();
+        env.io_outb(0x0300, 0x61u); // Page 1
+        uint8_t rmac[6];
+        for (int i = 0; i < 6; ++i) rmac[i] = env.io_inb(uint16_t(0x0301 + i));
+        uint64_t gmac_rtc = env.ddr.peek64(DDR3_ENET_BASE + 6);
+        bool rtc_mac_ok = (rmac[0] == 0x00u && rmac[1] == 0xE0u && rmac[2] == 0x4Cu) &&
+                          !(rmac[3] == 0x50u && rmac[4] == 0x35u && rmac[5] == 0x43u) &&
+                          !(rmac[3] == 0x00u && rmac[4] == 0x00u && rmac[5] == 0x00u) &&
+                          ((gmac_rtc >> 63) == 1ULL) &&
+                          ((gmac_rtc & 0xFFFFFFFFFFFFULL) ==
+                           (uint64_t(rmac[0]) | (uint64_t(rmac[1]) << 8) | (uint64_t(rmac[2]) << 16) |
+                            (uint64_t(rmac[3]) << 24) | (uint64_t(rmac[4]) << 32) | (uint64_t(rmac[5]) << 40)));
+        env.check(rtc_mac_ok,
+                  "T7f: hps_rtc + LFSR seeded unique semi-random 00:E0:4C:xx:xx:xx MAC & synced GUEST_MAC");
+        env.dut.cfg_isa_ne2k = 0;
+    }
 
     // 7f) Full-SoC SB16 PnP IRQ 9 vs MPU-401 0x331 Reset Non-Collision & Gameport 0x200..0x207 Decode
     {

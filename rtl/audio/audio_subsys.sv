@@ -177,7 +177,7 @@ module audio_subsys
         if (ENABLE_AWE32 || !ENABLE_GUS) begin : gen_pnp
             sb16_awe_pnp #(
                 .ENABLE_EMU8000 (ENABLE_AWE32),
-                .USE_MLAB       (1'b0)
+                .USE_MLAB       (USE_MLAB)
             ) u_pnp (
                 .clk_cpu     (clk_cpu),
                 .pci_ce      (pci_ce),
@@ -342,6 +342,7 @@ module audio_subsys
     logic        io_is16_cpu_q;
     logic        io_16port_cpu_q;
     logic [15:0] io_wdata_cpu_q;
+    logic [4:0]  io_isa_wait_q;
 
     logic        io_req_meta1, io_req_meta2;
     logic        io_ack_aud_q;
@@ -352,7 +353,7 @@ module audio_subsys
     logic [7:0]  io_wdata_aud_q;
     logic [15:0] io_rdata_aud_q;
 
-    wire io_done_cpu = io_busy_cpu_q && (io_ack_meta2 == io_req_tog_cpu_q);
+    wire io_done_cpu = io_busy_cpu_q && (io_isa_wait_q == 5'd0) && (io_ack_meta2 == io_req_tog_cpu_q);
 
     always_ff @(posedge clk_cpu) begin
         io_ack_meta1 <= io_ack_aud_q;
@@ -366,6 +367,7 @@ module audio_subsys
             io_is16_cpu_q    <= 1'b0;
             io_16port_cpu_q  <= 1'b0;
             io_wdata_cpu_q   <= 16'd0;
+            io_isa_wait_q    <= 5'd0;
         end else if (pci_ce) begin
             if (!io_busy_cpu_q) begin
                 if (dec_tgt != TGT_NONE) begin
@@ -377,9 +379,11 @@ module audio_subsys
                     io_is16_cpu_q    <= isa_is16;
                     io_16port_cpu_q  <= dec_16port;
                     io_wdata_cpu_q   <= isa_w16;
+                    io_isa_wait_q    <= (!isa_req.iow && (dec_tgt == TGT_OPL3)) ? 5'd27 : 5'd0;
                 end
-            end else if (io_done_cpu) begin
-                io_busy_cpu_q <= 1'b0;
+            end else begin
+                if (io_isa_wait_q != 5'd0) io_isa_wait_q <= io_isa_wait_q - 5'd1;
+                if (io_done_cpu) io_busy_cpu_q <= 1'b0;
             end
         end
     end

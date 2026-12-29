@@ -4,6 +4,43 @@ This directory holds pre-built Cyclone V (`5CSEBA6U23I7`) beta bitstreams for `P
 
 ---
 
+## 2026-12-29 Beta Release (ET6000 RTL8029AS / ISA NE2000 NIC & Per-Device MAC, Win95 PIIX3 IDE/CD-ROM & Type-0 BAR Fix, Live Floppy/CD Hot-Swap, OSD Drive Labels, Strike Commander Mouse & OPL3 Pacing)
+
+- **Release Date**: `2026-12-29`
+- **Source Commit**: `cb6952cb8a8b62cfc42e82dd3619c4f283dbd7d7` (`Pentium-PC_ET6000`); `8bf0077b088f23cb37a9e54bbf859f5eb187de19` (`Pentium-PC`, `Pentium-PC_GUS`)
+- **Target FPGA**: DE10-Nano Cyclone V SE (`5CSEBA6U23I7`)
+
+### Release Files & Checksums
+
+| File | Video & Audio Configuration | Seed | Size | MD5 | SHA-256 |
+|---|---|---:|---:|---|---|
+| `Pentium-PC_ET6000-bender-beta_20261229.rbf` | **DOS Performance Edition**: Tseng Labs `ET6000` (`4 MB` `108 MHz` SDRAM MDRAM) + Baked-In `64 KB` SeaBIOS (`128 KB`/`256 KB` `boot0.rom` override) + `MISTERFS.EXE` `0xCE000` Shared Folder + `8042` Inter-Byte `OBF` Holdoff + Roland MT-32 (`MidiLink` + `MT32-pi` + OOB `0x330` `MPU-401`) + `RTL8029AS` / ISA `NE2000` + Live Floppy/ATAPI Hot-Swap + Multi-Track CD-DA + `SB16` + `OPL3` PnP (`CTL0028`/`CTL0001`) | `134` | `4,605,988` B | `f5ef5644074c0de439a9a99d31987196` | `671911b902f19e17636d1e11460691a6c94917bc54c4a54be011d17ce51a6112` |
+| `Pentium-PC-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Sound Blaster AWE32 PnP (`EMU8000` + `SB16` + `OPL3`) | `40` | `4,605,304` B | `7090ec121cbb27959c35d170050e24c8` | `24a1b3794d39befa1176abd1e95145906bb7ff588ab73ce9578d38a7bf55a5e3` |
+| `Pentium-PC_GUS-bender-beta_20261226.rbf` | Matrox `MGA-2064W` + `RTL8029AS` + Gravis UltraSound Classic (`ICS GF1`) + `SB16` + `OPL3` | `60` | `4,581,856` B | `95029b25c0db07c6f8201fd32b9c454a` | `eff938a38d15b64a6253aa7b2a6bfe8e049d76ee2c74197dfc1545b2da67a129` |
+
+### Cyclone V Fit & 4-Corner TimeQuest STA Summary (`80.0 MHz` Default `clk_cpu`)
+
+| Variant | ALMs (`/ 41,910`) | Registers | M10Ks (`/ 553`) | Block Mem Bits (`/ 5,662,720`) | DSPs (`/ 112`) | PLLs (`/ 6`) | `clk_cpu` Setup WNS | `pll_hdmi` Setup WNS | Worst Hold WNS | 4-Corner STA |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Pentium-PC_ET6000` (ET6000, Seed 134) | `41,357` (`99%`) | `39,685` | `553` (`100%`, `0` drops) | `4,412,143` (`78%`) | `45` (`40%`) | `5` (`83%`) | `+0.102 ns` *(Slow 100C; `+0.042 ns` Slow -40C)* | `+0.332 ns` *(Slow 100C; `+0.236 ns` Slow -40C; `108.0 MHz` `pll_vram` `+0.274 ns`)* | `+0.058 ns` *(Fast -40C, `pll_hdmi`/`pll_vram`; `clk_cpu` `+0.076 ns`)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC` (AWE32, Seed 40) | `40,779` (`97%`) | `38,128` | `539` (`97%`, `0` drops) | `3,865,711` (`68%`) | `51` (`46%`) | `5` (`83%`) | `+0.135 ns` *(Slow 100C; `+0.139 ns` Slow -40C)* | `+0.124 ns` *(Slow 100C; `+0.029 ns` Slow -40C)* | `+0.109 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+| `Pentium-PC_GUS` (GUS, Seed 60) | `39,984` (`95%`) | `37,408` | `533` (`96%`, `0` drops) | `3,831,799` (`68%`) | `43` (`38%`) | `5` (`83%`) | `+0.053 ns` *(Slow 100C; `+0.125 ns` Slow -40C)* | `+0.368 ns` *(Slow 100C; `+0.055 ns` Slow -40C)* | `+0.117 ns` *(Fast -40C)* | `172/172 PASS` (`0.000 TNS`) |
+
+### Highlights & Changelog
+
+- **`RTL8029AS` PCI & Optional `ISA NE2000 (0x300)` Ethernet Fixes + Per-Device Unique MAC**:
+  - Updated `rtl/net/rtl8029_pci.sv` to receive full `1514`-byte MTU Ethernet frames without truncating packets above `1020` bytes, return `0xFF` on unmapped NE2000 `_CardRamTest` remote-DMA probes, expose Realtek `8029ID`/`8029ASID` and `93C46` EEPROM readback registers, sync a unique per-device `00:E0:4C:xx:xx:xx` MAC address from the HPS mailbox, and support an OSD-selectable legacy ISA `NE2000` alias at `0x300..0x31F` (`IRQ 10/9/3`).
+- **Windows 95 `82371SB` `PIIX3` PCI-to-ISA Bridge, Protected-Mode Dual-FIFO IDE/ATAPI CD-ROM & Type-0 BAR Compliance**:
+  - Updated `rtl/chipset/chipset_430tx_piix4.sv` to report inbox-supported Intel `82371SB` `PIIX3` PCI Device IDs (`8086:7000`, `8086:7010`, `8086:7020`) when `OSD Chipset ID: 440FX (1237)` (default) is selected, and enforced read-only `0x0000_0000` on unimplemented Type-0 BARs across `00:00.0` and `00:01.0..3` so Windows 95 `PCI.VXD` BAR sizing reboots cleanly and enumerates protected-mode `Primary`/`Secondary IDE controller (dual fifo)` and `ATAPI CD-ROM`.
+- **Live OSD Floppy (`A:`/`B:`) & ATAPI CD-ROM Hot-Swap Without Reset**:
+  - Kept dual `1.44 MB` floppy drives (`CMOS 0x10=0x44`, `0x14=0x4D`) and the Secondary Master ATAPI CD-ROM (`IDE 1-0:`) permanently present even when booted empty, added `82077AA` `DSKCHG` implied-seek clear in `rtl/isa/fdc_82077aa.sv` + `rtl/isa/superio_w83977tf.sv`, and added ATAPI `UNIT ATTENTION` (`06h/28h`) and `MEDIUM NOT PRESENT` (`02h/3Ah`) sense reporting in `rtl/chipset/piix4_ide_bm.sv`.
+- **Distinct OSD Drive Labels (`Floppy A:`/`B:`, `IDE 0-0:`..`IDE 1-1:`)**:
+  - Updated `CONF_STR` mount entries in `PentiumPC.sv` so all six drive slots display unambiguous, non-truncated labels (`Floppy A:`, `Floppy B:`, `IDE 0-0:`, `IDE 0-1:`, `IDE 1-0:`, `IDE 1-1:`), pairing with `Main_MiSTer` OSD prefix retention, `.mgl` mount isolation, and `Reset settings` drive unmount.
+- ***Strike Commander* Downward Mouse Drift & `120 MHz` *Duke Nukem 3D* `OPL3` Detection Fixes**:
+  - Returned open-circuit `0x0F` on unplugged `0x201` gameport axis timers in `rtl/isa/mpu401_game_lm78.sv` alongside PS/2 `8042` command-reply/AUX 3-byte packet alignment in `rtl/isa/kbc_8042.sv`, and paced `TGT_OPL3` ISA status reads (`~0.93 us`) with Timer-1 prescaler reset in `rtl/audio/sb16_awe_pnp.sv` and `rtl/audio/ymf262_opl3.sv`.
+
+---
+
 ## 2026-12-28 Beta Release (ET6000 8042 Cursor Fix #1, MISTERFS Shared Folder #2, Win95 Normal Mode & EMM386/JEMM Fixes, 64 KB SeaBIOS)
 
 - **Release Date**: `2026-12-28`

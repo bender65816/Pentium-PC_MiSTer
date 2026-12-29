@@ -327,7 +327,10 @@ module mpu401_game_lm78 #(
     logic [10:0] rc_cnt_q [0:3];
     logic [3:0]  rc_busy_q;
     logic [2:0]  rc_load_q;
+    logic        joy0_conn_q;
+    logic        joy1_conn_q;
     wire [1:0]   rc_idx_w      = usec_div_q[1:0];
+    wire         rc_idx_conn_w = rc_idx_w[1] ? joy1_conn_q : joy0_conn_q;
     wire         rc_step       = (usec_div_q[6:2] == 5'd0);
     wire [10:0]  rc_cur_w      = rc_cnt_q[rc_idx_w];
     wire [1:0]   rc_load_idx_w = rc_load_q[1:0];
@@ -578,6 +581,8 @@ module mpu401_game_lm78 #(
             mpu_normal_wr_cmd  <= 1'b0;
             rc_busy_q          <= 4'h0;
             rc_load_q          <= 3'd0;
+            joy0_conn_q        <= 1'b0;
+            joy1_conn_q        <= 1'b0;
         end else begin
             mpu_normal_wr_data <= mpu_wr_data && !awe_mfben;
             mpu_normal_wr_cmd  <= mpu_wr_cmd  && !awe_mfben;
@@ -925,6 +930,8 @@ module mpu401_game_lm78 #(
             end
 
             // ---- Dual Gameport (0x201) Microsecond One-Shots (serialized 4-cycle load) ----
+            if ((|joy0[7:0]) || (|joy_a0)) joy0_conn_q <= 1'b1;
+            if ((|joy1[5:0]) || (|joy_a1)) joy1_conn_q <= 1'b1;
             usec_div_q <= (usec_div_q >= usec_div_max) ? 7'd0 : (usec_div_q + 7'd1);
             if (pci_ce && io_sel_game && io_wr) begin
                 rc_load_q <= 3'd4;
@@ -932,7 +939,7 @@ module mpu401_game_lm78 #(
             end else if (rc_load_q != 3'd0) begin
                 rc_cnt_q[rc_load_idx_w] <= rc_load_val;
                 rc_load_q               <= rc_load_q - 3'd1;
-            end else if (rc_step && rc_busy_q[rc_idx_w]) begin
+            end else if (rc_step && rc_busy_q[rc_idx_w] && rc_idx_conn_w) begin
                 if (rc_cur_w <= 11'd1) begin
                     rc_cnt_q[rc_idx_w]  <= 11'd0;
                     rc_busy_q[rc_idx_w] <= 1'b0;

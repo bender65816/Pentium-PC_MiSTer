@@ -7,7 +7,9 @@
 
 module audio_out_resampler
     import aud_sdram_pkg::*;
-(
+#(
+    parameter bit MONO_AUX = 1'b0
+) (
     input  logic               clk_aud,
     input  logic               clk_cpu,
     input  logic               clk_audio,
@@ -56,7 +58,7 @@ module audio_out_resampler
             aux_div_q <= aux_div_q + 10'd1;
             if (aux_div_q == 10'd1023) begin
                 aux_l_hold_q <= aux_pcm_l;
-                aux_r_hold_q <= aux_pcm_r;
+                if (!MONO_AUX) aux_r_hold_q <= aux_pcm_r;
                 aux_tog_q    <= ~aux_tog_q;
             end
         end
@@ -155,7 +157,7 @@ module audio_out_resampler
             if (aux_tog_meta2 != aux_tog_prev_q) begin
                 aux_tog_prev_q <= aux_tog_meta2;
                 aux_l_sync_q   <= aux_l_hold_q;
-                aux_r_sync_q   <= aux_r_hold_q;
+                if (!MONO_AUX) aux_r_sync_q <= aux_r_hold_q;
             end
 
             begin
@@ -163,13 +165,13 @@ module audio_out_resampler
                 automatic logic               do_spkr   = (tick48_q[3:0] == 4'd4);
                 automatic logic               do_dc_s   = (tick48_q[7:0] == 8'd5);
                 automatic logic               do_dc_l   = (tick48_q[7:0] == 8'd6);
-                automatic logic               do_dc_r   = (tick48_q[7:0] == 8'd7);
+                automatic logic               do_dc_r   = !MONO_AUX && (tick48_q[7:0] == 8'd7);
                 automatic logic signed [15:0] iir_in    = do_spkr ? spkr_tgt     :
                                                           do_dc_s ? spkr_filt_q  :
-                                                          do_dc_l ? aux_l_sync_q : aux_r_sync_q;
+                                                          (MONO_AUX || do_dc_l) ? aux_l_sync_q : aux_r_sync_q;
                 automatic logic signed [15:0] iir_st    = do_spkr ? spkr_filt_q  :
                                                           do_dc_s ? spkr_dc_q    :
-                                                          do_dc_l ? aux_dc_l_q   : aux_dc_r_q;
+                                                          (MONO_AUX || do_dc_l) ? aux_dc_l_q   : aux_dc_r_q;
                 automatic logic signed [16:0] iir_err   = {iir_in[15], iir_in} - {iir_st[15], iir_st};
                 automatic logic signed [15:0] iir_next  = iir_st + iir_step_div128(iir_err);
                 if (do_spkr) spkr_filt_q <= iir_next;
@@ -185,8 +187,8 @@ module audio_out_resampler
                 automatic logic signed [15:0] curr_mux  = load_r ? s_curr_r_q : s_curr_l_q;
                 automatic logic signed [15:0] prev_mux  = load_r ? s_prev_r_q : s_prev_l_q;
                 automatic logic signed [16:0] diff_mux  = {curr_mux[15], curr_mux} - {prev_mux[15], prev_mux};
-                automatic logic signed [15:0] aux_s_mux = interp_ch_q ? aux_r_sync_q : aux_l_sync_q;
-                automatic logic signed [15:0] aux_d_mux = interp_ch_q ? aux_dc_r_q   : aux_dc_l_q;
+                automatic logic signed [15:0] aux_s_mux = (!MONO_AUX && interp_ch_q) ? aux_r_sync_q : aux_l_sync_q;
+                automatic logic signed [15:0] aux_d_mux = (!MONO_AUX && interp_ch_q) ? aux_dc_r_q   : aux_dc_l_q;
                 automatic logic signed [16:0] spkr_ac   = {spkr_filt_q[15], spkr_filt_q} - {spkr_dc_q[15], spkr_dc_q};
                 automatic logic signed [16:0] aux_ac    = {aux_s_mux[15], aux_s_mux} - {aux_d_mux[15], aux_d_mux};
                 automatic logic signed [15:0] mix_sat   = sat16({{2{interp_acc_w[23]}}, interp_acc_w[23:8]} +

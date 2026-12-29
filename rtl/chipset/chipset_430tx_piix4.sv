@@ -17,6 +17,7 @@ module chipset_430tx_piix4
     input  logic             rst,
     input  logic             por_rst,
     input  logic             fdd0_present,
+    input  logic             fdd1_present,
     input  logic [2:0]       cfg_cpu_freq,
     input  logic             cfg_id_440fx,
     input  logic [2:0]       cfg_ram_sz,   // 0=256MB, 1=128MB, 2=64MB, 3=32MB, 4=16MB
@@ -316,11 +317,14 @@ module chipset_430tx_piix4
         .mem_rdata      (dma8237_mem_rdata)
     );
 
-    piix4_rtc_spd u_rtc_spd (
+    piix4_rtc_spd #(
+        .DOS_ULTIMATE (DOS_ULTIMATE)
+    ) u_rtc_spd (
         .clk_cpu      (clk_cpu),
         .rst          (rst),
         .por_rst      (por_rst),
         .fdd0_present (fdd0_present),
+        .fdd1_present (fdd1_present),
         .cfg_ram_sz   (cfg_ram_sz),
         .hps_rtc      (hps_rtc),
         .pit_tick     (pit_tick),
@@ -746,6 +750,14 @@ module chipset_430tx_piix4
         end
     end
 
+    // Type-0 header (< 0x40) M10K write filter: only PCICMD (0x04..0x05), MLT (0x0D),
+    // INTLN (0x3C), and Fn1/Fn2 BAR4 (0x20..0x23) are writable in cfg_ram.
+    wire cfg_hdr_wr_ok = (cfg_cur_off >= 8'h40) ||
+                         (cfg_cur_off[5:1] == 5'b00010) ||
+                         (cfg_cur_off[5:0] == 6'h0D) ||
+                         (cfg_cur_off[5:0] == 6'h3C) ||
+                         ((cfg_cur_off[5:2] == 4'h8) && ((cfg_fn_slot == 3'd2) || (cfg_fn_slot == 3'd3)));
+
     always_comb begin
         cfg_ram_addr  = 10'd0;
         cfg_ram_we    = 1'b0;
@@ -757,7 +769,7 @@ module chipset_430tx_piix4
             cfg_ram_wdata = cfg_sweep_val;
         end else if (h_fsm_q == H_CFG_INT) begin
             cfg_ram_addr  = cfg_m10k_addr(cfg_fn_slot, cfg_cur_off);
-            cfg_ram_we    = h_we_q && (cfg_byte_step_q < 3'd4) && cur_dw_be[cfg_byte_step_q[1:0]] && cfg_wr_allowed;
+            cfg_ram_we    = h_we_q && (cfg_byte_step_q < 3'd4) && cur_dw_be[cfg_byte_step_q[1:0]] && cfg_wr_allowed && cfg_hdr_wr_ok;
             cfg_ram_wdata = cfg_masked_wbyte;
         end
     end
@@ -770,9 +782,23 @@ module chipset_430tx_piix4
 
     always_comb begin
         cfg_rd_byte = cfg_ram_rdata_q;
-        if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h02) && cfg_id_440fx) cfg_rd_byte = PCI_DID_440FX[7:0];
-        else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h03) && cfg_id_440fx) cfg_rd_byte = PCI_DID_440FX[15:8];
-        else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h60)) cfg_rd_byte = drb0_q;
+        if (cfg_id_440fx && (cfg_rd_off == 8'h02)) begin
+            case (cfg_fn_slot)
+                3'd0:    cfg_rd_byte = PCI_DID_440FX[7:0];
+                3'd1:    cfg_rd_byte = PCI_DID_PIIX3_ISA[7:0];
+                3'd2:    cfg_rd_byte = PCI_DID_PIIX3_IDE[7:0];
+                3'd3:    cfg_rd_byte = PCI_DID_PIIX3_USB[7:0];
+                default: ;
+            endcase
+        end else if (cfg_id_440fx && (cfg_rd_off == 8'h03)) begin
+            case (cfg_fn_slot)
+                3'd0:    cfg_rd_byte = PCI_DID_440FX[15:8];
+                3'd1:    cfg_rd_byte = PCI_DID_PIIX3_ISA[15:8];
+                3'd2:    cfg_rd_byte = PCI_DID_PIIX3_IDE[15:8];
+                3'd3:    cfg_rd_byte = PCI_DID_PIIX3_USB[15:8];
+                default: ;
+            endcase
+        end else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h60)) cfg_rd_byte = drb0_q;
         else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h61)) cfg_rd_byte = drb1_q;
         else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h62)) cfg_rd_byte = drb2_q;
         else if ((cfg_fn_slot == 3'd0) && (cfg_rd_off == 8'h63)) cfg_rd_byte = drb3_q;

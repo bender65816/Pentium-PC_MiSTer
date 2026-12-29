@@ -117,12 +117,19 @@ module superio_w83977tf
     wire cfg_sel       = cfg_unlocked_q && (cfg_port0_hit || cfg_port1_hit);
     wire cfg_unlock_wr = !cfg_unlocked_q && cfg_port0_hit && io_wr;
 
+    wire [11:3] eff_ldn0_base  = USE_MLAB ? 9'h07E  : ldn0_base_q;
+    wire [3:0]  eff_ldn0_irq   = USE_MLAB ? 4'd6    : ldn0_irq_q;
+    wire [2:0]  eff_ldn0_dma   = USE_MLAB ? 3'd2    : ldn0_dma_q;
+    wire [11:2] eff_ldn1_base  = USE_MLAB ? 10'h0DE : ldn1_base_q;
+    wire [3:0]  eff_ldn1_irq   = USE_MLAB ? 4'd7    : ldn1_irq_q;
+    wire [2:0]  eff_ldn1_dma   = USE_MLAB ? 3'd4    : ldn1_dma_q;
+    wire [7:0]  eff_ldn1_crf0  = USE_MLAB ? 8'h38   : ldn1_crf0_q;
+    wire [11:3] eff_ldn2_base  = USE_MLAB ? 9'h07F  : ldn2_base_q;
+    wire [3:0]  eff_ldn2_irq   = USE_MLAB ? 4'd4    : ldn2_irq_q;
     wire [11:0] eff_ldn5_base0 = USE_MLAB ? 12'h060 : ldn5_base0_q;
     wire [11:0] eff_ldn5_base1 = USE_MLAB ? 12'h064 : ldn5_base1_q;
     wire [3:0]  eff_ldn5_irq1  = USE_MLAB ? 4'd1    : ldn5_irq1_q;
     wire [3:0]  eff_ldn5_irq12 = USE_MLAB ? 4'd12   : ldn5_irq12_q;
-    wire [2:0]  eff_ldn1_dma   = USE_MLAB ? 3'd4    : ldn1_dma_q;
-    wire [7:0]  eff_ldn1_crf0  = USE_MLAB ? 8'h38   : ldn1_crf0_q;
 
     // Pre-mux active LDN fields once, then select by cfg_idx_q and register for readback.
     logic       cur_ldn_en;
@@ -137,11 +144,11 @@ module superio_w83977tf
         cur_ldn_dma  = 3'd4;
         cur_ldn_crf0 = 8'h00;
         case (cfg_ldn_q)
-            4'd0: begin cur_ldn_en = ldn0_en_q; cur_ldn_base = {ldn0_base_q, 3'b000}; cur_ldn_irq = ldn0_irq_q;    cur_ldn_dma = ldn0_dma_q;   cur_ldn_crf0 = 8'h0E; end
-            4'd1: begin cur_ldn_en = ldn1_en_q; cur_ldn_base = {ldn1_base_q, 2'b00};  cur_ldn_irq = ldn1_irq_q;    cur_ldn_dma = eff_ldn1_dma; cur_ldn_crf0 = eff_ldn1_crf0; end
-            4'd2: begin cur_ldn_en = ldn2_en_q; cur_ldn_base = {ldn2_base_q, 3'b000}; cur_ldn_irq = ldn2_irq_q; end
+            4'd0: begin cur_ldn_en = ldn0_en_q; cur_ldn_base = {eff_ldn0_base, 3'b000}; cur_ldn_irq = eff_ldn0_irq;  cur_ldn_dma = eff_ldn0_dma; cur_ldn_crf0 = 8'h0E; end
+            4'd1: begin cur_ldn_en = ldn1_en_q; cur_ldn_base = {eff_ldn1_base, 2'b00};  cur_ldn_irq = eff_ldn1_irq;  cur_ldn_dma = eff_ldn1_dma; cur_ldn_crf0 = eff_ldn1_crf0; end
+            4'd2: begin cur_ldn_en = ldn2_en_q; cur_ldn_base = {eff_ldn2_base, 3'b000}; cur_ldn_irq = eff_ldn2_irq; end
             4'd3: if (!USE_MLAB) begin cur_ldn_en = ldn3_en_q; cur_ldn_base = {ldn3_base_q, 3'b000}; cur_ldn_irq = ldn3_irq_q; end
-            4'd5: begin cur_ldn_en = ldn5_en_q; cur_ldn_base = eff_ldn5_base0;        cur_ldn_irq = eff_ldn5_irq1; cur_ldn_crf0 = 8'h83; end
+            4'd5: begin cur_ldn_en = ldn5_en_q; cur_ldn_base = eff_ldn5_base0;          cur_ldn_irq = eff_ldn5_irq1; cur_ldn_crf0 = 8'h83; end
             default: ;
         endcase
     end
@@ -237,43 +244,43 @@ module superio_w83977tf
                                 default: ;
                             endcase
                         end
-                        8'h60: begin
+                        8'h60: if (!USE_MLAB) begin
                             case (cfg_ldn_q)
                                 4'd0: ldn0_base_q[11:8]  <= io_wbyte[3:0];
                                 4'd1: ldn1_base_q[11:8]  <= io_wbyte[3:0];
                                 4'd2: ldn2_base_q[11:8]  <= io_wbyte[3:0];
-                                4'd3: if (!USE_MLAB) ldn3_base_q[11:8]  <= io_wbyte[3:0];
-                                4'd5: if (!USE_MLAB) ldn5_base0_q[11:8] <= io_wbyte[3:0];
+                                4'd3: ldn3_base_q[11:8]  <= io_wbyte[3:0];
+                                4'd5: ldn5_base0_q[11:8] <= io_wbyte[3:0];
                                 default: ;
                             endcase
                         end
-                        8'h61: begin
+                        8'h61: if (!USE_MLAB) begin
                             case (cfg_ldn_q)
                                 4'd0: ldn0_base_q[7:3]  <= io_wbyte[7:3];
                                 4'd1: ldn1_base_q[7:2]  <= io_wbyte[7:2];
                                 4'd2: ldn2_base_q[7:3]  <= io_wbyte[7:3];
-                                4'd3: if (!USE_MLAB) ldn3_base_q[7:3]  <= io_wbyte[7:3];
-                                4'd5: if (!USE_MLAB) ldn5_base0_q[7:0] <= io_wbyte;
+                                4'd3: ldn3_base_q[7:3]  <= io_wbyte[7:3];
+                                4'd5: ldn5_base0_q[7:0] <= io_wbyte;
                                 default: ;
                             endcase
                         end
                         8'h62: if (!USE_MLAB && (cfg_ldn_q == 4'd5)) ldn5_base1_q[11:8] <= io_wbyte[3:0];
                         8'h63: if (!USE_MLAB && (cfg_ldn_q == 4'd5)) ldn5_base1_q[7:0]  <= io_wbyte;
-                        8'h70: begin
+                        8'h70: if (!USE_MLAB) begin
                             case (cfg_ldn_q)
                                 4'd0: ldn0_irq_q  <= io_wbyte[3:0];
                                 4'd1: ldn1_irq_q  <= io_wbyte[3:0];
                                 4'd2: ldn2_irq_q  <= io_wbyte[3:0];
-                                4'd3: if (!USE_MLAB) ldn3_irq_q  <= io_wbyte[3:0];
-                                4'd5: if (!USE_MLAB) ldn5_irq1_q <= io_wbyte[3:0];
+                                4'd3: ldn3_irq_q  <= io_wbyte[3:0];
+                                4'd5: ldn5_irq1_q <= io_wbyte[3:0];
                                 default: ;
                             endcase
                         end
                         8'h72: if (!USE_MLAB && (cfg_ldn_q == 4'd5)) ldn5_irq12_q <= io_wbyte[3:0];
-                        8'h74: begin
+                        8'h74: if (!USE_MLAB) begin
                             case (cfg_ldn_q)
                                 4'd0: ldn0_dma_q <= io_wbyte[2:0];
-                                4'd1: if (!USE_MLAB) ldn1_dma_q <= io_wbyte[2:0];
+                                4'd1: ldn1_dma_q <= io_wbyte[2:0];
                                 default: ;
                             endcase
                         end
@@ -288,13 +295,13 @@ module superio_w83977tf
     // -------------------------------------------------------------------------
     // Dynamic I/O Address Decode (12-bit ISA I/O space with shared io_page0)
     // -------------------------------------------------------------------------
-    wire [9:0] lpt_ecp_base = {ldn1_base_q[11:10] + 2'd1, ldn1_base_q[9:2]}; // +0x400 >> 2
+    wire [9:0] lpt_ecp_base = {eff_ldn1_base[11:10] + 2'd1, eff_ldn1_base[9:2]}; // +0x400 >> 2
     wire       io_sub_en    = io_page0 && !cfg_sel;
 
-    wire sel_fdc      = io_sub_en && ldn0_en_q && (io_addr[11:3] == ldn0_base_q);
-    wire sel_lpt_base = io_sub_en && ldn1_en_q && (io_addr[11:3] == ldn1_base_q[11:3]);
+    wire sel_fdc      = io_sub_en && ldn0_en_q && (io_addr[11:3] == eff_ldn0_base);
+    wire sel_lpt_base = io_sub_en && ldn1_en_q && (io_addr[11:3] == eff_ldn1_base[11:3]);
     wire sel_lpt_ecp  = !USE_MLAB && io_sub_en && ldn1_en_q && (io_addr[11:2] == lpt_ecp_base) && (io_addr[1:0] != 2'b11);
-    wire sel_com1     = io_sub_en && ldn2_en_q && (io_addr[11:3] == ldn2_base_q);
+    wire sel_com1     = io_sub_en && ldn2_en_q && (io_addr[11:3] == eff_ldn2_base);
     wire sel_com2     = !USE_MLAB && io_sub_en && ldn3_en_q && (io_addr[11:3] == ldn3_base_q);
     wire sel_kbc_data = io_sub_en && ldn5_en_q && (io_addr == eff_ldn5_base0);
     wire sel_kbc_cmd  = io_sub_en && ldn5_en_q && (io_addr == eff_ldn5_base1);
@@ -302,9 +309,9 @@ module superio_w83977tf
     wire sel_game     = io_sub_en && game_io_en && (io_addr[11:3] == game_io_base);
     wire sel_lm78     = !USE_MLAB && io_sub_en && ((io_addr == 12'h295) || (io_addr == 12'h296));
 
-    wire fdc_dma_en = ldn0_en_q && !ldn0_dma_q[2];
+    wire fdc_dma_en = ldn0_en_q && !eff_ldn0_dma[2];
     wire lpt_dma_en = !USE_MLAB && ldn1_en_q && !eff_ldn1_dma[2];
-    wire fdc_dack   = isa_req.aen && fdc_dma_en && isa_req.dack[ldn0_dma_q];
+    wire fdc_dack   = isa_req.aen && fdc_dma_en && isa_req.dack[eff_ldn0_dma];
     wire lpt_dack   = isa_req.aen && lpt_dma_en && isa_req.dack[eff_ldn1_dma];
 
     // -------------------------------------------------------------------------
@@ -354,7 +361,7 @@ module superio_w83977tf
         .io_wr       (io_wr),
         .io_wdata    (io_wbyte),
         .io_rdata    (lpt_rdata),
-        .cfg_irq     (ldn1_irq_q),
+        .cfg_irq     (eff_ldn1_irq),
         .cfg_dma     (eff_ldn1_dma),
         .dma_dack    (lpt_dack),
         .dma_ior     (isa_req.ior),
@@ -579,15 +586,15 @@ module superio_w83977tf
         isa_rsp.iochk_n = mpu_iochk_n;
         isa_rsp.rdata   = any_claim ? {4{mux_rbyte}} : 32'h0;
 
-        if (ldn0_en_q && fdc_irq && (ldn0_irq_q != 4'd0))       isa_rsp.irq[ldn0_irq_q]     = 1'b1;
-        if (ldn1_en_q && lpt_irq && (ldn1_irq_q != 4'd0))       isa_rsp.irq[ldn1_irq_q]     = 1'b1;
-        if (ldn2_en_q && com1_irq && (ldn2_irq_q != 4'd0))      isa_rsp.irq[ldn2_irq_q]     = 1'b1;
+        if (ldn0_en_q && fdc_irq && (eff_ldn0_irq != 4'd0))     isa_rsp.irq[eff_ldn0_irq]   = 1'b1;
+        if (ldn1_en_q && lpt_irq && (eff_ldn1_irq != 4'd0))     isa_rsp.irq[eff_ldn1_irq]   = 1'b1;
+        if (ldn2_en_q && com1_irq && (eff_ldn2_irq != 4'd0))    isa_rsp.irq[eff_ldn2_irq]   = 1'b1;
         if (!USE_MLAB && ldn3_en_q && com2_irq && (ldn3_irq_q != 4'd0)) isa_rsp.irq[ldn3_irq_q] = 1'b1;
         if (ldn5_en_q && kbc_irq1 && (eff_ldn5_irq1 != 4'd0))   isa_rsp.irq[eff_ldn5_irq1]  = 1'b1;
         if (ldn5_en_q && kbc_irq12 && (eff_ldn5_irq12 != 4'd0)) isa_rsp.irq[eff_ldn5_irq12] = 1'b1;
         if (mpu_irq9 && !sb_claims_irq9)                        isa_rsp.irq[9]              = 1'b1;
 
-        if (fdc_dma_en && fdc_drq) isa_rsp.drq[ldn0_dma_q]   = 1'b1;
+        if (fdc_dma_en && fdc_drq) isa_rsp.drq[eff_ldn0_dma] = 1'b1;
         if (lpt_dma_en && lpt_drq) isa_rsp.drq[eff_ldn1_dma] = 1'b1;
     end
 

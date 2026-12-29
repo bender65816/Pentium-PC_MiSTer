@@ -9,10 +9,11 @@
 module rtl8029_pci
     import pci_pkg::*, isa_pkg::*, ddr3_map_pkg::*;
 (
-    input  logic       clk_cpu,
-    input  logic       pci_ce,
-    input  logic       rst,
-    input  logic [1:0] cfg_isa_ne2k, // 0=Off, 1=IRQ 10, 2=IRQ 9, 3=IRQ 3
+    input  logic        clk_cpu,
+    input  logic        pci_ce,
+    input  logic        rst,
+    input  logic [64:0] hps_rtc,
+    input  logic [1:0]  cfg_isa_ne2k, // 0=Off, 1=IRQ 10, 2=IRQ 9, 3=IRQ 3
     input  pci_m2t_t   pci_m2t,
     output pci_t2m_t   pci_t2m,
     output logic       intb_n,
@@ -86,6 +87,49 @@ module rtl8029_pci
     logic [47:0] prom_mac_q;
     logic        guest_par_wr_q;
     logic        guest_mac_dirty_q;
+    logic        rtc_seeded_q;
+
+    // Page 3 9346CR (+0x01) compact read-only 93C46 (64x16) serial EEPROM state
+    logic [1:0]  eem_q;
+    logic        eecs_q;
+    logic        eesk_q;
+    logic        eedi_q;
+    logic        ee_rd_q;
+    logic [4:0]  ee_cnt_q;
+    logic [3:0]  ee_addr_q;
+
+    // NE2000 32-byte doubled MAC + 0x57 signature PROM (0x0000..0x001F)
+    function automatic logic [7:0] prom_read_byte(input logic [4:0] a, input logic [47:0] mac);
+        case (a[4:1])
+            4'd0:    return mac[7:0];
+            4'd1:    return mac[15:8];
+            4'd2:    return mac[23:16];
+            4'd3:    return mac[31:24];
+            4'd4:    return mac[39:32];
+            4'd5:    return mac[47:40];
+            4'd14:   return 8'h57;
+            4'd15:   return 8'h57;
+            default: return 8'h00;
+        endcase
+    endfunction
+
+    function automatic logic [7:0] ee_rom_byte(input logic [3:0] a, input logic hi, input logic [47:0] mac);
+        if ((a >= 4'h1) && (a <= 4'h3)) return prom_read_byte({1'b0, (a[1:0] - 2'd1), hi, 1'b0}, mac);
+        case ({a, hi})
+            5'b0000_0: return 8'h80;
+            5'b0100_0, 5'b0110_0: return 8'hEC;
+            5'b0100_1, 5'b0110_1: return 8'h10;
+            5'b0101_0, 5'b0111_0: return 8'h29;
+            5'b0101_1, 5'b0111_1: return 8'h80;
+            5'b1001_0, 5'b1001_1: return 8'h57;
+            default:   return 8'h00;
+        endcase
+    endfunction
+
+    wire [4:0] ee_bidx_c = 5'd25 - ee_cnt_q;
+    wire [7:0] ee_byte_c = ee_rom_byte(ee_addr_q, ee_bidx_c[3], prom_mac_q);
+    wire       ee_do_c   = ((eem_q == 2'b10) && eecs_q && ee_rd_q &&
+                            (ee_cnt_q >= 5'd10) && (ee_cnt_q <= 5'd25)) ? ee_byte_c[ee_bidx_c[2:0]] : 1'b0;
 
     // Unified PCI BAR0 I/O + optional ISA 0x300..0x31F NE2000 target decode
     wire pci_cfg_hit = pci_m2t.valid && (pci_m2t.space == PCI_CFG) && (pci_m2t.bdf == PCI_BDF_RTL8029);
@@ -111,21 +155,6 @@ module rtl8029_pci
     wire        is_reset = (reg_off[4:3] == 2'b11); // +0x18..+0x1F
     wire [7:0]  wbyte0   = bus_wdata[lane0 * 8 +: 8];
 
-    // NE2000 32-byte doubled MAC + 0x57 signature PROM (0x0000..0x001F)
-    function automatic logic [7:0] prom_read_byte(input logic [4:0] a, input logic [47:0] mac);
-        case (a[4:1])
-            4'd0:    return mac[7:0];
-            4'd1:    return mac[15:8];
-            4'd2:    return mac[23:16];
-            4'd3:    return mac[31:24];
-            4'd4:    return mac[39:32];
-            4'd5:    return mac[47:40];
-            4'd14:   return 8'h57;
-            4'd15:   return 8'h57;
-            default: return 8'h00;
-        endcase
-    endfunction
-
     // PIO Remote-DMA byte stepper (handles 8/16/32-bit PIO cleanly on 8-bit M10K)
     typedef enum logic [2:0] {
         PIO_IDLE    = 3'd0,
@@ -141,6 +170,7 @@ module rtl8029_pci
     logic [31:0] pio_buf_q;
     logic [3:0]  pio_be_q;
     logic        pio_is_prom_q;
+    logic        pio_is_ram_q;
     logic [4:0]  pio_prom_a_q;
 
     wire pio_busy = (pio_st_q != PIO_IDLE);
@@ -215,12 +245,19 @@ module rtl8029_pci
                               rcr_q[4] ? 2'b10 :
                               rcr_q[3] ? 2'b01 : 2'b00;
 
+    wire        hps_rtc_valid = hps_rtc[64];
+    wire [23:0] rtc_raw_c     = hps_rtc[23:0] ^ {hps_rtc[39:24], poll_cnt_q[7:0]};
+    wire [23:0] rtc_sfx_c     = {rtc_raw_c[23:18], 2'b01, rtc_raw_c[15:0]};
+
+    wire        gmac_valid     = pmac_ready_q || rtc_seeded_q || guest_par_wr_q;
     wire [63:0] guest_mac_word = {
-        1'b1, 5'd0, rx_mode_bits, 8'd0,
+        gmac_valid, 5'd0, rx_mode_bits, 8'd0,
         par_q[5], par_q[4], par_q[3], par_q[2], par_q[1], par_q[0]
     };
 
-    wire [15:0] rx_total_len = {5'd0, xfer_len_q} + 16'd4;
+    // External DDR3 RX frames already include 4-byte FCS; ring storage adds 4-byte DP8390 header.
+    wire [15:0] rx_ring_bytes = {5'd0, xfer_len_q} + 16'd4;
+    wire [15:0] rx_hdr_len    = rx_from_lb_q ? rx_ring_bytes : {5'd0, xfer_len_q};
     wire [7:0]  rx_rsr_val   = {2'b00, rx_is_mcbc_q, 4'b0000, 1'b1};
     wire        rx_ring_valid = (pstart_q >= 8'h40) && (pstop_q <= 8'h80) && (pstop_q > pstart_q);
 
@@ -263,6 +300,8 @@ module rtl8029_pci
             reg_rdata = {cr_ps_q, cr_rd_q, cr_txp_q, cr_sta_q, cr_stp_q};
         end else if ((cr_ps_q == 2'd1) && (reg_off[3:0] == 4'h7)) begin
             reg_rdata = curr_q;
+        end else if ((cr_ps_q == 2'd3) && (reg_off[3:0] == 4'h1)) begin
+            reg_rdata = {eem_q, 2'b00, eecs_q, eesk_q, eedi_q, ee_do_c};
         end else if (cr_ps_q == 2'd0) begin
             case (reg_off[3:0])
                 4'h1, 4'h8: reg_rdata = rsar_q[7:0];
@@ -313,7 +352,7 @@ module rtl8029_pci
                 if (reg_off[3:0] != 4'h7) reg_wr_shadow_en = 1'b1;
             end
             2'd3: begin
-                if ((reg_off[3:0] == 4'h1) || ((reg_off[3:0] >= 4'h4) && (reg_off[3:0] <= 4'h6)))
+                if ((reg_off[3:0] >= 4'h4) && (reg_off[3:0] <= 4'h6))
                     reg_wr_shadow_en = 1'b1;
             end
             default: ;
@@ -321,15 +360,18 @@ module rtl8029_pci
 
         case (reg_init_idx_q)
             6'h03, 6'h21: reg_init_val = 8'h46;
-            6'h0A, 6'h3A: reg_init_val = 8'h43;
-            6'h0B, 6'h3B: reg_init_val = 8'h50;
-            6'h11:        reg_init_val = 8'h08;
-            6'h13:        reg_init_val = 8'h2B;
-            6'h14:        reg_init_val = 8'h50;
-            6'h15:        reg_init_val = 8'h35;
-            6'h16:        reg_init_val = 8'h43;
+            6'h0A:        reg_init_val = 8'h50; // 8029ID0 ('P')
+            6'h0B:        reg_init_val = 8'h43; // 8029ID1 ('C')
+            6'h11:        reg_init_val = par_q[0];
+            6'h12:        reg_init_val = par_q[1];
+            6'h13:        reg_init_val = par_q[2];
+            6'h14:        reg_init_val = par_q[3];
+            6'h15:        reg_init_val = par_q[4];
+            6'h16:        reg_init_val = par_q[5];
             6'h22, 6'h34: reg_init_val = 8'h80;
             6'h24:        reg_init_val = 8'h40;
+            6'h3E:        reg_init_val = 8'h29; // 8029ASID0
+            6'h3F:        reg_init_val = 8'h08; // 8029ASID1
             default:      reg_init_val = 8'h00;
         endcase
 
@@ -422,8 +464,8 @@ module rtl8029_pci
             case (rx_hdr_idx_q)
                 2'd0: ram_wdata = rx_rsr_val;
                 2'd1: ram_wdata = rx_next_page_q;
-                2'd2: ram_wdata = rx_total_len[7:0];
-                2'd3: ram_wdata = rx_total_len[15:8];
+                2'd2: ram_wdata = rx_hdr_len[7:0];
+                2'd3: ram_wdata = rx_hdr_len[15:8];
             endcase
         end else if ((mb_st_q == MB_RX_WR_RAM) || (mb_st_q == MB_LB_WR_BYTE)) begin
             ram_addr  = {rx_ring_page_q[5:0], rx_ring_off_q};
@@ -553,17 +595,29 @@ module rtl8029_pci
             cntr2_q           <= 8'h00;
             curr_q            <= 8'h47;
 
-            par_q[0]          <= 8'h08;
-            par_q[1]          <= 8'h00;
-            par_q[2]          <= 8'h2B;
+            par_q[0]          <= 8'h00;
+            par_q[1]          <= 8'hE0;
+            par_q[2]          <= 8'h4C;
             par_q[3]          <= 8'h50;
             par_q[4]          <= 8'h35;
             par_q[5]          <= 8'h43;
-            prom_mac_q        <= 48'h43_35_50_2B_00_08; // 08:00:2B:50:35:43 LE
+            prom_mac_q        <= 48'h43_35_50_4C_E0_00;
             guest_par_wr_q    <= 1'b0;
             guest_mac_dirty_q <= 1'b0;
+            rtc_seeded_q      <= 1'b0;
+
+            eem_q             <= 2'b00;
+            eecs_q            <= 1'b0;
+            eesk_q            <= 1'b0;
+            eedi_q            <= 1'b0;
+            ee_rd_q           <= 1'b0;
+            ee_cnt_q          <= 5'd0;
+            ee_addr_q         <= 4'd0;
 
             pio_st_q          <= PIO_IDLE;
+            pio_is_prom_q     <= 1'b0;
+            pio_is_ram_q      <= 1'b0;
+            pio_prom_a_q      <= 5'd0;
 
             mb_st_q           <= MB_INIT_RD_MAG;
             mb_ddr_wait_q     <= 1'b0;
@@ -585,6 +639,20 @@ module rtl8029_pci
             rx_ovw_q          <= 1'b0;
         end else begin
             // 0. Register shadow M10K reset sweep, host MAC sync & read-ready handshake
+            if (!rtc_seeded_q && hps_rtc_valid && (!pmac_ready_q || (prom_mac_q[47:24] == 24'h43_35_50))) begin
+                rtc_seeded_q <= 1'b1;
+                prom_mac_q   <= {rtc_sfx_c, 24'h4C_E0_00};
+                if (!guest_par_wr_q) begin
+                    par_q[0]          <= 8'h00;
+                    par_q[1]          <= 8'hE0;
+                    par_q[2]          <= 8'h4C;
+                    par_q[3]          <= rtc_sfx_c[7:0];
+                    par_q[4]          <= rtc_sfx_c[15:8];
+                    par_q[5]          <= rtc_sfx_c[23:16];
+                    pmac_wr_cnt_q     <= 3'd1;
+                    guest_mac_dirty_q <= 1'b1;
+                end
+            end
             if (reg_init_q) begin
                 if (reg_init_idx_q == 6'd63) reg_init_q     <= 1'b0;
                 else                         reg_init_idx_q <= reg_init_idx_q + 6'd1;
@@ -623,12 +691,13 @@ module rtl8029_pci
             if (pci_ce && bus_reg_hit && !is_rdma) begin
                 if (is_reset) begin
                     if (!bus_we) begin
-                        cr_stp_q     <= 1'b1;
-                        cr_sta_q     <= 1'b0;
-                        cr_txp_q     <= 1'b0;
-                        cr_rd_q      <= 3'b100;
-                        isr_q        <= 8'h80;
-                        pmac_ready_q <= 1'b0;
+                        cr_stp_q       <= 1'b1;
+                        cr_sta_q       <= 1'b0;
+                        cr_txp_q       <= 1'b0;
+                        cr_rd_q        <= 3'b100;
+                        isr_q          <= 8'h80;
+                        pmac_ready_q   <= 1'b0;
+                        guest_par_wr_q <= 1'b0;
                     end
                 end else if (bus_we) begin
                     if (reg_off[3:0] == 4'h0) begin
@@ -684,6 +753,46 @@ module rtl8029_pci
                                     default: ;
                                 endcase
                             end
+                            2'd3: begin
+                                if (reg_off[3:0] == 4'h1) begin
+                                    if (wbyte0[7:6] == 2'b01) begin
+                                        eem_q          <= 2'b00;
+                                        eecs_q         <= 1'b0;
+                                        eesk_q         <= 1'b0;
+                                        eedi_q         <= 1'b0;
+                                        ee_rd_q        <= 1'b0;
+                                        ee_cnt_q       <= 5'd0;
+                                        pmac_ready_q   <= 1'b0;
+                                        guest_par_wr_q <= 1'b0;
+                                    end else begin
+                                        eem_q  <= wbyte0[7:6];
+                                        eecs_q <= wbyte0[3];
+                                        eesk_q <= wbyte0[2];
+                                        eedi_q <= wbyte0[1];
+                                        if ((wbyte0[7:6] != 2'b10) || !wbyte0[3]) begin
+                                            ee_rd_q   <= 1'b0;
+                                            ee_cnt_q  <= 5'd0;
+                                            ee_addr_q <= 4'd0;
+                                        end else if (!eesk_q && wbyte0[2]) begin
+                                            if (ee_cnt_q == 5'd0) begin
+                                                if (wbyte0[1]) begin
+                                                    ee_cnt_q <= 5'd1;
+                                                    ee_rd_q  <= 1'b1;
+                                                end
+                                            end else begin
+                                                if (ee_cnt_q == 5'd1)
+                                                    ee_rd_q <= ee_rd_q & wbyte0[1];
+                                                else if ((ee_cnt_q >= 5'd2) && (ee_cnt_q <= 5'd4))
+                                                    ee_rd_q <= ee_rd_q & ~wbyte0[1];
+                                                else if ((ee_cnt_q >= 5'd5) && (ee_cnt_q <= 5'd8))
+                                                    ee_addr_q <= {ee_addr_q[2:0], wbyte0[1]};
+                                                if (ee_cnt_q != 5'd26)
+                                                    ee_cnt_q <= ee_cnt_q + 5'd1;
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                             default: ;
                         endcase
                     end
@@ -737,12 +846,14 @@ module rtl8029_pci
 
                 PIO_RD_ADDR: begin
                     pio_is_prom_q <= (rsar_q[15:5] == 11'd0);
+                    pio_is_ram_q  <= (rsar_q[15:14] == 2'b01);
                     pio_prom_a_q  <= rsar_q[4:0];
                     pio_st_q      <= PIO_RD_CAP;
                 end
 
                 PIO_RD_CAP: begin
-                    automatic logic [7:0] rd_b = pio_is_prom_q ? prom_read_byte(pio_prom_a_q, prom_mac_q) : ram_rdata_q;
+                    automatic logic [7:0] rd_b = pio_is_prom_q ? prom_read_byte(pio_prom_a_q, prom_mac_q) :
+                                                 pio_is_ram_q  ? ram_rdata_q : 8'hFF;
                     pio_buf_q[pio_idx_q * 8 +: 8] <= rd_b;
                     if (pio_idx_q == pio_last_q) begin
                         pio_st_q <= PIO_DONE;
@@ -844,16 +955,20 @@ module rtl8029_pci
                         mb_ddr_wait_q <= 1'b0;
                         if (ddr3_rsp.rdata[63]) begin
                             pmac_ready_q <= 1'b1;
-                            prom_mac_q   <= ddr3_rsp.rdata[47:0];
-                            if (!guest_par_wr_q) begin
-                                par_q[0]      <= ddr3_rsp.rdata[7:0];
-                                par_q[1]      <= ddr3_rsp.rdata[15:8];
-                                par_q[2]      <= ddr3_rsp.rdata[23:16];
-                                par_q[3]      <= ddr3_rsp.rdata[31:24];
-                                par_q[4]      <= ddr3_rsp.rdata[39:32];
-                                par_q[5]      <= ddr3_rsp.rdata[47:40];
-                                pmac_wr_cnt_q <= 3'd1;
+                            if (!((ddr3_rsp.rdata[47:24] == 24'h43_35_50) && rtc_seeded_q)) begin
+                                prom_mac_q <= ddr3_rsp.rdata[47:0];
+                                if (!guest_par_wr_q) begin
+                                    par_q[0]      <= ddr3_rsp.rdata[7:0];
+                                    par_q[1]      <= ddr3_rsp.rdata[15:8];
+                                    par_q[2]      <= ddr3_rsp.rdata[23:16];
+                                    par_q[3]      <= ddr3_rsp.rdata[31:24];
+                                    par_q[4]      <= ddr3_rsp.rdata[39:32];
+                                    par_q[5]      <= ddr3_rsp.rdata[47:40];
+                                    pmac_wr_cnt_q <= 3'd1;
+                                end
                             end
+                            if (!guest_par_wr_q && !pmac_ready_q)
+                                guest_mac_dirty_q <= 1'b1;
                         end
                         poll_cnt_q <= (cr_stp_q && (pmac_ready_q || ddr3_rsp.rdata[63])) ? 16'd65535 : 16'd255;
                         mb_st_q    <= MB_IDLE;
@@ -868,7 +983,7 @@ module rtl8029_pci
                                                          (tbcr_q < 16'd14)   ? 11'd60   : tbcr_q[10:0];
                         xfer_len_q <= raw_len;
                         xfer_pos_q <= 11'd0;
-                        if ((tcr_q[2:1] != 2'b00) || !dcr_q[3]) begin
+                        if (tcr_q[2:1] != 2'b00) begin
                             // Internal/NIC loopback directly from TPSR into RX ring
                             rx_from_lb_q  <= 1'b1;
                             rx_flt_step_q <= 6'd0;
@@ -964,7 +1079,7 @@ module rtl8029_pci
                     word_buf_q <= {(rx_flt_step_q < 6'd6 ? ram_rdata_q : 8'h00), word_buf_q[63:8]};
                     if (rx_flt_step_q < 6'd6) xfer_pos_q <= xfer_pos_q + 11'd1;
                     if (rx_flt_step_q == 6'd7) begin
-                        automatic logic [11:0] lb_len_rnd = rx_total_len[11:0] + 12'd255;
+                        automatic logic [11:0] lb_len_rnd = rx_ring_bytes[11:0] + 12'd255;
                         rx_crc_q       <= 32'hFFFF_FFFF;
                         rx_bcast_ok_q  <= 1'b1;
                         rx_ucast_ok_q  <= 1'b1;
@@ -1005,7 +1120,7 @@ module rtl8029_pci
                         word_buf_q    <= ddr3_rsp.rdata;
                         word_byte_q   <= 3'd0;
                         if (slot_word_q == 8'd1) begin
-                            automatic logic [11:0] rx_len_rnd = rx_total_len[11:0] + 12'd255;
+                            automatic logic [11:0] rx_len_rnd = rx_ring_bytes[11:0] + 12'd255;
                             rx_crc_q       <= 32'hFFFF_FFFF;
                             rx_bcast_ok_q  <= 1'b1;
                             rx_ucast_ok_q  <= 1'b1;

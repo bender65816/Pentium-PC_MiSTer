@@ -393,13 +393,18 @@ module fdc_82077aa
             drv_dskchg_q[1] <= 1'b1;
         end else begin
             if (fdd_blk_i[0].img_mounted) drv_dskchg_q[0] <= 1'b1;
-            else if (fdd_blk_i[1].img_mounted) drv_dskchg_q[1] <= 1'b1;
+            if (fdd_blk_i[1].img_mounted) drv_dskchg_q[1] <= 1'b1;
 
             if (pci_ce && !in_reset_q && (state_q == ST_CMD_PARAMS) && fifo_wr_ev &&
                 (phase_idx_q == phase_last_q)) begin
                 if ((cmd_op_q[4:0] == 5'h07) && !io_wdata[1] && drv_mounted_q[io_wdata[0]]) begin
                     drv_dskchg_q[io_wdata[0]] <= 1'b0;
                 end else if ((cmd_op_q[4:0] == 5'h0F) && !cmd_ds_q[1] && drv_mounted_q[cmd_ds_q[0]]) begin
+                    drv_dskchg_q[cmd_ds_q[0]] <= 1'b0;
+                end else if (cfg_byte_q[6] && !cmd_ds_q[1] && drv_mounted_q[cmd_ds_q[0]] &&
+                             ((cmd_op_q[4:0] == 5'h02) || (cmd_op_q[4:0] == 5'h05) ||
+                              (cmd_op_q[4:0] == 5'h06) || (cmd_op_q[4:0] == 5'h09) ||
+                              (cmd_op_q[4:0] == 5'h0C))) begin
                     drv_dskchg_q[cmd_ds_q[0]] <= 1'b0;
                 end
             end

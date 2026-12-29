@@ -164,17 +164,8 @@ module pentium_pc_top
     logic          awe_mfben, mpu_io_en, game_io_en, sb_claims_irq9;
     logic [10:0]   mpu_io_base;
     logic [11:3]   game_io_base;
-    logic          fdd0_present_q;
     logic          bios_wait, vbe_wait, aud_wait;
     logic          kbc_a20_gate, kbc_a20_we, kbc_rc_pulse;
-
-    always_ff @(posedge clk_cpu) begin
-        if (por_rst) begin
-            fdd0_present_q <= 1'b0;
-        end else if (fdd_blk_i[0].img_mounted) begin
-            fdd0_present_q <= (fdd_blk_i[0].img_size != 64'd0);
-        end
-    end
 
     // Hold CPU/L2 in reset while HPS downloads BIOS/VBE/Wave ROMs, while keeping
     // DDR3/SDRAM download targets active even when Main_MiSTer asserts status[0]=1.
@@ -390,7 +381,8 @@ module pentium_pc_top
         .pci_ce        (pci_ce),
         .rst           (dev_rst_chip_q),
         .por_rst       (por_rst),
-        .fdd0_present  (fdd0_present_q),
+        .fdd0_present  (1'b1),
+        .fdd1_present  (1'b1),
         .cfg_cpu_freq  (cfg_cpu_freq_q),
         .cfg_id_440fx  (cfg_id_440fx_q),
         .cfg_ram_sz    (cfg_ram_sz_q),
@@ -773,6 +765,7 @@ module pentium_pc_top
         .clk_cpu      (ENABLE_NIC ? clk_cpu         : 1'b0),
         .pci_ce       (ENABLE_NIC ? pci_ce          : 1'b0),
         .rst          (ENABLE_NIC ? sub_rst_other_q : 1'b1),
+        .hps_rtc      (ENABLE_NIC ? hps_rtc         : 65'd0),
         .cfg_isa_ne2k (ENABLE_NIC ? cfg_isa_ne2k_q  : 2'd0),
         .pci_m2t      (ENABLE_NIC ? pci_m2t         : PCI_M2T_IDLE),
         .pci_t2m      (pci_t2m_nic_raw),

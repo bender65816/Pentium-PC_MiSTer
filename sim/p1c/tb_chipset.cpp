@@ -803,14 +803,41 @@ int main(int argc, char** argv) {
     env.check(env.pci_cfg_rd32(0, 9, 0, 0x00) == 0x0519102Bu, "T2: External pci_m2t 00:09.0 Matrox 102B:0519");
     env.check(env.pci_cfg_rd32(0, 15, 0, 0x00) == 0xFFFFFFFFu,"T2: Unclaimed PCI slot master-abort = 0xFFFFFFFF");
 
-    // Test 440FX ID strap (8086:1237)
+    // Test 440FX + PIIX3 ID strap (8086:1237, 7000, 7010, 7020 for Win95 inbox INFs)
     env.dut.cfg_id_440fx = 1;
-    env.check(env.pci_cfg_rd32(0, 0, 0, 0x00) == 0x12378086u, "T2: cfg_id_440fx=1 switches 00:00.0 to 8086:1237");
+    env.check(env.pci_cfg_rd32(0, 0, 0, 0x00) == 0x12378086u &&
+              env.pci_cfg_rd32(0, 1, 0, 0x00) == 0x70008086u &&
+              env.pci_cfg_rd32(0, 1, 1, 0x00) == 0x70108086u &&
+              env.pci_cfg_rd32(0, 1, 2, 0x00) == 0x70208086u &&
+              env.pci_cfg_rd32(0, 1, 3, 0x00) == 0x71138086u,
+              "T2: cfg_id_440fx=1 switches 00:00.0 to 1237 and 00:01.0..2 to PIIX3 7000/7010/7020");
     env.dut.cfg_id_440fx = 0;
 
     // External PCI MMIO write/read to Matrox BAR0 (0xE000_0000)
     env.mem_write32(0xE0000000u, 0xDEADBEEFu);
     env.check(env.mem_read32(0xE0000000u) == 0xDEADBEEFu, "T2: External PCI MMIO write/read forwarding");
+
+    // Verify unimplemented Type-0 BARs (BAR0..BAR3, BAR5, ROM BAR, and BAR4 on Fn0/3 & Host Bridge)
+    // remain strictly 0x0000_0000 under 0xFFFF_FFFF PCI.VXD size probes while Fn1/Fn2 BAR4 size properly.
+    {
+        bool ro_bars_ok = true;
+        const uint8_t devs[5][2] = {{0, 0}, {1, 0}, {1, 1}, {1, 2}, {1, 3}};
+        const uint8_t bar_offs[7] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x30};
+        for (int d = 0; d < 5; ++d) {
+            uint8_t dev = devs[d][0], fn = devs[d][1];
+            for (int b = 0; b < 7; ++b) {
+                uint8_t off = bar_offs[b];
+                uint32_t orig = env.pci_cfg_rd32(0, dev, fn, off);
+                env.pci_cfg_wr32(0, dev, fn, off, 0xFFFFFFFFu);
+                uint32_t rd = env.pci_cfg_rd32(0, dev, fn, off);
+                env.pci_cfg_wr32(0, dev, fn, off, orig);
+                uint32_t exp = (dev == 1 && fn == 1 && off == 0x20) ? 0xFFFFFFF1u :
+                               (dev == 1 && fn == 2 && off == 0x20) ? 0xFFFFFFE1u : 0x00000000u;
+                if (rd != exp) ro_bars_ok = false;
+            }
+        }
+        env.check(ro_bars_ok, "T2: Unimplemented Type-0 BAR0..5 & ROM BAR read back 0x0000_0000 across 00:00.0..00:01.3");
+    }
 
 #if !defined(DOS_ULTIMATE) || !DOS_ULTIMATE
     // Test Fn2 UHCI BAR4 sizing & empty 2-port I/O stub
@@ -1304,6 +1331,55 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 1500; i++) if (env.dram_peek8(0x00310000u + i) != env.iso2[3 * 2048 + 1500 + i]) atapi_dma_ok = false;
     for (int i = 0; i < 1096; i++) if (env.dram_peek8(0x00320000u + i) != env.iso2[3 * 2048 + 3000 + i]) atapi_dma_ok = false;
     env.check(atapi_dma_ok, "T11e: SFF-8038i 3-PRD scatter-gather ATAPI READ(10) DMA (2x2048B) exact match");
+
+    // 11f: ATAPI CD-ROM live OSD hot-swap without reset (Eject -> 02h/3Ah, Remount -> 06h/28h -> GOOD)
+    {
+        uint8_t cdb_tur[12] = {0x00, 0,0,0,0,0,0,0,0,0,0,0};
+        uint8_t cdb_rs[12]  = {0x03, 0,0,0,18,0,0,0,0,0,0,0};
+        // Eject disc (img_size = 0): drive stays attached (0xA1 still present) and TUR reports 02h/3Ah
+        env.dut.ide_img_size_2  = 0;
+        env.dut.ide_img_mounted = (1u << 2);
+        env.tick();
+        env.dut.ide_img_mounted = 0;
+        env.tick();
+        send_atapi_cdb(cdb_tur, 0x00);
+        int g = 0;
+        while ((env.io_inb(0x0177) & 0x80u) != 0 && g++ < 500) env.tick();
+        bool ej_chk = ((env.io_inb(0x0177) & 0x01u) != 0) && (env.io_inb(0x0171) == 0x20u);
+        send_atapi_cdb(cdb_rs, 0x00);
+        g = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && g++ < 500) env.tick();
+        uint8_t rs_ej[18];
+        for (int i = 0; i < 9; i++) {
+            uint16_t w = env.io_inw(0x0170);
+            rs_ej[i * 2] = w & 0xFFu; rs_ej[i * 2 + 1] = w >> 8;
+        }
+        // Remount disc: first TUR reports Unit Attention 06h/28h, second TUR succeeds cleanly!
+        env.dut.ide_img_size_2  = env.iso2.size();
+        env.dut.ide_img_mounted = (1u << 2);
+        env.tick();
+        env.dut.ide_img_mounted = 0;
+        env.tick();
+        send_atapi_cdb(cdb_tur, 0x00);
+        g = 0;
+        while ((env.io_inb(0x0177) & 0x80u) != 0 && g++ < 500) env.tick();
+        bool ua_chk = ((env.io_inb(0x0177) & 0x01u) != 0) && (env.io_inb(0x0171) == 0x60u);
+        send_atapi_cdb(cdb_rs, 0x00);
+        g = 0;
+        while ((env.io_inb(0x0177) & 0x88u) != 0x08u && g++ < 500) env.tick();
+        uint8_t rs_ua[18];
+        for (int i = 0; i < 9; i++) {
+            uint16_t w = env.io_inw(0x0170);
+            rs_ua[i * 2] = w & 0xFFu; rs_ua[i * 2 + 1] = w >> 8;
+        }
+        send_atapi_cdb(cdb_tur, 0x00);
+        g = 0;
+        while ((env.io_inb(0x0177) & 0x80u) != 0 && g++ < 500) env.tick();
+        bool rdy_ok = ((env.io_inb(0x0177) & 0x89u) == 0x00u);
+        env.check(ej_chk && (rs_ej[2] & 0x0Fu) == 0x02u && rs_ej[12] == 0x3Au &&
+                  ua_chk && (rs_ua[2] & 0x0Fu) == 0x06u && rs_ua[12] == 0x28u && rdy_ok,
+                  "T11f: ATAPI live OSD eject (02h/3Ah) & hot-swap Unit Attention (06h/28h -> GOOD)");
+    }
 
     // =========================================================================
     // TEST 12: External pci_bm_req coherent DMA with dirty L2 snoop write-back

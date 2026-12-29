@@ -662,7 +662,10 @@ module ymf262_opl3 #(
                             end else begin
                                 t1_mask_q <= reg_wdata[6];
                                 t2_mask_q <= reg_wdata[5];
-                                if (reg_wdata[0] && !t1_en_q) t1_cnt_q <= t1_reload_q;
+                                if (reg_wdata[0] && !t1_en_q) begin
+                                    t1_cnt_q   <= t1_reload_q;
+                                    t1_presc_q <= 12'd0;
+                                end
                                 if (reg_wdata[1] && !t2_en_q) t2_cnt_q <= t2_reload_q;
                                 t1_en_q   <= reg_wdata[0];
                                 t2_en_q   <= reg_wdata[1];

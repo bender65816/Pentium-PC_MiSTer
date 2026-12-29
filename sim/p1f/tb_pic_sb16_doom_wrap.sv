@@ -139,6 +139,7 @@ module tb_pic_sb16_doom_wrap
         .rst           (rst),
         .por_rst       (por_rst),
         .fdd0_present  (1'b0),
+        .fdd1_present  (1'b0),
         .cfg_cpu_freq  (3'd0),
         .cfg_id_440fx  (1'b0),
         .cfg_ram_sz    (3'd3),
